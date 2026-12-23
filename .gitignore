@@ -2,3 +2,4 @@
 /.native/
 /vena
 __pycache__/
+.DS_Store
