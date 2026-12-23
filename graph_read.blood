@@ -39,15 +39,9 @@ priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo
 // Explicit scopes need the same descriptor-relative no-follow checks as
 // discovery, but have no discovery size cutoff.
 priv fn listed_source(path: str) -> Option<str> needs { Checkout } {
-    let size: u64 = 4096
-    loop {
-        let bytes = Vec.filled(size, 0u8)
-        let n = Checkout.scan(std.bytes.of_str(path), 0, mut bytes)
-        if n == -2 && size < 1073741824 { size *= 2; continue }
-        if n < 0 { return .None }
-        bytes.truncate(n.to_u64())
-        return .Some(std.text.from_utf8(bytes) ?? return .None)
-    }
+    let bytes: Vec<u8> = []
+    if scan_bytes(path, 0, 1073741824, mut bytes) < 0 { return .None }
+    .Some(std.text.from_utf8(bytes) ?? return .None)
 }
 
 // The second observation checks selected spans against the same bytes

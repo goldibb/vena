@@ -147,7 +147,7 @@ priv struct SearchHit {
 
 priv fn well_formed(decl: Declaration) -> bool {
     decl.line > 0 && decl.extent <= decl.start && decl.start < decl.stop && decl.stop <= decl.end &&
-        decl.stop - decl.start == decl.name.len().to_u32() &&
+        (decl.stop - decl.start).to_u64() == decl.name.len() &&
         ((decl.body == 0 && decl.body_end == 0) ||
         (decl.stop <= decl.body && decl.body < decl.body_end && decl.body_end <= decl.end))
 }
@@ -166,7 +166,11 @@ priv struct DeclarationIndex {
 
 priv fn declaration_index(mut db: bsqlite.Database, path: str) -> DeclarationIndex needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT facts FROM graph_files WHERE path = ?", [sql_text(path)])?
+    if rows.len() != 1 { fail .Corrupt }
     let data = std.json.decode<FileDeclarations>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
+    if path.ends_with(".go") {
+        if data.pkg.is_empty() { fail .Corrupt }
+    } else if !data.pkg.is_empty() || data.conditional { fail .Corrupt }
     let facts = FileFacts { pkg: move data.pkg, conditional: data.conditional, declarations: move data.declarations }
     let positions: Map<u32, u64> = Map.new()
     for i in 0..facts.declarations.len() {

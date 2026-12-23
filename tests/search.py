@@ -15,7 +15,7 @@ binary = Path(sys.argv[1]).resolve()
 
 def run(*args, status=0):
     p = subprocess.run([binary, *args], cwd=root, capture_output=True, timeout=30)
-    assert p.returncode == status, p
+    assert p.returncode in (status if isinstance(status, tuple) else (status,)), p
     if status == 2:
         assert not p.stdout and b"usage:" in p.stderr
     return p
@@ -97,6 +97,12 @@ with tempfile.TemporaryDirectory() as tmp:
     con.close()
     for mode in ("--strict", "--snapshot-only"):
         query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_files set facts=json_set(facts,'$.conditional',json('true')) where path='b.tsx'")
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "save", mode, error="INDEX_UNAVAILABLE")
     db.write_bytes(image)
     expected = dict(id="id:0000000973796d626f6c2d76310000000374737800000005622e7473780000000000000005622e747378000000000000000866756e6374696f6e000000047361766500000000",
                     name="save", kind="function", language="tsx", path="b.tsx", package="", conditional=False,
@@ -260,7 +266,7 @@ with tempfile.TemporaryDirectory() as tmp:
             gate.unlink()
             gate.write_bytes(b"function fresh() {}")
             stream.write(gate.read_bytes())
-        reads = [run("search", "f", "--cache", cache, "--snapshot-only", "--json") for _ in range(6)]
+        reads = [run("search", "f", "--cache", cache, "--snapshot-only", "--json", status=(0, 4)) for _ in range(6)]
         output = writer.communicate(timeout=10)
         assert writer.returncode == 0, output
     finally:
@@ -270,14 +276,18 @@ with tempfile.TemporaryDirectory() as tmp:
     new = query("search", "f")
     assert new["snapshot"] != old["snapshot"] and new["results"][0]["line"] == 2
     assert paths(new["results"]) == ["x.ts", "gate.ts"]
+    for read in reads:
+        answer = json.loads(read.stdout)
+        assert not read.stderr
+        if read.returncode == 4:
+            assert answer["error"] == {"code": "INDEX_BUSY"} and answer["snapshot"] is None and not answer["results"]
+        else:
+            assert answer in [dict(p, freshness="unchecked") for p in (old, new)]
     query("search", "f", "--offset", "1", "--snapshot", old["snapshot"], error="STALE_CONTEXT")
     write({"bad\x1b.ts": "function control() {}"})
     index("bad\x1b.ts")
     line = run("symbol", "control", "--cache", cache).stdout
     assert b"\x1b" not in line and b"bad\\u001b.ts" in line
-    for read in reads:
-        answer = json.loads(read.stdout)
-        assert answer in [dict(p, freshness="unchecked") for p in (old, new)]
     write({f"{i:03}.ts": "function x() {}" for i in range(101)})
     index()
     page = query("search", "x")
@@ -332,6 +342,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", "oversized", mode, error="INDEX_UNAVAILABLE")
             query("search", "oversized", "--limit", "1", mode, error="INDEX_UNAVAILABLE")
+            query("search", "oversized", mode, error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
     for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
                 "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",
