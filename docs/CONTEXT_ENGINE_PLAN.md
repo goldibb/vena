@@ -187,7 +187,8 @@ Allow 204 logical steps across both directions. Charge one before each
 deduplicated cursor advance (including EOF or lookahead) and one per
 direction for its indexed gap summary immediately before that direction's
 first advance. Never precharge the next direction or charge a skipped
-direction. No raw scans.
+direction. After observed_more in the first direction, leave the second
+gap count unknown with no summary read. No raw scans.
 Two full directions cost at most 2 × (1 + 100 + 1). Use injected lower
 caps for interruption tests (1 before the first row, 101 after row 100).
 Prefetch and cache hits never change charges.
@@ -216,7 +217,7 @@ Distinct sites survive even if their text matches.
 Use the target field order below. For an edge encode those same fields
 then `rule,siteId,sitePath,siteStart,siteEnd,siteRole,relation,callback,binding`
 in that order. Here `id` identifies the excerpt owner (module ID for a
-module line). For incoming, source is id and target is the resolved envelope ID. For outgoing reverse the pair. Do not serialize either endpoint again. Here `role` is incoming or outgoing, `rule` is the decision reason,
+module line). For incoming, source is id and target is the resolved envelope ID. For outgoing reverse the pair. Do not serialize separate `source` or `target` fields. The field `role` is incoming or outgoing, `rule` is the decision reason,
 `callback` is boolean and `binding` is the import site ID or null. Use
 `syntax-v2` for current decision provenance and the actual version after
 migration. The envelope supplies publication and syntax class. All
@@ -352,7 +353,8 @@ acceptance cases. Letters identify independent synthetic oracles.
 
 | Finding and case | Stimulus and required outcome |
 |---|---|
-| M · lexical boundaries | Place a call before a multiline comment opening or across a template boundary. If the full owner cannot fit, omit the unsafe line. Repeat with a sibling declaration on the same line and a safe isolated line as positive control. |
+| N · preparation | At the shared limits allow traversal. At 64 MiB plus one encoded fact byte require PREPARATION_LIMIT, CLI exit 1 or MCP tool error, zero cursor advances and no excerpts. |
+| M · lexical boundaries | Place a call before a multiline comment opening or across a TS template or Go raw string boundary. If the full owner cannot fit, omit the unsafe line. Repeat with a sibling declaration on the same line and a safe isolated line as positive control. |
 | A · opening and provenance | At 4000, understand returns full F then G then H. Callers returns F signature then G then H, dependencies F signature then H then G. G has both sites in numeric order. H is justified by [21,22). Reverse insertion, duplicate provider facts and reopen without changing bytes. Add H → F and F → F. Expect one hop, two directional reasons for the self-site and no repeated source. |
 | B · shared 1, global cursor | Insert 102 outgoing synthetic sites in reverse, one path, starts 9, 10, …, 110, with earliest callee declaration at the 102nd site (start 110). Expect inspected starts 9 through 108, witness 109, no site 110 or lower tier. Repeat incoming with module lines, ties and fallback. Require identical prefixes at different batch sizes. Missing bounded access fails closed. |
 | C · Astra tail | Test each direction first. At 100 rows plus EOF expect complete. At 101 expect observed_more and 100 inspected. Stop just after row 100 of exactly 100 without probing and require unknown. Stop before row one and require zero inspected neighbors with unknown remainder. Both work stops truncate. A completed empty direction permits the next tier. |

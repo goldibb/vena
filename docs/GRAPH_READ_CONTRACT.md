@@ -86,3 +86,14 @@ Discovery limits and per image 100,000 declarations, 250,000 site decisions,
 500,000 total probe, alternative and binding steps, 1 MiB per encoded fact
 and 64 MiB total facts before decoding. Count duplicates. Fail overflow
 with PREPARATION_LIMIT. These are proposals pending memory validation.
+
+Charge raw duplicates against preparation limits only. At publication
+fold identical provider records by directional endpoint and complete site
+tuple, or lookup stream key and complete tuple. Reject conflicting evidence.
+Each published stream must enforce unique keys. A repeated key within a
+stream or invalid uniqueness constraint means `INDEX_UNAVAILABLE`. Different
+lookup streams may point at one decision. Resume strictly after the last
+key in each stream. Physical batch size never changes logical charges.
+Both consumers reject preparation overflow before traversal with
+`PREPARATION_LIMIT` (proposed CLI exit 1, MCP tool error, no partial data).
+Test exact caps and one above each cap, including duplicate raw facts.
