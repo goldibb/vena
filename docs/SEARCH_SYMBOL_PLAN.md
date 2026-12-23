@@ -144,13 +144,26 @@ change the storage format. Gemini Neon raised the cost as finding P2 on
 - **Known cost.** Work grows with total facts size, not with the page. Facts
   include call sites, which a lookup parses and discards. In one synthetic
   index of 200 files with 50 calls each, facts held 2,465,000 characters,
-  declarations 47,000 of them, for 139,800 bytes of source. Memory follows
-  the largest single record and the number of matches being sorted.
+  declarations 47,000 of them, for 139,800 bytes of source.
+- **Freshness cost.** Default strict mode also reads and hashes every indexed
+  source file twice per query, before and after the lookup. The storage format
+  does not affect this work.
+- **Memory.** Fact checks hold one file's record at a time. Sorting retains
+  `offset + limit` rows. With 200,000 synthetic matches, peak RSS was 19 MB at
+  offset 0 and 203 MB at offset 150,000. Strict Discovery also holds all
+  accepted sources at once, up to its 64 MiB total. Strict explicit indexes
+  hold one source at a time.
+- **Depth limit.** The engine refuses to retain more than 128 MiB of sorted
+  rows. A deep offset can reach that before the matches end, even when it came
+  from `nextOffset`, and returns `RESULT_TOO_LARGE`. In the same index offset
+  199,999 failed. The threshold depends on path and name lengths.
 - **When to revisit.** A separate optimization stage may change the storage
   format. It follows the merge of this slice and Graph Extensions into `main`
   and precedes connecting Context. Its target is a search under 100 ms with
-  5,000 files, confirmed by measurement. That stage also decides which checks
-  belong to a query and which to publication. No design is chosen yet.
+  5,000 files, confirmed by measurement. The decision does not say whether
+  that means strict or snapshot-only, so the stage must report both until the
+  owner names one. It also decides which checks belong to a query and which to
+  publication. No design is chosen yet.
 
 ## Output contract
 
@@ -198,7 +211,9 @@ If necessary shorten a page or choice list from the tail, update omitted
 and nextOffset where applicable and continue from the actual returned count.
 If fewer than 20 choices fit, use that count for the search continuation.
 If even one required hit cannot fit or its ID exceeds the input cap, refuse
-with RESULT_TOO_LARGE. Never emit a partial object. Output I/O failure can
+with RESULT_TOO_LARGE. The same code reports an offset too deep for the
+engine to sort, see [read cost](#accepted-read-cost). Narrow the query then.
+Never emit a partial object. Output I/O failure can
 prevent error delivery. In text mode print snapshot, freshness, coverage,
 omitted and next offset followed by one escaped `path:line name kind id`
 per hit and the three ranges. Send text errors and choices with available

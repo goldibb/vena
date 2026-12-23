@@ -87,7 +87,7 @@ For a follow-up, copy the graph `snapshot` and the selected ID or `nextOffset` f
 ./vena search create --cache "$cache" --snapshot "$token" --offset "$next" --json
 ```
 
-Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
+Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. Memory grows with the offset. If a very deep page returns `RESULT_TOO_LARGE`, use a longer prefix. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
 
 To verify result counts and page boundaries, search and exact name lookup read the stored facts of every indexed file, even in snapshot-only mode. These records include call sites, so the cost grows with calls as well as declarations. Lookup by ID reads one file’s facts for a hit and every file’s before reporting a miss.
 
