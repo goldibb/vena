@@ -132,10 +132,29 @@ priv fn well_formed(decl: Declaration) -> bool {
         (decl.stop <= decl.body && decl.body < decl.body_end && decl.body_end <= decl.end))
 }
 
+// Keep only declaration evidence for each selected file. Multiple hits
+// in the same file share one decode and constant-time lookups by start.
+priv struct DeclarationIndex {
+    facts: FileFacts, duplicate: Set<str>, positions: Map<u32, u64>,
+}
+
+priv fn declaration_index(mut db: bsqlite.Database, path: str) -> DeclarationIndex needs { std.sys.Fs } fails { bsqlite.Error } {
+    let facts = reuse_facts(mut db, path)?
+    facts.sites = []
+    let positions: Map<u32, u64> = Map.new()
+    for i in 0..facts.declarations.len() {
+        let start = facts.declarations[i].start
+        if positions.contains(start) { fail .Corrupt }
+        positions.insert(start, i)
+    }
+    let duplicate = duplicate_names(facts)
+    DeclarationIndex { facts: move facts, duplicate: move duplicate, positions: move positions }
+}
+
 priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, sources: Map<str, str>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
     let page = Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
     let rows = page_rows(mut db, opts, mut page)?
-    let files: Map<str, FileFacts> = Map.new()
+    let files: Map<str, DeclarationIndex> = Map.new()
     for i in 0..rows.len() {
         let id = text_cell(rows, i, 0)?
         let path = text_cell(rows, i, 1)?
@@ -144,10 +163,11 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         if id.len() > MAX_KEY_BYTES { return Page { code: "RESULT_TOO_LARGE" } }
         if !info.digests.contains(path) || !valid_key(id) || name.is_empty() || name != decl.name || !well_formed(decl) { fail .Corrupt }
         if opts.strict && !valid_decl(sources.get_view(path) ?? fail .Corrupt, decl) { fail .Corrupt }
-        if !files.contains(path) { files.insert(path.clone(), reuse_facts(mut db, path)?) }
-        let facts = files.get_view(path) ?? fail .Corrupt
-        let key = symbol_key(path, facts, name)
-        if id != key && id != "$key@${decl.start}" { fail .Corrupt }
+        if !files.contains(path) { files.insert(path.clone(), declaration_index(mut db, path)?) }
+        let index = files.get_view(path) ?? fail .Corrupt
+        let position = index.positions.lookup(decl.start) ?? fail .Corrupt
+        let facts = index.facts
+        if facts.declarations[position] != decl || declaration_key(path, facts, index.duplicate, decl) != id { fail .Corrupt }
         let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
         page.hits.push(SearchHit {
             id: "id:$id", name: move name, path: move path, language: move lang, pkg: facts.pkg.clone(),

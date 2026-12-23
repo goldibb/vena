@@ -126,6 +126,20 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b"b.tsx:1 save function id:" in run("search", "save", "--cache", cache).stdout
     index()
     query("search", "save", *pin)
+    # Valid JSON and syntactically valid IDs can still contradict FileFacts.
+    image = db.read_bytes()
+    for sql in (
+        "update graph_symbols set declaration=json_set(declaration,'$.line',999) where name='save' and path='a.ts'",
+        "update graph_symbols set declaration=json_set(declaration,'$.visibility','invalid') where name='save' and path='a.ts'",
+        "update graph_symbols set id=id||'@16' where path='a.ts' and name='save'",
+        "update graph_symbols set id=substr(id,1,length(id)-2) where path='c.ts' and id like '%@9'",
+    ):
+        with sqlite3.connect(db) as con:
+            assert con.execute(sql).rowcount == 1
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
     stamp = (root/"a.ts").stat().st_mtime_ns
     write({"a.ts": files["a.ts"].replace("save", "Save")})
     os.utime(root/"a.ts", ns=(stamp, stamp))
@@ -160,6 +174,14 @@ with tempfile.TemporaryDirectory() as tmp:
            "a.ts": "function saveZ() {}", "zz.ts": "function save() {}"})
     index()
     assert paths(query("search", "save")["results"]) == ["zz.ts", "z.ts", "a.ts"]
+    with sqlite3.connect(db) as con:
+        con.executescript("""
+            create temp table original as select * from graph_symbols;
+            delete from graph_symbols;
+            insert into graph_symbols select * from original order by id;
+        """)
+        assert con.execute("select id from graph_symbols where name='f' order by rowid").fetchone()[0].endswith("@109")
+    con.close()
     assert query("search", "f", "--limit", "1")["results"][0]["id"].endswith("@9")
     assert query("search", "f")["results"][1]["id"].endswith("@109")
     write({"x.ts": "function f() {}"})

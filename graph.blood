@@ -2,7 +2,7 @@ namespace vena
 
 /// Extraction is independent of the manifest. Offsets always refer to the
 /// exact hashed bytes. Zero body offsets denote a declaration without a body.
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 priv struct Declaration {
     name: str, visibility: str, start: u32, stop: u32, line: u32,
     extent: u32, end: u32, body: u32, body_end: u32,
