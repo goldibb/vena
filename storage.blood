@@ -59,16 +59,53 @@ priv fn save_file(mut db: bsqlite.Database, path: str, digest: str, graph: Graph
     }
 }
 
+priv extern service Publication {
+    fn begin(path: [u8]) -> i32 = "vena_begin"
+    fn finish(path: [u8], fd: i32, publish: i32) -> i32 = "vena_finish"
+}
+
 /// Each invocation supplies the entire desired file set. Closing before COMMIT rolls back.
-priv fn refresh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser } fails { bsqlite.Error } {
+priv fn refresh(args: Vec<str>, scope: IndexScope) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser, Publication } fails { bsqlite.Error } {
     let full = args[3] == "--full"
     let first: u64 = if full { 4 } else { 3 }
-    if args.len() <= first || args[2].is_empty() || supported(args[2]) { return usage() }
+    if args.len() <= first || supported(scope.path) { return usage() }
     let inputs: Vec<PathInput> = []
     let paths: Set<str> = Set.new()
     let code = validate_inputs(args, first, mut paths, mut inputs)
     if code != 0 { return code }
-    let db = bsqlite.Database.open_rw(args[2])?
+    for file in inputs {
+        if !scoped_input(file.key, scope.root) {
+            std.sys.Stdio.eprintln("index input outside checkout")
+            return 2
+        }
+    }
+    let path = scope.path
+    let fd = Publication.begin(path)
+    if fd < 0 {
+        if fd == -2 { std.sys.Stdio.eprintln("INDEX_BUSY") }
+        else { std.sys.Stdio.eprintln("cannot prepare private index copy") }
+        return 1
+    }
+    let stats = ""
+    let status = try { stage("$path.next", scope.root, inputs, paths, full, mut stats)? } catch {
+        err => {
+            let _ = Publication.finish(path, fd, 0)
+            fail err
+        },
+    }
+    let publish: i32 = if status == 0 { 1 } else { 0 }
+    if Publication.finish(path, fd, publish) != 0 {
+        std.sys.Stdio.eprintln("index publication failed")
+        return 1
+    }
+    if status != 0 { return status }
+    std.sys.Stdio.write_out(std.bytes.of_str(stats)) ?? return 1
+    0
+}
+
+/// Close the database before the writer publishes or discards the staging file.
+priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, full: bool, mut stats: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
     setup(mut db, full)?
     let old = db.query("SELECT path, digest FROM vena_files")?
@@ -85,21 +122,27 @@ priv fn refresh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParse
     }
     let parsed: u64 = 0
     let reused: u64 = 0
+    let identity: Vec<str> = []
     for file in inputs {
         let path = file.key
+        if !scoped_input(path, root) { fail .Unsupported }
         let src = std.sys.Fs.read_text(path) ?? {
             std.sys.Stdio.eprintln("cannot read $path")
             return 1
         }
         let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
         let digest = "v3.1:$hash"
+        let display = if root.is_empty() { file.display.clone() } else { std.path.relative(root, path) }
+        let entry: Vec<str> = [path.clone(), digest.clone(), display.clone()]
+        identity.push(std.json.encode(entry))
         if !full && previous.lookup(path) == .Some(digest.clone()) {
-            let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE path = ? AND display <> ?", [sql_text(file.display), sql_text(path), sql_text(file.display)])?
+            let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE path = ? AND display <> ?", [sql_text(display), sql_text(path), sql_text(display)])?
             reused += 1
             continue
         }
         let graph = empty_graph()
-        if !collect(mut graph, file, src) {
+        let input = PathInput { key: path.clone(), display: move display }
+        if !collect(mut graph, input, src) {
             std.sys.Stdio.eprintln("parse failure or node limit exceeded: $path")
             return 1
         }
@@ -112,20 +155,48 @@ priv fn refresh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParse
         std.sys.Stdio.eprintln("mixed Go packages")
         return 1
     }
+    identity.sort()
+    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(identity))))
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
+    let _ = db.exec("DELETE FROM vena_snapshot")?
+    let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
     let _ = db.exec("COMMIT")?
-    std.sys.Stdio.write_out(std.bytes.of_str("parsed=$parsed reused=$reused removed=$removed\n")) ?? return 1
+    stats = "parsed=$parsed reused=$reused removed=$removed\n"
     0
 }
 
-priv fn lookup_snapshot(path: str, target: str, strict: bool) -> Option<Answer> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
+priv fn lookup_snapshot(scope: IndexScope, target: str, strict: bool) -> Option<Answer> needs { std.sys.Fs } fails { bsqlite.Error } {
+    // A rename between open and bsqlite's inode check produces Busy.
+    // Retry the whole read on a new descriptor, never a partial result.
+    for _ in 0..4 {
+        if !scope.root.is_empty() && (std.path.resolve(".") ?? "") != scope.root {
+            return .None
+        }
+        let attempt = try { read_generation(scope, target, strict)? }
+        match attempt {
+            .Ok(answer) => return move answer,
+            .Err(e) => { if !(e is .Busy) { fail e } },
+        }
+    }
+    fail .Busy
+}
+
+priv fn read_generation(scope: IndexScope, target: str, strict: bool) -> Option<Answer> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
     check_format(mut db)?
     let files: Set<str> = Set.new()
+    let token = if strict || !scope.root.is_empty() {
+        let state = db.query("SELECT token, root FROM vena_snapshot")?
+        if state.len() != 1 { fail .Corrupt }
+        if !scope.root.is_empty() && text_cell(state, 0, 1)? != scope.root { return .None }
+        text_cell(state, 0, 0)?
+    } else { "" }
     let manifest = db.query("SELECT path, digest FROM vena_files")?
     for i in 0..manifest.len() {
         let file = text_cell(manifest, i, 0)?
+        if !scoped_input(file, scope.root) { return .None }
         if strict {
             let src = std.sys.Fs.read_text(file) ?? return .None
             let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
@@ -140,7 +211,7 @@ priv fn lookup_snapshot(path: str, target: str, strict: bool) -> Option<Answer> 
     }
     let defs = db.query_params(defs_sql, [sql_text(target)])?
     if defs.len() != 1 {
-        return .Some(Answer { count: defs.len(), hits: [] })
+        return .Some(Answer { count: defs.len(), hits: [], snapshot: move token })
     }
     let def = Definition { path: text_cell(defs, 0, 0)?, name: target.clone(), visibility: text_cell(defs, 0, 1)? }
     let hits: Vec<Location> = []
@@ -157,13 +228,21 @@ priv fn lookup_snapshot(path: str, target: str, strict: bool) -> Option<Answer> 
             let value = page.cell(i, 4) ?? fail .Corrupt
             let line = value.as_i64() ?? fail .Corrupt
             if line < 1 || line > 4294967295 { fail .Corrupt }
-            let hit = Location { display: text_cell(page, i, 3)?, line: line.to_u32(), owner: text_cell(page, i, 5)? }
-            let site = Call { path: text_cell(page, i, 1)?, name: target.clone(), spec: text_cell(page, i, 2)?, hit: move hit }
+            // Older caches may store an absolute alias that now points to another checkout.
+            let site_path = text_cell(page, i, 1)?
+            if !files.contains(site_path) { fail .Corrupt }
+            let display = if scope.root.is_empty() {
+                text_cell(page, i, 3)?
+            } else {
+                std.path.relative(scope.root, site_path)
+            }
+            let hit = Location { display: move display, line: line.to_u32(), owner: text_cell(page, i, 5)? }
+            let site = Call { path: move site_path, name: target.clone(), spec: text_cell(page, i, 2)?, hit: move hit }
             if matches(def, site, files) {
                 if strict {
                     payload += site.hit.display.len() + site.hit.owner.len()
                     if hits.len() >= MCP_MAX_HITS || payload > MCP_MAX_DATA {
-                        return .Some(Answer { count: 1, hits: [], too_large: true })
+                        return .Some(Answer { count: 1, hits: [], too_large: true, snapshot: move token })
                     }
                 }
                 hits.push(move site.hit)
@@ -171,11 +250,16 @@ priv fn lookup_snapshot(path: str, target: str, strict: bool) -> Option<Answer> 
         }
         if page.len() < 32 { break }
     }
-    .Some(ordered_answer(move hits))
+    let answer = ordered_answer(move hits)
+    answer.snapshot = move token
+    .Some(move answer)
 }
 
-priv fn cached(path: str, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let answer = lookup_snapshot(path, target, false)? ?? return 1
+priv fn cached(scope: IndexScope, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let answer = lookup_snapshot(scope, target, false)? ?? {
+        std.sys.Stdio.eprintln("snapshot outside checkout")
+        return 1
+    }
     std.sys.Stdio.eprintln("indexed snapshot only: disk changes are unchecked")
     report(answer, target)
 }

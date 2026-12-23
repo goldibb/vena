@@ -101,6 +101,17 @@ function Outer() {
 }""",
         }, ["x.tsx:8 Outer"])
 
+    def test_alias_preserves_internal_link(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        alias = self.root / "alias"
+        alias.symlink_to(repo)
+        (repo / "self").symlink_to(".")
+        (repo / "api.ts").write_text("export function F(){}")
+        (repo / "client.ts").write_text("import {F} from './self/api'; function C(){F()}")
+        for path in ["self/api.ts", alias / "self/api.ts"]:
+            self.assertEqual(self.cli("callers", "F", path, "client.ts", cwd=repo), ["client.ts:1 C"])
+
     def test_numeric(self):
         (self.root / "x:y.go").write_text("package p\nfunc A(){F()}\n" + "\n"*7 + "func B(){F()}\nfunc F(){}\n")
         expect = ["x:y.go:2 A", "x:y.go:10 B"]

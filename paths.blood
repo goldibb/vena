@@ -9,6 +9,25 @@ priv fn supported(path: str) -> bool {
     path.ends_with(".go") || path.ends_with(".ts") || path.ends_with(".tsx")
 }
 
+/// Fold an absolute alias of the checkout prefix (e.g. /tmp on macOS).
+/// Keep module symlinks below that prefix intact for imports and freshness.
+priv fn module_key(cwd: str, path: str) -> str needs { std.sys.Fs } {
+    let key = std.path.normalize(std.path.join(cwd, path))
+    if is_within(key, cwd) { return key }
+    let dir = std.path.parent(key) ?? return key
+    let prefix = ""
+    while dir != "/" {
+        if (std.path.resolve(dir) ?? "") == cwd {
+            prefix = dir.clone()
+        }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir { break }
+        dir = move parent
+    }
+    if prefix.is_empty() { return key }
+    std.path.join(cwd, std.path.relative(prefix, key))
+}
+
 priv fn validate_inputs(args: Vec<str>, first: u64, mut files: Set<str>, mut inputs: Vec<PathInput>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let cwd = std.path.resolve(".") ?? return 1
     let physical: Set<str> = Set.new()
@@ -24,7 +43,7 @@ priv fn validate_inputs(args: Vec<str>, first: u64, mut files: Set<str>, mut inp
             return 1
         }
         // Preserve the supplied module path for imports and future freshness checks.
-        let key = std.path.normalize(std.path.join(cwd, path))
+        let key = module_key(cwd, path)
         let canonical = std.path.resolve(key) ?? return 1
         if canonical != resolved || physical.contains(resolved) || files.contains(key) {
             std.sys.Stdio.eprintln("ambiguous or duplicate input: $path")

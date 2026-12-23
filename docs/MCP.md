@@ -2,9 +2,11 @@
 
 ## Implemented and tested
 
-Launch `./vena mcp --db /absolute/path/to/index.db` as a stdio subprocess. Use a trusted dedicated database. The v3 index stores absolute paths with symlink names preserved for freshness checks. Relative result paths refer to the indexing directory. The server trusts the paths stored in the database. It does not sandbox or discover sources. Restrict remote agents to synthetic or public fixtures. Responses contain paths, line numbers and caller names.
+Launch `./vena mcp --db /absolute/path/to/index.db` as a stdio subprocess. Use a trusted dedicated database. The v3 index stores absolute paths with symlink names preserved for freshness checks. Scoped results are relative to the verified checkout root. In explicit database mode, relative paths refer to the indexing directory. The server trusts the paths stored in the database. It does not sandbox or discover sources. Restrict remote agents to synthetic or public fixtures. Responses contain paths, line numbers and caller names.
 
-A repeated `initialize` request returns JSON-RPC error `-32600` (Already initialized). Concurrent writers can cause transient `INDEX_UNAVAILABLE` responses. Use one writer and retry after refresh completes.
+A repeated `initialize` request returns JSON-RPC error `-32600` (Already initialized). Use [scoped publication](CONCURRENCY_PROBE.md) for concurrent readers. A transient storage lock can return `INDEX_BUSY`.
+
+A successful response contains a 64-character lowercase hexadecimal `snapshot` token derived from the sorted input paths, display spellings and versioned content hashes. Pass it back as an optional second argument alongside `target`. If disk contents still match the index but the supplied token differs, the tool returns `STALE_CONTEXT` with `currentSnapshot`. Re-query without the old token to obtain fresh results.
 
 The single read-only tool `vena_callers` takes `{"target":"CreateProject"}`. It accepts an exact name of up to 256 UTF-8 bytes. Each call opens a new read transaction and verifies the content digests of all previously indexed files. Changed or missing files produce STALE_INDEX. Refresh through the CLI with the complete file set. New files outside that manifest are invisible. Checking is linear in source bytes and cannot prevent subsequent edits. CLI snapshot queries still skip this check.
 
@@ -25,7 +27,7 @@ The agent inferred the two broken call sites from its first answer. Vena does no
 
 ## Proposed extensions
 
-The following design describes the broader target protocol. The current tool does not implement optional arguments, snapshot tokens, full evidence envelopes or additional tools.
+The following design describes the broader target protocol. The current tool does not implement full evidence envelopes or additional tools.
 
 Implement [2025-11-25 lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle), [stdio](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and [tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). Test the selected client version before promising compatibility. Use pkg/jsonrpc for envelopes only. Negotiate initialize, await notifications/initialized, handle ping, tools/list and tools/call. No responses to notifications. UTF-8 newline-delimited messages, protocol only on stdout. Enforce a 64 KiB input line and 256 KiB serialized response cap, bounded processing and clean EOF.
 

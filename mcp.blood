@@ -4,6 +4,7 @@ namespace vena
 @std.Json(deny_unknown_fields)
 priv struct ToolArgs {
     target: str,
+    @std.Json(default: true) snapshot: Option<str>,
 }
 
 @derive(std.Json)
@@ -39,24 +40,51 @@ priv fn tool_error(id: jsonrpc.Id, code: str) -> std.bytes.Bytes {
     tool_result(id, "{\"error\":\"$code\"}", true)
 }
 
-priv fn call_tool(id: jsonrpc.Id, params: str, db: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+priv fn call_tool(id: jsonrpc.Id, params: str, db: IndexScope) -> std.bytes.Bytes needs { std.sys.Fs } {
     let call = std.json.decode<ToolCall>(params) ?? return rpc_error(id, -32602, "Expected target")
     let target = call.arguments.target
     if call.name != "vena_callers" || target.trim().is_empty() || target.len() > 256 {
         return rpc_error(id, -32602, "Invalid tool or target")
     }
-    let snapshot = lookup_snapshot(db, target, true) ?? return tool_error(id, "INDEX_UNAVAILABLE")
+    // Option maps both absent and JSON null to None. Only omission is valid.
+    if call.arguments.snapshot is .Some(token) {
+        if token.len() != 64 { return rpc_error(id, -32602, "Invalid snapshot") }
+        for i in 0..token.len() {
+            let b = token.byte(i)
+            if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) {
+                return rpc_error(id, -32602, "Invalid snapshot")
+            }
+        }
+    } else {
+        let doc = std.json.decode<std.json.Value>(params) ?? return rpc_error(id, -32602, "Invalid params")
+        let args = doc.get("arguments") ?? return rpc_error(id, -32602, "Missing arguments")
+        if (try { args.get("snapshot")? }) is .Ok {
+            return rpc_error(id, -32602, "Invalid snapshot")
+        }
+    }
+    let snapshot = try { lookup_snapshot(db, target, true)? } catch {
+        err => {
+            if err is .Busy { return tool_error(id, "INDEX_BUSY") }
+            return tool_error(id, "INDEX_UNAVAILABLE")
+        },
+    }
     let answer = snapshot ?? return tool_error(id, "STALE_INDEX")
+    let current = std.json.encode(answer.snapshot)
+    if call.arguments.snapshot is .Some(expected) {
+        if expected != answer.snapshot {
+            return tool_result(id, "{\"error\":\"STALE_CONTEXT\",\"currentSnapshot\":$current}", true)
+        }
+    }
     if answer.count == 0 { return tool_error(id, "TARGET_NOT_FOUND") }
     if answer.count > 1 { return tool_error(id, "AMBIGUOUS_TARGET") }
     if answer.too_large { return tool_error(id, "RESULT_TOO_LARGE") }
     let hits = std.json.encode(answer.hits)
-    let data = "{\"freshness\":\"checked\",\"evidence\":\"syntax candidates\",\"coverage\":\"indexed manifest only\",\"results\":$hits}"
+    let data = "{\"snapshot\":$current,\"freshness\":\"checked\",\"evidence\":\"syntax candidates\",\"coverage\":\"indexed manifest only\",\"results\":$hits}"
     if data.len() > MCP_MAX_DATA { return tool_error(id, "RESULT_TOO_LARGE") }
     tool_result(id, data, false)
 }
 
-priv fn request(req: jsonrpc.Request, mut phase: u8, db: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+priv fn request(req: jsonrpc.Request, mut phase: u8, db: IndexScope) -> std.bytes.Bytes needs { std.sys.Fs } {
     let id = req.id
     if id is .Null { return rpc_error(id, -32600, "Invalid ID") }
     if req.method == "ping" { return result(id, "{}") }
@@ -74,13 +102,13 @@ priv fn request(req: jsonrpc.Request, mut phase: u8, db: str) -> std.bytes.Bytes
     }
     if phase != 2 { return rpc_error(id, -32600, "Initialize first") }
     if req.method == "tools/list" {
-        return result(id, "{\"tools\":[{\"name\":\"vena_callers\",\"description\":\"Find syntax candidates calling one exact function name in a fixed local index. On STALE_INDEX refresh with vena index.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256}},\"required\":[\"target\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}]}")
+        return result(id, "{\"tools\":[{\"name\":\"vena_callers\",\"description\":\"Find syntax candidates calling one exact function name in a fixed local index. On STALE_INDEX refresh with vena index.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256},\"snapshot\":{\"type\":\"string\",\"minLength\":64,\"maxLength\":64,\"pattern\":\"^[0-9a-f]{64}$\"}},\"required\":[\"target\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}]}")
     }
     if req.method == "tools/call" { return call_tool(id, params, db) }
     rpc_error(id, -32601, "Method not found")
 }
 
-priv fn dispatch(line: [u8], mut phase: u8, db: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+priv fn dispatch(line: [u8], mut phase: u8, db: IndexScope) -> std.bytes.Bytes needs { std.sys.Fs } {
     let msg = try { jsonrpc.parse_message_bytes(line)? } catch {
         err => {
             if err.kind is .ParseError { return rpc_error(.Null, -32700, "Parse error") }
@@ -97,7 +125,7 @@ priv fn dispatch(line: [u8], mut phase: u8, db: str) -> std.bytes.Bytes needs { 
     }
 }
 
-priv fn serve(db: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+priv fn serve(db: IndexScope) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let phase: u8 = 0
     let chunk = std.bytes.Bytes.new()
     let line = std.bytes.Bytes.new()

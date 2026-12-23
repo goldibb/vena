@@ -110,6 +110,7 @@ priv struct Answer {
     count: u64,
     hits: Vec<str>,
     too_large: bool = false,
+    snapshot: str = "",
 }
 
 priv fn callers(graph: Graph, files: Set<str>, target: str) -> Answer {
@@ -152,31 +153,32 @@ priv fn report(answer: Answer, target: str) -> u8 needs { std.sys.Stdio } {
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: vena mcp --db DB | vena index --db DB [--full] FILE ... | vena callers NAME (--db DB | FILE ...)")
+    std.sys.Stdio.eprintln("usage: vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] FILE ... | vena callers NAME (--db DB | --cache DIR | FILE ...)")
     2
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, GoParser, WebParser } {
+    provide { std.sys.Host, GoParser, WebParser, Publication } {
         let args = std.os.args()
         if args.is_empty() { return usage() }
         if args[0] == "mcp" {
-            if args.len() != 3 || args[1] != "--db" || args[2].is_empty() {
-                return usage()
-            }
-            return serve(args[2])
+            if args.len() != 3 { return usage() }
+            let scope = index_scope(args[1], args[2]) ?? return usage()
+            return serve(scope)
         }
         if args[0] == "index" {
-            if args.len() < 4 || args[1] != "--db" { return usage() }
-            return try { refresh(args)? } catch { e => {
+            if args.len() < 4 { return usage() }
+            let scope = index_scope(args[1], args[2]) ?? return usage()
+            return try { refresh(args, scope)? } catch { e => {
                 std.sys.Stdio.eprintln("index failed: $e")
                 1
             } }
         }
         if args[0] != "callers" || args.len() < 3 { return usage() }
-        if args[2] == "--db" {
+        if args[2] == "--db" || args[2] == "--cache" {
             if args.len() != 4 || args[3].is_empty() { return usage() }
-            return try { cached(args[3], args[1])? } catch { e => {
+            let scope = index_scope(args[2], args[3]) ?? return usage()
+            return try { cached(scope, args[1])? } catch { e => {
                 std.sys.Stdio.eprintln("cannot read index: $e")
                 1
             } }

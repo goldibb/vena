@@ -1,0 +1,33 @@
+namespace vena
+
+/// Whether `path` equals or lies strictly inside `dir`.
+/// Both arguments must already be resolved/canonical (symlinks followed,
+/// `.` and `..` folded) so that `is_under_in`'s text comparison is sound.
+priv fn is_within(path: str, dir: str) -> bool {
+    path == dir || std.path.is_under_in(std.path.host_flavor(), path, dir)
+}
+
+priv struct IndexScope {
+    path: str,
+    root: str,
+}
+
+/// Explicit databases are trusted. Scoped caches use the current checkout root.
+priv fn index_scope(flag: str, dir: str) -> Option<IndexScope> needs { std.sys.Fs } {
+    if dir.is_empty() { return .None }
+    if flag == "--db" { return .Some(IndexScope { path: dir.clone(), root: "" }) }
+    if flag != "--cache" { return .None }
+    let cwd = std.path.resolve(".") ?? return .None
+    let cache_dir = std.path.resolve(dir) ?? return .None
+    let info = std.sys.Fs.stat(cache_dir) ?? return .None
+    if !(info.kind is .Dir) || is_within(cache_dir, cwd) { return .None }
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(cwd)))
+    let path = std.path.join(cache_dir, "$hash.db")
+    .Some(IndexScope { path: move path, root: move cwd })
+}
+
+priv fn scoped_input(path: str, root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return true }
+    let resolved = std.path.resolve(path) ?? return false
+    is_within(path, root) && is_within(resolved, root)
+}

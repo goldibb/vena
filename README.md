@@ -4,7 +4,7 @@
 
 Vena is a proposed offline code intelligence engine for AI agents, written in Blood. Its first question is practical. If I change this function, which callers should I read, why, and does that answer still describe my checkout?
 
-**Four probes work.** One native Blood CLI finds syntax candidates in one Go package and explicitly supplied TypeScript/TSX modules. Use a fresh in-memory scan or a [persistent bsqlite snapshot](docs/INDEX_PROBE.md). A [stdio MCP server](docs/MCP.md) exposes vena_callers. Automatic discovery, worktree isolation and performance comparisons remain future work.
+**Five probes work.** One native Blood CLI finds syntax candidates in one Go package and explicitly supplied TypeScript/TSX modules. Use a fresh in-memory scan or a [persistent bsqlite snapshot](docs/INDEX_PROBE.md). A [stdio MCP server](docs/MCP.md) exposes vena_callers. The [concurrency probe](docs/CONCURRENCY_PROBE.md) isolates worktrees by checkout directory and publishes snapshots atomically. Automatic discovery and performance comparisons remain future work.
 
 With Blood 0.0.19 and Clang on Apple Silicon, from the checkout root:
 
@@ -20,6 +20,9 @@ sh tests/prepare.sh
 sh tests/index.sh  # requires sqlite3 for independent checks
 python3 tests/mcp.py ./vena
 python3 tests/regressions.py ./vena
+python3 tests/publish.py
+python3 tests/worktree.py ./vena
+python3 tests/concurrency.py ./vena
 ./vena callers CreateProject fixtures/go/*.go
 ./vena callers createProject fixtures/web/*.ts fixtures/web/*.tsx
 ./vena callers ProjectForm fixtures/web/*.tsx

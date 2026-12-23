@@ -4,44 +4,10 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
-from threading import Timer
+from stdio_client import start_client, close_client
 import tempfile
 
 binary = Path(sys.argv[1] if len(sys.argv) > 1 else "./vena").resolve()
-def start_client(db):
-    proc = subprocess.Popen([binary, "mcp", "--db", db], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-    watchdog = Timer(60, proc.kill)
-    watchdog.start()
-
-    def send(method, ident=None, params=None):
-        data = {"jsonrpc": "2.0", "method": method}
-        if ident is not None:
-            data["id"] = ident
-        if params is not None:
-            data["params"] = params
-        proc.stdin.write(json.dumps(data).encode() + b"\n")
-        proc.stdin.flush()
-        if ident is not None:
-            response = json.loads(proc.stdout.readline())
-            assert response["id"] == ident, response
-            return response
-
-    def call(target):
-        result = send("tools/call", 4, {"name": "vena_callers", "arguments": {"target": target}})["result"]
-        data = json.loads(result["content"][0]["text"])
-        assert data == result["structuredContent"]
-        assert result["isError"] == ("error" in data)
-        return data
-
-    return proc, watchdog, send, call
-
-
-def close_client(proc, watchdog):
-    watchdog.cancel()
-    proc.stdin.close()
-    proc.wait(timeout=5)
-    assert proc.returncode == 0 and not proc.stdout.read()
-
 
 with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
@@ -55,7 +21,7 @@ with tempfile.TemporaryDirectory() as directory:
         subprocess.run([binary, "index", "--db", db, source, caller], check=True)
 
     refresh()
-    proc, watchdog, send, call = start_client(db)
+    proc, watchdog, send, call = start_client(binary, db)
     try:
         assert "error" in send("tools/list", 0)
         init = send("initialize", 1, {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "probe", "version": "1"}})
@@ -65,6 +31,10 @@ with tempfile.TemporaryDirectory() as directory:
         assert send("initialize", 6, {"protocolVersion": "2025-11-25"})["error"]["code"] == -32600
         tools = send("tools/list", "1")["result"]["tools"]
         assert [t["name"] for t in tools] == ["vena_callers"]
+        for value in (None, "", 42, "a" * 63, "a" * 65, "é" * 32, "z" * 64):
+            args = {"target": "CreateProject", "snapshot": value}
+            invalid = send("tools/call", 7, {"name": "vena_callers", "arguments": args})
+            assert invalid["error"]["code"] == -32602, invalid
         created = call("CreateProject")
         assert created["coverage"] == "indexed manifest only"
         assert created["results"] == [f"{caller}:2 Handle"]
@@ -80,6 +50,7 @@ with tempfile.TemporaryDirectory() as directory:
         assert call("Renamed")["error"] == "STALE_INDEX"
         db.unlink()
         assert call("Renamed")["error"] == "INDEX_UNAVAILABLE"
+        assert send("tools/call", 7, {"name": "vena_callers", "arguments": args})["error"]["code"] == -32602
         assert not db.exists()
         assert send("unknown", 2)["error"]["code"] == -32601
         for args in [{}, {"target": ""}, {"target": "Renamed", "path": "/tmp"}]:
@@ -114,7 +85,7 @@ def check_limits(root):
 
     callers = write_callers(100)
     refresh(callers)
-    proc, watchdog, send, call = start_client(db)
+    proc, watchdog, send, call = start_client(binary, db)
     try:
         send("initialize", 1, {"protocolVersion": "2025-11-25"})
         send("notifications/initialized")
@@ -145,7 +116,7 @@ def check_foreign(root):
     connection.execute("CREATE TABLE notes(body TEXT)")
     connection.commit()
     connection.close()
-    proc, watchdog, send, call = start_client(db)
+    proc, watchdog, send, call = start_client(binary, db)
     try:
         send("initialize", 1, {"protocolVersion": "2025-11-25"})
         send("notifications/initialized")
