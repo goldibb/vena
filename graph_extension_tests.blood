@@ -1,0 +1,55 @@
+namespace vena
+
+test "extension signatures distinguish expressions from initializers" {
+    provide { WebParser } {
+        let graph = empty_graph()
+        graph.scoped = true
+        let src = "export const f = (x: number) => x + 1;"
+        assert index_web(mut graph, PathInput { key: "a.ts", display: "a.ts" }, src)
+        let d = graph.facts.declarations[0]
+        assert d.extent == 13 && d.signature_end == 31 && d.body == 32
+        assert d.exposure == "export"
+        let bad = d.clone()
+        bad.signature_end = 33
+        assert !valid_decl(src, bad)
+        bad.signature_end = 13
+        assert !valid_decl(src, bad)
+    }
+}
+
+test "extension Go visibility uses uppercase letters only" {
+    provide { GoParser } {
+        let graph = empty_graph()
+        let src = "package p\nfunc Ż(\n x int,\n) int { return x }\nfunc ż() {}\nfunc ǅ() {}"
+        assert index_file(mut graph, PathInput { key: "a.go", display: "a.go" }, src)
+        assert graph.facts.declarations[0].signature_end == 32
+        assert graph.facts.declarations[0].exposure == "export"
+        assert graph.facts.declarations[1].exposure == "local"
+        assert graph.facts.declarations[2].exposure == "local"
+    }
+}
+
+test "extension cursor rejects missing and invalid access and orders numeric sites" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let missing = try { open_stream(mut db, "incoming", "F")? }
+        assert missing is .Err(.Corrupt)
+        extension_schema(mut db)?
+        let rows: Vec<StreamRow> = []
+        for n in [109u32, 9u32, 9u32] {
+            rows.push(StreamRow { tag: "incoming", endpoint: "F", path: "a", start: n, stop: n+1,
+                role: "call", relation: "call", site: "a:$n", source: "G", target: "F" })
+        }
+        publish_streams(mut db, mut rows, Preparation {})?
+        let cursor = open_stream(mut db, "incoming", "F")?
+        let first = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
+        assert first.start == 9
+        let second = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
+        assert second.start == 109
+        assert advance_stream(mut db, mut cursor)? is .None
+        let _ = db.exec("DROP INDEX graph_stream_unique")?
+        let invalid = try { open_stream(mut db, "incoming", "F")? }
+        assert invalid is .Err(.Corrupt)
+    }
+}
