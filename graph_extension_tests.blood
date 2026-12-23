@@ -99,7 +99,7 @@ test "extension folds raw duplicates before coverage but charges every decision"
         assert preparation(mut db)?.entries == 1
         let conflict = site.clone()
         conflict.gap = "parameter"
-        assert (try site_counts(FileFacts { sites: [site.clone(), conflict.clone()] })) is .Err(.Corrupt)
+        assert (try site_counts(FileFacts { sites: [move site, move conflict] })) is .Err(.Corrupt)
     }
 }
 
