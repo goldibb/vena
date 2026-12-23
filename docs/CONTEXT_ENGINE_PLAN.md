@@ -144,7 +144,7 @@ Follow the default order in [architecture](ARCHITECTURE.md).
 - The target is mandatory for nonempty evidence. For an incoming site try
   its enclosing callable's complete declaration, then the complete physical
   line containing the site, including its terminator if present. Require the
-  line to lie within the owner's line range. For module scope use only the
+  line content to lie within the owner's byte extent with only whitespace outside it. Require verified lexical boundaries at both ends, including for module lines. Skip the form if proof is missing, a multiline token crosses either boundary or a sibling declaration shares the line. For module scope use only the
   line. Mark callback attribution as supplied by the graph. For an outgoing
   site use the callee signature and cite the source site in the reason.
   Never cut a token or invent an ellipsis. A missing optional form permits
@@ -182,7 +182,13 @@ Drain tiers in order. A deterministic reader work stop between complete
 rows preserves only the proven prefix. Stop both tiers on interruption
 or a positive cap probe in the first direction, so a lower tier cannot
 overtake unseen higher ranks. Continue after ordinary packing omissions.
-Charge work by logical cursor steps, independent of physical batch size.
+Apply the shared preparation limits in GRAPH_READ_CONTRACT.md.
+Allow 204 logical steps across both directions. Charge one before each
+deduplicated cursor advance (including EOF or lookahead) and one per
+direction for its indexed gap summary before traversal. No raw scans.
+Two full directions cost at most 2 × (1 + 100 + 1). Use injected lower
+caps for interruption tests (1 before the first row, 101 after row 100).
+Prefetch and cache hits never change charges.
 Only a logical probe establishes a witness, never incidental prefetch.
 A failed or corrupt read is an error, never a work stop.
 
@@ -206,9 +212,9 @@ An omission cause accounts for an inspected reason that failed to fit.
 Distinct sites survive even if their text matches.
 
 Use the target field order below. For an edge encode those same fields
-then `rule,source,target,siteId,sitePath,siteStart,siteEnd,siteRole,relation,callback,binding`
+then `rule,siteId,sitePath,siteStart,siteEnd,siteRole,relation,callback,binding`
 in that order. Here `id` identifies the excerpt owner (module ID for a
-module line), `role` is incoming or outgoing, `rule` is the decision reason,
+module line). For incoming, source is id and target is the resolved envelope ID. For outgoing reverse the pair. Do not serialize either endpoint again. Here `role` is incoming or outgoing, `rule` is the decision reason,
 `callback` is boolean and `binding` is the import site ID or null. Use
 `syntax-v2` for current decision provenance and the actual version after
 migration. The envelope supplies publication and syntax class. All
@@ -344,8 +350,9 @@ acceptance cases. Letters identify independent synthetic oracles.
 
 | Finding and case | Stimulus and required outcome |
 |---|---|
+| M · lexical boundaries | Place a call before a multiline comment opening or across a template boundary. If the full owner cannot fit, omit the unsafe line. Repeat with a sibling declaration on the same line and a safe isolated line as positive control. |
 | A · opening and provenance | At 4000, understand returns full F then G then H. Callers returns F signature then G then H, dependencies F signature then H then G. G has both sites in numeric order. H is justified by [21,22). Reverse insertion, duplicate provider facts and reopen without changing bytes. Add H → F and F → F. Expect one hop, two directional reasons for the self-site and no repeated source. |
-| B · shared 1, global cursor | Insert 102 outgoing synthetic sites in reverse, one path, starts 9, 10, …, 110, with earliest callee declaration at site 102. Expect inspected starts 9 through 108, witness 109, no site 110 or lower tier. Repeat incoming with module lines, ties and fallback. Require identical prefixes at different batch sizes. Missing bounded access fails closed. |
+| B · shared 1, global cursor | Insert 102 outgoing synthetic sites in reverse, one path, starts 9, 10, …, 110, with earliest callee declaration at the 102nd site (start 110). Expect inspected starts 9 through 108, witness 109, no site 110 or lower tier. Repeat incoming with module lines, ties and fallback. Require identical prefixes at different batch sizes. Missing bounded access fails closed. |
 | C · Astra tail | Test each direction first. At 100 rows plus EOF expect complete. At 101 expect observed_more and 100 inspected. Stop just after row 100 of exactly 100 without probing and require unknown. Stop before row one and require zero inspected neighbors with unknown remainder. Both work stops truncate. A completed empty direction permits the next tier. |
 | D · shared 2, checked signatures | With LF, `func Ż(\n x int,\n) int { return x }` has signature [0,22) and exported name. Lowercase ż is local. `function f(x: number): void;` gives [0,28) without body. `export const f = (x: number) => x + 1;` gives [13,31), including parameters and arrow. Use standalone declaration buffers. Reject a split Ż, a range ending inside the name, a missing schema and a signature consuming the expression. Explicit unsupported signature gives no_span when required. |
 | E · shared 3, freshness | Same-size edit with restored mtime, new eligible file, ignore removal, symlink swap or unreadable subtree with an old token gives STALE_INDEX. After refresh the old token gives STALE_CONTEXT. Persist a write after hashing through release, including a miss and ambiguity. Require STALE_INDEX and zero released evidence. Corrupt metadata or wrong root gives INDEX_UNAVAILABLE. |
@@ -370,13 +377,13 @@ code quality before integration.
 |---|---|---|
 | 1 · contract | Graph adapter owner labels A–F and freezes cursor, spans and lifetime with synthetic records | 2–3 |
 | 2 · prototype | Blood selector owner implements in-memory selection, G–J and omission invariants against stage 1 | 3–5 |
-| 3 · graph prerequisites | Publisher owner adds checked extraction, visibility, rebuild, ordered access and coverage after stage 1 | 5–9 |
+| 3 · graph prerequisites | Publisher owner adds the shared GRAPH_READ_CONTRACT.md prerequisites after stage 1 | 6–10 |
 | 4 · strict local preview | Workspace and CLI owner connects stages 2 and 3 to the shared reader and exercises E–F, K–L | 3–5 |
 | 5 · opt-in transport | MCP owner adds separately authorized schema, launch controls and K–L parity after stage 4 | 2–3 |
 | 6 · hardening | Test owner exercises resource limits, isolation, replay and review fixes | 2–4 |
 
 Allow 5–8 person-days for the synthetic prototype, 12–20 through
-hardening with ready graph primitives or 17–29 including stage 3 once.
+hardening with ready graph primitives or 18–30 including stage 3 once.
 These are effort estimates assuming the shared Search reader exists.
 Exclude that reader's implementation, Impact-specific change descriptors,
 external review turnaround, dependencies, production rollout and tokenizer

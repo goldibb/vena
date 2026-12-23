@@ -8,7 +8,7 @@ schema change or implementation approval follows from this plan.
 
 ## Pre-edit input and first failing case
 
-Take one pinned graph, a token-qualified symbol ID or unique exact name,
+Take one pinned graph, a Search ID (`id:<hex>[@N]`, optional separate snapshot, unpinned selects current) or unique exact name,
 depth 1–3 (default 1) and group limit 1–100 (default 20). Reject invalid
 limits. Use these original LF-terminated files in the checkout root.
 `fee.go` contains `package p\nfunc Fee() {}\n`. The bytes of `use.go` are
@@ -91,7 +91,9 @@ Use one Blood breadth queue over incoming dependencies, keyed by side,
 seed and node. Store consumer → dependency. Start every admitted seed at
 zero and mark it visited. Expand only bound calls, stopping at module
 owners and the requested depth. Keep callback attribution. Imports, JSX,
-value and type references where supported are terminal at one extra hop.
+value and type references where supported are terminal. Expand only distances 0 through depth−1. Every step including
+a gap costs one hop. At depth one include Bill calling Fee but exclude
+imports of Bill until depth two. Never enqueue terminal evidence.
 Keep them separate from calls. Excluded uses are diagnostics only.
 
 Use one total order before paging. Within a priority group compare relative
@@ -110,18 +112,25 @@ limited page cannot repair it.
    of site tuples lexicographically **from seed outward**. Reverse only
    for display. A gap ends the outward search at its failed decision.
    Map a single pre-edit image to one side with one selected seed.
-2. Stage a complete distance layer across all sides and seeds before
-   committing any of its findings. Extend the previous frontier in witness
-   order. Stage references and gaps even if read before calls. Sort the
-   complete layer by the result order above. Keep the minimum witness per call owner at shortest distance
-   and one predecessor. Group terminal uses by kind, owner, relation and
-   site per seed and side. Deduplicate identical site/relation/endpoint
-   edges across providers. Count distinct sites per inspected owner pair
-   and retain the first two in tuple order. Only committed call owners
-   enter the next frontier.
+2. For each side and seed stream calls first, then references, then
+   gaps. Within kind visit the frontier in outward witness order, each
+   parent in numeric site order. Merge tagged lookup streams in that
+   order with stable key tie-breaks. Require ordered seeks before enabling
+   this walk. Equal-length parent prefixes in order followed by sorted
+   steps produce globally ordered witnesses within the kind.
+   First occurrence wins for every group (shortest distance then least
+   full outward path). Group calls by owner and terminals by kind, owner,
+   relation and normalized lookup key for gaps or referenced endpoint
+   for references, per seed and side. Preserve all failed-step alternatives.
+   Deduplicate provider edges. Count distinct sites and retain the first
+   two in tuple order per group. Only call owners enter the next frontier.
+   Commit each complete group representative immediately. Until exhaustion
+   label counts as lower bounds and samples as provisional. Stop at the
+   requested group limit with unknown tail unless exhaustion is proven.
+   Advance distance only after completing all streams at this distance.
 3. Never requeue a visited owner or list the seed as a consumer. Record
    self and ancestor edges in the seed summary, with count and first two
-   distinct proofs in outward order per seed across committed layers.
+   distinct proofs in outward order per seed across committed rows.
    Include the predecessor segment proving ancestry. A cross edge to a
    visited peer proves no recursion. Do not enumerate cycles.
 4. Charge at most 2,000 distinct call states including roots and 10,000
@@ -130,7 +139,7 @@ limited page cannot repair it.
    lookahead and logical reads served from shared pages. Bound each page
    by the remaining allowance. Apply the per-image fact limits below to single-image reads too.
    Require publisher-verified size counters before decoding. Keep logical charges independent of caching and insertion order.
-5. On interruption discard the unfinished layer including its cycle updates.
+5. On interruption keep the ordered prefix, discard any incomplete row and mark cycle counts partial.
    Retain work charges and earlier complete layers. Report the reason,
    affected sides and seeds, and unknown remainder including untouched
    frontiers. At the exact cap require positive end evidence to declare
@@ -151,9 +160,11 @@ path hops and omission reasons. Never traverse a gap or join sides.
 | A → C precedes both A → B sites, B → D precedes C → D. Include D → D and D → A. Query D. | Depth one B then C. Two adds A once via B with two A → B sites. Three adds no owner. Record self at one and ancestor at three. Adding A → D makes A direct. |
 | Add B → C to the acyclic diamond without D's outgoing edges | B remains direct. No cycle proof from the cross edge. |
 | Reverse insert 102 incoming sites including starts 9, 100 and 109 in one path | Numeric order 9 before 100 before 109 across page boundaries. Identical first group after reopen. |
-| Early reference then higher-priority call, limit one. Interrupt between reads. | No staged reference escapes. Unknown tail. Complete layer returns the call first. |
-| First seed consumes 10,000 lookup rows with no end proof, another seed has a direct call | No first-layer results. Both incomplete, later seed unvisited. At a later interrupted layer preserve earlier layers only. |
-| 2,000 states with proven end versus a required 2,001st, duplicate rows and cached replay | First fits, next state interrupts the layer. Same logical charges on replay. |
+| Reference stored before higher-priority call, limit one | Call first, unknown tail. Interrupt before first call and require no reference. |
+| 10,000 direct callers, limit 20 | First 20 callers in witness order with incomplete counts, including under reversed insertion. |
+| Ambiguous A via B and C to D, B first in outward order | One gap via B retaining both alternatives under either insertion order. Fold 25 identical JSX uses of one endpoint into one reference group with 25 sites and two samples after exhaustion. |
+| First seed consumes 10,000 duplicate adjacency rows for a seed self-edge with no end proof, another seed has a direct call | No first-layer results. Both incomplete, later seed unvisited. At a later interrupted layer preserve all proven prefixes. |
+| Injected state cap of 20 with proven end versus a required 21st at limit 100, duplicate rows and cached replay | First fits, next state interrupts the layer. Same logical charges on replay. |
 | Import and JSX alone, unsupported dispatch, same spelling in another module | Zero calls. Supported terminal evidence or explicit coverage gaps only. No unrelated gap. |
 
 ## Selection and transport
@@ -165,7 +176,9 @@ Keep [diagnostics](DIAGNOSTICS.md) aggregate. No raw errors. Include side,
 seed, owner, kind, distance and complete ordered witness in each group.
 Limit ambiguity to the first 20 choices by name, path, numeric identifier
 start and ID, with total and omitted counts. Preserve ambiguity even if
-only one or zero choices fit.
+only one choice fits. If zero fit, return RESULT_TOO_LARGE as in Search.
+Test both boundaries. Keep checkout, side and publication separate from
+the wire ID. Pair comparisons use one token per side.
 
 Measure compact UTF-8 JSON including escaping, punctuation and final
 metadata, excluding LF. Choose the longest complete prefix within both
@@ -217,7 +230,13 @@ A changed supported configuration under the same policy
 requires fresh resolution and a configuration cause. Reject uninterpretable
 profiles. Never compare incomplete scans or use patch hunks as proof.
 
-Require a complete membership inventory distinct from disclosure eligibility.
+For supplied pairs require immutable bounded input trees with a trusted
+in-memory membership check independent of Discovery. For each candidate
+verify eligibility under both policies (intersection) including evaluation
+of absent paths. A complete parent listing or proven missing ancestor in
+the immutable tree proves absence. Unknown or inaccessible membership
+suppresses comparison. Never persist or log hidden names. Discovery cache
+pairs alone cannot prove removal. Test missing versus ignored and unreadable.
 Require explicit absence proof for a removed file, including in the Fee
 fixture. Apply common disclosure to both sides before emitting any evidence. If
 new rules hide a previously tracked path, return aggregate scope uncertainty
@@ -314,7 +333,7 @@ untracked caller present only in the live comparison.
 
 | [Review finding](CONTEXT_IMPACT_REVIEW.md) | Resolution and falsifying control |
 |---|---|
-| Shared 1, Impact witness order and scheduling | Ordered bounded walk, reversed insertion, interrupted layer, diamond and lookup flood |
+| Shared 1, Impact witness order and scheduling | Ordered bounded walk, reversed insertion, interrupted layer, diamond and duplicate flood |
 | Shared 2, declaration proof | Shared prerequisites, multiline and bodyless cases, Unicode and expression arrow |
 | Shared 3, compatible observations | Read sequence and supplied images, subroot mismatch and late drift |
 | Shared 4, parity | Selection and transport, choices and both byte boundaries |
@@ -328,8 +347,8 @@ normalized paths, spans, reasons and omissions after reversed enumeration,
 reopen and clean rebuild. Check tokens separately. Record expected, returned,
 missed and unsupported direct and indirect consumers and tests. Reject any
 invented hop. Apply [testing gates](TESTING.md) including M1–M6. Measure
-cursor work and peak RSS per process with retained buffers and staged
-layers. Input limits alone cannot establish memory safety. Freeze actual
+cursor work and peak RSS per process with retained buffers and retained
+prefixes. Input limits alone cannot establish memory safety. Freeze actual
 wire fields and error reservations before exposure. The current graph lacks ordered cursors, independent signature evidence,
 verified size counters and a supported Go test profile. No runtime, resource,
 Git reader or independent quality verdict is claimed. Give Astra and Neon
@@ -344,15 +363,17 @@ the corresponding controls above.
 
 | Owner and slice | Days |
 |---|---:|
-| Graph owner, ordered cursors, verified components and visibility | 3–5 |
+| Graph owner, shared GRAPH_READ_CONTRACT.md prerequisites | 6–10 |
 | Query owner, strict pre-edit walk and bounded layer evidence | 3–5 |
 | Evidence owner, exposure and test candidate classification | 2–3 |
 | Comparison owner, supplied images, disclosure, rebinding and seed admission | 4–7 |
+| Membership owner, immutable absence checks and privacy controls | 2–4 |
+| Hardening owner, M6, RSS, replay and integration fixes | 2–4 |
 | Transport owner, encoding and parity after separate approval | 2–3 |
 | History owner, separately gated reader validation and acquisition | 5–9 |
 
-Internal pre-edit evidence totals 8–13 days including graph prerequisites,
-12–20 through supplied pairs and 14–23 with transport. Optional Git brings
-the total to 19–32 assuming a usable reader. Exclude new semantic or Go
+Internal pre-edit evidence totals 11–18 days including graph prerequisites,
+17–29 through supplied pairs, 19–32 with transport and 21–36 after hardening. Optional Git brings
+the total to 26–45 assuming a usable reader. Exclude new semantic or Go
 test resolution providers, external review turnaround and comparative
 benchmarks. Re-estimate after cursor and memory validation and reader review.
