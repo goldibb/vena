@@ -1,7 +1,7 @@
 namespace vena
 
 priv const GRAPH_FORMAT: str = "vena-graph-v1"
-priv const GRAPH_RESOLVER: str = "syntax-v1"
+priv const GRAPH_RESOLVER: str = "syntax-v2"
 priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor7"
 
 priv fn extraction_version(path: str) -> str {
@@ -67,11 +67,21 @@ priv fn add_symbols(mut db: bsqlite.Database, mut symbols: Symbols, path: str, f
     let module_id = symbol_key(path, facts, "")
     let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, '', 'module', '')", [sql_text(module_id), sql_text(path)])?
     symbols.modules.insert(path.clone(), move module_id)
+    // Escaped bindings can collide with any raw name until the adapter
+    // decodes identifiers. Keep the module edge but abstain on values.
+    let gap = ""
+    for site in facts.sites {
+        if site.role == "import" && !site.type_only && site.spelling.contains("\\") { gap = "scope" }
+    }
     let seen: Set<str> = Set.new()
     let duplicate: Set<str> = Set.new()
     for decl in facts.declarations {
+        if decl.name.contains("\\") && gap != "prototype" {
+            gap = if decl.body == 0 { "prototype" } else { "scope" }
+        }
         if !seen.insert(decl.name.clone()) { duplicate.insert(decl.name.clone()) }
     }
+    if !gap.is_empty() { symbols.uncertain_modules.insert(path.clone(), move gap) }
     for decl in facts.declarations {
         let id = symbol_key(path, facts, decl.name)
         if duplicate.contains(decl.name) { id.push("@${decl.start}") }
@@ -121,7 +131,7 @@ priv fn add_sites(mut db: bsqlite.Database, symbols: Symbols, path: str, digest:
         if site.role == "import" {
             let resolved = module_decision(symbols, path, site.spec)
             record_decision(mut db, evidence, "module", resolved)?
-            let binding = import_decision(symbols, site, resolved)
+            let binding = import_decision(symbols, path, site, resolved)
             if !site.type_only && duplicates.contains(site.spelling) {
                 binding = Decision { outcome: "unsupported", reason: "duplicate-import", probes: resolved.probes.clone() }
             }

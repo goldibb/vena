@@ -5,6 +5,7 @@ priv struct Target {
 }
 
 priv struct Symbols {
+    uncertain_modules: Map<str, str> = Map.new(),
     modules: Map<str, str> = Map.new(),
     names: Map<str, Vec<Target>> = Map.new(),
     owners: Map<str, str> = Map.new(),
@@ -76,10 +77,14 @@ priv fn module_decision(symbols: Symbols, path: str, spec: str) -> Decision {
     move result
 }
 
-priv fn import_decision(symbols: Symbols, site: UseSite, module_result: Decision) -> Decision {
+priv fn import_decision(symbols: Symbols, path: str, site: UseSite, module_result: Decision) -> Decision {
     if site.type_only { return Decision { outcome: "excluded", reason: "type" } }
     if module_result.outcome != "bound" { return module_result.clone() }
-    let binding = choose_symbol(symbols, name_key(module_result.module_path, "", site.imported), true)
+    let key = name_key(module_result.module_path, "", site.imported)
+    let gap = symbols.uncertain_modules.lookup(module_result.module_path) ?? (symbols.uncertain_modules.lookup(path) ?? "")
+    let binding = if !gap.is_empty() || site.imported.contains("\\") {
+        Decision { outcome: "unsupported", reason: if gap.is_empty() { "scope" } else { gap.clone() }, probes: [move key] }
+    } else { choose_symbol(symbols, key, true) }
     for probe in module_result.probes { binding.probes.push(probe.clone()) }
     move binding
 }
@@ -88,6 +93,9 @@ priv fn resolve_use(symbols: Symbols, imports: Map<str, Decision>, path: str, fa
     let key = name_key(path, facts.pkg, site.spelling)
     if !site.gap.is_empty() {
         return Decision { outcome: "unsupported", reason: site.gap.clone(), probes: [move key] }
+    }
+    if symbols.uncertain_modules.lookup(path) is .Some(reason) {
+        return Decision { outcome: "unsupported", reason: move reason, probes: [move key] }
     }
     if facts.conditional { return Decision { outcome: "unsupported", reason: "build", probes: [move key] } }
     if imports.lookup(site.spelling) is .Some(binding) {

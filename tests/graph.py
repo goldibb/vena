@@ -225,6 +225,21 @@ with tempfile.TemporaryDirectory() as tmp:
         overload.write_text(f"function {escaped}() {{}} function G(F: () => void) {{ {escaped}() }}")
         decision, = calls(check(), "overload.ts")
         assert (decision["outcome"], decision["reason"]) == ("unsupported", "scope")
+        overload.write_text(f"export function {escaped}(x: number): void; export function F(x: any) {{}} function G() {{ F(1) }}")
+        view.write_text('import { F } from "./overload"; function G(){ F(1) }')
+        state = check()
+        for path in ("overload.ts", "view.tsx"):
+            decision, = calls(state, path)
+            assert (decision["outcome"], decision["reason"]) == ("unsupported", "prototype"), decision
+        assert not any(e["relation"] in ("import", "call") for e in state["edges"])
+        overload.write_text(f"export function {escaped}() {{}} export function F() {{}}")
+        decision, = calls(check(), "view.tsx")
+        assert (decision["outcome"], decision["reason"]) == ("unsupported", "scope")
+        overload.write_text("export function F() {}")
+        view.write_text(f'import {{ F as {escaped} }} from "./overload"; function F() {{}} function G() {{ F() }}')
+        decision, = calls(check(), "view.tsx")
+        assert (decision["outcome"], decision["reason"]) == ("unsupported", "scope")
+    view.write_text(render)
     overload.unlink()
     for filename, expected in [("f_linux.generated.go", "unsupported"), ("f.generated.go", "bound")]:
         generated = root / "a" / filename
