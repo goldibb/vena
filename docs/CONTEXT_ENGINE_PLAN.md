@@ -1,6 +1,6 @@
 # Task-based context selection
 
-Research only, based on `8e5d78d`. Implementation and any new transport
+Research only, based on `71edbad`. Implementation and any new transport
 surface need owner approval.
 
 ## First failing case and input contract
@@ -40,42 +40,83 @@ Its [limits](../limits.blood) are 100 hits and 60,000 data bytes.
 [Discovery](DISCOVERY.md) also checks additions on strict reads. Explicit
 lists cannot see unlisted additions.
 
-Everything below is proposed. Keep the existing tool, token, limits and
-[diagnostic counters](DIAGNOSTICS.md) unchanged. The [CLI](CLI.md) and
-[MCP extensions](MCP.md) describe design targets. Neither v3 nor the
-[symbol graph plan](SYMBOL_GRAPH_PLAN.md) supplies a shipped excerpt API.
+Scoped indexing also publishes [graph v1](../graph_storage.blood) with
+resolver `syntax-v2`. It stores declarations, sites, decisions and bound
+edges. Its incoming and outgoing indexes end in relation and textual site
+ID. Neither those indexes nor the path/start site index provides bounded
+numeric adjacency by endpoint. [Declarations](../graph.blood) carry name,
+extent and body ranges. The [web extractor](../native/web.c) treats the
+whole variable initializer as body. Cutting there loses arrow parameters.
+
+Keep the existing tool, token, limits and [diagnostics](DIAGNOSTICS.md)
+unchanged. Everything below is proposed under the [graph read contract](GRAPH_READ_CONTRACT.md).
+The [CLI](CLI.md) and [MCP extensions](MCP.md) remain drafts.
 
 ## Graph and source boundary
 
-1. The workspace adapter verifies checkout identity, policy, graph format
-   and input mode. Start with scoped Discovery. Defer manual databases and
-   explicit lists until equivalent containment and clear scope labels exist.
-   Pin one transaction and its graph token (instance, generation, manifest
-   and fingerprints bound to the checkout). On contention discard all work
-   and retry the whole read within the storage limit, then return `INDEX_BUSY`.
-2. Strict by default, repeat safe Discovery once, including ignore rules,
-   untracked membership and hashes. Compare the complete eligible map.
-   Drift or incomplete verification gives `STALE_INDEX` before testing a
-   supplied token. A mismatch then gives `STALE_CONTEXT` before lookup.
-   Reject unavailable or incompatible graphs with `INDEX_UNAVAILABLE`.
-   No fallback to another checkout, v3 lines or the last good excerpts.
-3. Resolve an ID or unique exact name. Return `TARGET_NOT_FOUND` or
-   `AMBIGUOUS_TARGET` with bounded sorted choices where applicable.
-   Read the declaration, bound incoming direct calls, bound outgoing direct
-   calls, supporting sites and coverage from that same image. Require a
-   checked signature span in addition to the graph's name and full spans.
-   A signature descriptor alone cannot reproduce exact source. No name
-   search for neighbors, guessed brace matching or import path reads.
-4. Slice only the immutable buffer used for the successful digest check.
-   Verify path membership, digest, half-open UTF-8 boundaries, containment
-   and nonempty spans. Preserve CRLF and original spelling. Invalid graph
-   offsets fail the request as unavailable. Release buffers after rendering.
-   An edit after hashing cannot change returned bytes. `checked` describes
-   that scan only. A later strict request detects persistent drift.
-5. For explicit snapshot-only mode check identity and token, skip disk,
-   return `unchecked` with target metadata, coverage and omission counts
-   only. Never read live text against unchecked facts. The graph stores no
-   bodies. An old token cannot request a historical generation.
+1. Validate arguments and external cache scope. Support scoped Discovery
+   only for both initial consumers. Reject manual and explicit-list images.
+   Pin one read-only transaction on the canonical checkout. Require unique,
+   compatible snapshot and graph metadata, root, mode, instance, generation,
+   manifest, resolver, per-file extractors and recomputed publication token.
+   Pin only `graph_meta.token`. Reject inconsistent or incompatible images
+   as `INDEX_UNAVAILABLE`. Never repair or fall back to caller facts.
+   On busy discard everything and restart with a fresh handle, four total
+   attempts before `INDEX_BUSY`.
+2. Strict by default, repeat safe Discovery including policy, untracked
+   membership and file digests. Incomplete verification or drift returns
+   `STALE_INDEX` before a supplied token mismatch (`STALE_CONTEXT`), then
+   perform lookup. Pairing images belongs to Impact and requires compatible
+   scope and policy. A token cannot retrieve a historical image.
+3. Use [Symbol](SEARCH_SYMBOL_PLAN.md) ID and exact name rules for callable
+   declarations. Bind opaque IDs to checkout and token. Count all matches.
+   Zero gives `TARGET_NOT_FOUND` within this index, one selects the target.
+   For multiple matches return `AMBIGUOUS_TARGET` with the longest fitting
+   prefix of up to 20 choices (name, path, numeric name start, ID order),
+   exact total and omitted count. Compare strings as unsigned UTF-8 bytes. Charge the complete error data including
+   counts. Never skip a large first choice or resolve ambiguity by clipping.
+   If one required choice or mandatory metadata cannot fit, use the bounded
+   size error below.
+4. Use only immutable bytes from that successful verification. Validate
+   file membership, digest, integer bounds, UTF-8 boundaries and nesting
+   before slicing any half-open range. Check sites against their owners
+   and decisions against edges and digests. Preserve spelling and CRLF.
+   Corrupt facts fail the whole request as `INDEX_UNAVAILABLE`.
+5. Stage owned output, then repeat strict Discovery against the pinned
+   observation immediately before release, including misses, ambiguity
+   and token errors. Discard on drift with `STALE_INDEX`. A later write
+   falls outside this observation. Publication alone cannot change it.
+   Keep the first buffers through encoding, never borrow beyond their
+   lifetime. Release on every success, failure and retry. Stream the final
+   digest pass one file at a time. Measure per-process RSS with up to
+   64 MiB retained input plus graph, encoder and allocator overhead. If
+   retention proves too costly, require safe reopen and matching digest
+   on every reread before slicing, plus the same final verification.
+6. Explicit snapshot-only still checks identity, token and lookup. Skip
+   disk verification, source access, span rendering and adjacency entirely.
+   Return unchecked target metadata and stored coverage only, with the
+   accounting below. Never infer zero gaps from skipped work.
+
+### Declaration contract
+
+Require a versioned extractor and publication migration with full rebuild.
+Publish a grammar-derived signature range or an explicit unsupported
+status for each declaration. Start at the declaration node (declarator
+for a variable), end after the last header token before the body, including
+`=>` for arrows. Preserve interior trivia. Use the complete declaration
+node for a bodyless prototype. Require
+`extent <= signatureStart <= nameStart < nameEnd <= signatureEnd <= end <= fileBytes`.
+Check against the actual executable body boundary, distinct from the
+initializer. Missing schema, split characters, reversed or inconsistent
+published ranges are errors. Unsupported forms yield no signature.
+Never scan for braces or reconstruct text from a descriptor.
+
+Require explicit language visibility or unknown. [Go extraction](../main.blood)
+uses `go` and the publisher tests for `export`. Neither establishes Go
+export status. Use Go's Unicode uppercase rule and explicit web export
+facts. Context consumes exact bytes. For future paired analysis require
+versioned component digests or exact buffers for byte changes and supported
+descriptors for parameter claims. No such inference belongs in selection.
 
 Only pass eligible source to an authorized local consumer. Treat every
 string as untrusted data, including comments and paths. Escape terminal
@@ -96,7 +137,7 @@ Follow the default order in [architecture](ARCHITECTURE.md).
 
 | Task | First | Second | Third |
 |---|---|---|---|
-| `understand` (default) | Target declaration with body, else signature | Incoming caller | Outgoing callee |
+| `understand` (default) | Full declaration with body, then signature | Incoming caller | Outgoing callee |
 | `callers` | Target signature | Incoming caller | Outgoing callee |
 | `dependencies` | Target signature | Outgoing callee | Incoming caller |
 
@@ -108,48 +149,87 @@ Follow the default order in [architecture](ARCHITECTURE.md).
   site use the callee signature and cite the source site in the reason.
   Never cut a token or invent an ellipsis. A missing optional form permits
   fallback. A missing required anchor suppresses all neighbors.
-- Admit only bound syntax decisions in v1. Keep JSX, imports and type uses
-  outside the direct-call set. Report relevant ambiguous, missing, excluded
-  and unsupported decisions separately by outcome, once per site and role.
-  A gap can explain uncertainty but cannot introduce a neighbor. Propagate
-  extraction coverage even for zero edges. Preserve [evidence provenance](decisions/0003-evidence.md).
-- Order by task tier, distance (0 or 1), then evidence class (syntax only),
-  excerpt file path in case-preserving relative UTF-8 bytes, preferred
-  start, end, symbol key, site path, site start, end and relation. Compare
-  offsets numerically and keys by canonical encoded bytes. Freeze rank
-  before fallback. Include the site role and endpoints in the final tie
-  break. Never use row IDs, wall time or locale. In the opening case
-  `dependencies` gives F, H, G. A self-call has one site with two directional
-  roles. No recursive expansion.
-- Require graph cursors ordered by that key over unique reasons, with
-  evidence joined after site selection. Do not rank a default 20-hit page.
-  Propose at most 100 reasons per direction plus one lookahead each,
-  fetched in bounded batches. Stop earlier on graph work exhaustion and
-  flag the unknown tail. If ordered access cannot be bounded, fail with
-  `RESULT_TOO_LARGE` until the graph supplies it. Do not materialize the
-  graph or silently select an arbitrary prefix.
+- Admit only bound direct calls with matching site and decision. Keep
+  imports, JSX and type uses outside the call set. Report unsupported
+  roles separately from call gaps. Count ambiguous, missing, excluded and
+  unsupported outcomes once per site and relation for target-owned uses
+  or incoming decisions explicitly listing this target as an alternative.
+  Deduplicate the union. Unrelated spelling matches contribute nothing.
+  Require bounded indexed summaries or mark unavailable counts unknown
+  with partial coverage. Propagate extraction gaps even for a leaf.
+  Preserve [provenance](decisions/0003-evidence.md).
+
+### Global order and termination
+
+Propose changing v1 ranking to the shared site order, subject to owner
+approval. Within task tier compare site path, numeric start, numeric end,
+site role, relation, site ID, source ID and target ID in that order.
+Compare strings by unsigned UTF-8 bytes. The target stands alone first.
+Direction follows from tier. Freeze order before choosing forms, including
+module lines. A self-call contributes once per direction. Never recurse.
+
+Require publication-time unique directional entries keyed by endpoint
+then the full tuple, or an equivalent proven bounded seek. Fold identical
+provider duplicates and select the canonical decision before paging.
+Conflicts fail as unavailable. Seek strictly after the last tuple within
+the pinned image. Fetch at most 100 unique reasons per direction plus
+one existence probe, joining evidence only for inspected reasons.
+Never sort a limited page. Without bounded ordered access fail closed
+with `RESULT_TOO_LARGE`. Retaining excerpt ranking would require a
+different global index including module line keys.
+
+Drain tiers in order. A deterministic reader work stop between complete
+rows preserves only the proven prefix. Stop both tiers on interruption
+or a positive cap probe in the first direction, so a lower tier cannot
+overtake unseen higher ranks. Continue after ordinary packing omissions.
+Charge work by logical cursor steps, independent of physical batch size.
+Only a logical probe establishes a witness, never incidental prefetch.
+A failed or corrupt read is an error, never a work stop.
+
+| Direction state | Proof | more | Remaining scan count |
+|---|---|---|---|
+| complete | EOF observed, including a negative probe at 100 | false | 0 |
+| observed_more | A distinct next row witnessed outside the prefix | true | unknown |
+| unknown | Interrupted without EOF or a witness, even after row 100 | unknown | unknown |
+| unevaluated | Skipped by mode, missing anchor or earlier tier stop | unknown | unknown |
+
+A probe consumes work but contributes no inspected reason. Report the
+stop cause separately (cap, work, policy or blocked tier). Never encode
+unknown as zero. In the opening case `dependencies` gives F, H, G.
 
 ## Packing and accounting
 
-A reason is the target or a unique (direction, relation, endpoints, site)
-within the pinned snapshot. Fold duplicate provider rows before selection.
-Use the graph's canonical provider and rule for each decision. Keep distinct
-sites even if text matches. Each result contains path, start, end, exact
-text and ranked reasons. Each reason records symbol ID, role, form and
-provider. Edge reasons also carry rule, endpoints, original site path and
-span, relation and any attribution flag. The envelope supplies the snapshot
-and syntax class. All variable evidence belongs inside the charged array.
+Keep three separate records. An excerpt owns path, start, end, text and
+ordered `why`. A selection reason identifies the target or a unique
+(direction, relation, source, target, site ID) in this publication.
+An omission cause accounts for an inspected reason that failed to fit.
+Distinct sites survive even if their text matches.
 
-Process reasons in rank order. Tentatively union each proposed range with
-all intersecting accepted ranges in the same file and digest, including
-transitive overlaps. Adjacent ranges stay separate. Slice the union once,
-retain all reasons in rank order and place it at the earliest contributing
-rank. Never merge by text equality across files. A contained site still
-costs its new reason. If the trial fails, restore the previous array exactly,
-try the next distinct form, then skip and continue. Never evict accepted
-evidence. This greedy rule can leave unused bytes and does not maximize
-the number of snippets. A later bridge may reduce cost without reopening
-earlier omissions. Cap the final array at 100 excerpts.
+Use the target field order below. For an edge encode those same fields
+then `rule,source,target,siteId,sitePath,siteStart,siteEnd,siteRole,relation,callback,binding`
+in that order. Here `id` identifies the excerpt owner (module ID for a
+module line), `role` is incoming or outgoing, `rule` is the decision reason,
+`callback` is boolean and `binding` is the import site ID or null. Use
+`syntax-v2` for current decision provenance and the actual version after
+migration. The envelope supplies publication and syntax class. All
+variable excerpt evidence, including IDs, counts against the array.
+
+Process reasons in rank order, even with 100 excerpts already accepted.
+For each distinct supported form stage a trial without mutating the winner.
+
+1. Union all transitively intersecting ranges in the same file and digest.
+   Adjacent ranges stay separate. Never merge by equal text. Slice the
+   union once, retain all reasons by rank and place it at the earliest
+   contributing rank.
+2. Check the resulting count (at most 100), then encoded evidence bytes.
+   Containment adds a reason and a bridge may free slots. Commit only a
+   fitting trial. Otherwise discard every change to ranges, order, reasons,
+   cached sizes and fallback counters. Try the next form against the
+   original winner, then classify once and continue. A failed target
+   stops selection before adjacency.
+3. Never evict or revisit earlier omissions. This greedy policy may leave
+   space unused. Rank governs inspection, not a promise that every earlier
+   reason fit.
 
 Use the [CLI budget](CLI.md) of 1–16,000 integer units, default 4000.
 One unit is one UTF-8 byte in the compact serialized `results` array.
@@ -157,14 +237,17 @@ Fix field order as in the example, use decimal integers, no whitespace,
 literal non-ASCII, escape quote and backslash, use JSON short escapes for
 standard controls and lowercase four-digit Unicode escapes for the rest
 of U+0000–001F. Do not escape slash or normalize text. Version this codec
-and freeze edge field order in the transport fixture before implementation.
+and keep terminal rendering separate. Escape C0, DEL, C1 and bidi controls
+visibly in human output including paths. Never write raw terminal sequences
+or charge display substitutions against JSON. Machine JSON preserves
+literal non-ASCII per this codec.
 
-For a nonempty array charge two brackets, every encoded object and one
-comma per join. Recalculate the complete trial, including changed metadata,
-after merging. Use checked arithmetic and a counting encoder that stops
-at budget + 1. Reject a raw span longer than the entire budget before
-copying it. Reuse unchanged encoded entries. Serialize the winner with
-the same codec and assert its measured size before delivery.
+Charge both brackets, each object and every separator. Recompute affected
+entries and separator deltas with checked arithmetic. Cache unchanged
+escaped text and reason lengths so repeated sites do not rescan a shared
+body. Stop counting at budget + 1 and reject a union longer in raw bytes
+than the budget before copying. Independently measure the final serialized
+array and require equality with the incremental charge before delivery.
 
 For example, substituting a one-byte fixture ID for the graph handle, this
 is the complete 129-byte signature array for the opening target.
@@ -178,6 +261,11 @@ At budget 2 the empty array fits. At 1, omit the evidence field entirely,
 charge 0 and signal `framing` in fixed metadata. Never claim that `[]`
 costs one byte. Replacing F in the ID with a literal emoji adds three
 bytes. A source CRLF costs four bytes inside a JSON string.
+For a second synthetic vector encode the [symbol key](../graph.blood)
+fields `symbol-v1`, `go`, `.`, `p`, `p.go`, empty, `function`, `F`, empty
+as big-endian u32 length plus bytes per field. Prefix the lowercase hex
+with `id:` (127 bytes total). With provider `syntax-v2` the same array
+costs 258 bytes. Never substitute short IDs in delivered evidence.
 
 **Estimation error.** Byte accounting is exact for that array. As a proxy
 for model tokens it has no promised error bound. Report `unit=utf8_bytes`,
@@ -191,37 +279,48 @@ means underestimation. A stub reporting 140 for the example gives −11,
 counting the final prompt with its actual tokenizer, wrappers and reserved
 reply space at the consumer. No tokenizer or calibration is proposed here.
 
-Fixed metadata and transport are outside the evidence budget. Bound them
-independently. Propose 60,000 bytes for the shared data object and 256 KiB
-for the whole encoded response, including MCP's second escaped text copy,
-request ID and framing. Check both before writing anything. Refuse overflow
-with a bounded `RESULT_TOO_LARGE` error, never stream partial JSON.
-
 ## Omissions and transport
 
-Return schema and policy versions, task, resolved target ID, snapshot,
-freshness, manifest scope, coverage, gap counts, accounting, results and
-a fixed omission summary. Classify each inspected unique reason exactly
-once as included or omitted. Count reasons separately from merged excerpts.
-Use the first applicable failure in this order.
+Return schema and policy versions, task, resolved ID, snapshot, freshness,
+scope, coverage, gap counts, accounting, direction states, omission summary,
+`framing` (boolean), `truncated` and the conditional `results` field.
+For a resolved target inspect it once even when delivery is disabled.
+Count each inspected reason exactly once, independent of excerpt count.
+Report accepted fallbacks by form. Keep duplicate folds, gaps, Discovery
+skips, probes and unvisited rows out of these counts.
 
-| Reason | Meaning |
+| First applicable omission | Condition |
 |---|---|
-| `unchecked` | Source delivery disabled by snapshot-only mode |
-| `framing` | Strict request cannot pay for array brackets |
-| `anchor_missing` | A neighbor cannot be returned without the target |
-| `no_span` | No supported complete form available |
-| `result_limit` | Every available form exceeds the excerpt count cap |
-| `budget` | No count-eligible form fits with its provenance |
+| unchecked | Snapshot-only target |
+| framing | Strict target cannot pay for brackets |
+| no_span | No supported complete form |
+| result_limit | Every supported trial exceeds 100 after union |
+| budget | At least one count-eligible trial, none fits in bytes |
 
-At budget 1 always suppress the field, including unchecked mode. Otherwise
-unchecked results charge 2. In unchecked mode inspect only the target,
-mark adjacency as unevaluated and leave neighbor counts unknown. Report fallback counts by selected form.
-Set `truncated` for framing, budget, result limit or an unvisited tail.
-Expose `scan_limit` per direction with `more=true` and unknown remaining
-count on lookahead or incomplete traversal. Never count the tail as zero.
-Keep graph gaps, Discovery skips and duplicate folds outside omission
-totals. A failed verification returns only an error, never a partial envelope.
+Set `framing` exactly at budget 1. Set `truncated` for framing, byte or
+count omissions, observed more or interrupted traversal. Policy exclusions
+alone do not imply truncation. For any omitted target mark both directions
+unevaluated with cause unchecked or anchor_missing. Do not invent neighbor
+omissions. Unknown gap coverage is separate from truncation.
+
+| Mode and budget for the short fixture | results | used | Single target omission | framing | truncated |
+|---|---|---|---|---|---|
+| strict 1 | absent | 0 | framing | true | true |
+| strict 2 | [] | 2 | budget | false | true |
+| unchecked 1 | absent | 0 | unchecked | true | true |
+| unchecked 2 through 16000 | [] | 2 | unchecked | false | false |
+
+Select once for all renderers. Independently of the evidence budget,
+limit compact data including all metadata and errors to 60,000 UTF-8
+bytes excluding LF. Apply the choice prefix rule above. Never repack
+excerpts per transport. On overflow fail with a fixed code-only
+`RESULT_TOO_LARGE` payload without echoed inputs. Before writing, also
+check the entire MCP frame against 262,144 bytes including escaped text
+copy, structured data, request ID, wrappers and LF. On overflow send
+only the bounded error with the same ID. Bound input to 64 KiB and
+preflight error framing too. Reject unframeable requests before lookup
+with a bounded protocol error and null ID if no usable ID can be admitted.
+No partial JSON on sizing failures.
 
 After approval, share one serializer between `vena context ID --task callers
 --budget 4000 --json` and an opt-in `vena_context`. Adding `task` extends
@@ -239,15 +338,24 @@ index refresh, arbitrary range reads or new behavior on `vena_callers`.
 Start each slice with independent labels and a failing case. These are
 planned checks, not observed passes.
 
-| Case | Required observations |
+G and H inject ranges directly to isolate packing from parser and cursor
+constraints. The following maps the [frozen review](CONTEXT_IMPACT_REVIEW.md) to
+acceptance cases. Letters identify independent synthetic oracles.
+
+| Finding and case | Stimulus and required outcome |
 |---|---|
-| A · opening fixture | Assert exact order for all tasks, both G reasons, no repeated text, identical output after reversed enumeration, duplicate evidence and reopen. Add H → F and F → F. Traversal stays one hop. |
-| B · packing | Trial spans [0,5), [8,12), [4,9) in one ASCII buffer merge to [0,12). Force the bridge over budget by one byte and require byte-identical rollback. Adjacent spans and equal text in a second file stay separate. |
-| C · accounting | Independently encode the example at 1, 2, 128, 129 and 130. Reject 0, 16001 and fractions. Exercise quotes, backslashes, emoji, CRLF, a huge body with a fitting signature, a huge caller followed by a fitting caller, and stub token counts 0, 118 and 140. |
-| D · graph | Duplicate names require an ID. A shadowed Go call adds no neighbor. TS named alias binds once, an extensionless sibling causes ambiguity after refresh, JSX adds no direct call. Require explicit gaps and distinguish a known leaf from a missing target. |
-| E · observation | Same-size edit with restored mtime, new eligible file, ignore change removing a file, symlink swap and unreadable subtree fail strict verification before old-token checks. After refresh reject the old token. Inject a split emoji span and reject the entire response. |
-| F · isolation | Pause after hashing, edit disk and publish another generation. Return only pinned bytes or fail. Repeat across two roots and busy retries. Unchecked mode performs zero source reads. No ignored bytes, control injection or source in errors and traces. |
-| G · bounds | Test 100 and 101 sites per direction, unknown tails, many sites in one excerpt, exact wire limits and one-byte overflow. Verify omitted + included equals inspected, even on target failure. Compare both transports and retain the single-tool probe tests. |
+| A · opening and provenance | At 4000, understand returns full F then G then H. Callers returns F signature then G then H, dependencies F signature then H then G. G has both sites in numeric order. H is justified by [21,22). Reverse insertion, duplicate provider facts and reopen without changing bytes. Add H → F and F → F. Expect one hop, two directional reasons for the self-site and no repeated source. |
+| B · shared 1, global cursor | Insert 102 outgoing synthetic sites in reverse, one path, starts 9, 10, …, 110, with earliest callee declaration at site 102. Expect inspected starts 9 through 108, witness 109, no site 110 or lower tier. Repeat incoming with module lines, ties and fallback. Require identical prefixes at different batch sizes. Missing bounded access fails closed. |
+| C · Astra tail | Test each direction first. At 100 rows plus EOF expect complete. At 101 expect observed_more and 100 inspected. Stop just after row 100 of exactly 100 without probing and require unknown. Stop before row one and require zero inspected neighbors with unknown remainder. Both work stops truncate. A completed empty direction permits the next tier. |
+| D · shared 2, checked signatures | With LF, `func Ż(\n x int,\n) int { return x }` has signature [0,22) and exported name. Lowercase ż is local. `function f(x: number): void;` gives [0,28) without body. `export const f = (x: number) => x + 1;` gives [13,31), including parameters and arrow. Use standalone declaration buffers. Reject a split Ż, a range ending inside the name, a missing schema and a signature consuming the expression. Explicit unsupported signature gives no_span when required. |
+| E · shared 3, freshness | Same-size edit with restored mtime, new eligible file, ignore removal, symlink swap or unreadable subtree with an old token gives STALE_INDEX. After refresh the old token gives STALE_CONTEXT. Persist a write after hashing through release, including a miss and ambiguity. Require STALE_INDEX and zero released evidence. Corrupt metadata or wrong root gives INDEX_UNAVAILABLE. |
+| F · Neon lifetime | Publish concurrently with unchanged disk. Return only pinned facts. Force busy retries, require no retained output across attempts and INDEX_BUSY after four. Check releases on all exits, two roots and the M6 RSS gate. No ignored bytes or sensitive traces. |
+| G · Astra and Neon union | At the isolated packer boundary prefill 100 disjoint excerpts with ample test-only bytes. Independently add a contained reason (100), a bridge (99), or a disjoint reason (reject, still 100). Count reasons separately. Then use an injected cap of two with production encoding to exercise the same branches within 16,000. No public limit changes. |
+| H · rollback | At the packer boundary in an ASCII buffer accept [0,5) and [8,12), then bridge with [4,9) to [0,12). Give the bridge one form and a long binding ID so its independently encoded merged cost B exceeds the prior charge. At B accept all three reasons. At B−1 require byte-identical prior array, unchanged cached charge, one budget omission and no fallback increment. Repeat with a smaller fitting fallback and require one fallback, no omission and no trace of the failed union. Adjacent ranges and identical text across files remain separate. |
+| I · Neon framing and unchecked | Assert every cell of the boundary matrix, unknown neighbor counts, zero adjacency calls and zero unchecked source reads. At strict 128, 129 and 130 with the isolated short target require charges 2, 129 and 129. Repeat at 257 and 258 with the long vector for 2 and 258. Reject 0, 16001, fractions and booleans. |
+| J · codec and quality | Quote and backslash each cost two bytes, ESC six, CRLF four, literal emoji four. Check JSON round trip and inert terminal display including C1 and bidi. Stub T of 0, 118 and 140 gives undefined relative error, 9.32% and 7.86%. Force body fallback and skip an oversized caller before a fitting caller. Many reasons sharing one range must preserve exact size without rescanning unchanged text. |
+| K · shared 4, selection and errors | 21 small matches yield 20 choices and one omitted. Force only one to fit and require ambiguity with 20 omitted. Test oversized first choice and mandatory metadata. At 60,000 data bytes accept, at 60,001 shorten optional choices or fail for mandatory data. Independently test framed sizes 262,144 and 262,145 with escaped copies and string IDs. Use injected framing overhead if needed. Expect success then bounded error, never a smaller MCP selection. |
+| L · gaps and parity | Shadowed Go calls add no neighbors. TS named alias binds once, extensionless sibling causes ambiguity on refresh. JSX, imports and type uses yield no direct call. Unrelated same-name gaps in another module leave target counts unchanged. Distinguish an indexed leaf from a miss. For every success require included plus omitted equals inspected, and identical CLI and decoded MCP data when authorized. Preserve single-tool regressions. |
 
 Apply [testing gates](TESTING.md) M1–M3 to graph prerequisites, M4–M5 to
 the selector and transports and M6 separately after approval. Compare
@@ -256,18 +364,26 @@ handles and tokens. Test token expiry separately. Supply the same frozen
 revision and evidence independently to Astra and Neon for correctness and
 code quality before integration.
 
-| Stage after approval | Owner and dependency | Estimate in person-days |
-|---|---|---|
-| 1 · contract | Graph adapter owner freezes A, D, ordered cursors, signature spans and verified buffer lifetime against synthetic records | 1–2 |
-| 2 · prototype | Blood selector owner implements A–C and G in memory against that contract | 2–3 |
-| 3 · strict local preview | Workspace and CLI owner connects real scoped graph reads, E–F and JSON parity fixtures | 2–4 |
-| 4 · opt-in transport | MCP owner adds approved schema, launch controls, wire limits and G regression tests | 2–3 |
-| 5 · hardening | Test owner exercises resource limits, isolation, replay and review fixes | 2–4 |
+## Estimates and unresolved decisions
 
-Allow 3–5 person-days for the synthetic prototype and 9–16 total for a
-reviewable integrated preview with ready graph primitives. These planning
-ranges exclude graph implementation, external review turnaround, new
-dependencies, production rollout and model-specific token guarantees.
-Re-estimate if ordered adjacency or safe buffer retention requires storage
-changes. Decide task naming, the budget-one field exception and excerpt
-authorization before freezing a public schema.
+| Stage after approval | Owner and dependency | Person-days |
+|---|---|---|
+| 1 · contract | Graph adapter owner labels A–F and freezes cursor, spans and lifetime with synthetic records | 2–3 |
+| 2 · prototype | Blood selector owner implements in-memory selection, G–J and omission invariants against stage 1 | 3–5 |
+| 3 · graph prerequisites | Publisher owner adds checked extraction, visibility, rebuild, ordered access and coverage after stage 1 | 5–9 |
+| 4 · strict local preview | Workspace and CLI owner connects stages 2 and 3 to the shared reader and exercises E–F, K–L | 3–5 |
+| 5 · opt-in transport | MCP owner adds separately authorized schema, launch controls and K–L parity after stage 4 | 2–3 |
+| 6 · hardening | Test owner exercises resource limits, isolation, replay and review fixes | 2–4 |
+
+Allow 5–8 person-days for the synthetic prototype, 12–20 through
+hardening with ready graph primitives or 17–29 including stage 3 once.
+These are effort estimates assuming the shared Search reader exists.
+Exclude that reader's implementation, Impact-specific change descriptors,
+external review turnaround, dependencies, production rollout and tokenizer
+work. Reprice after proving bounded seeks and measuring RSS.
+
+Owner decisions remain on site ranking, the budget-one schema exception,
+task names and source authorization. The current publisher cannot satisfy
+the proposed reader yet. Ordered access, extraction fidelity, codec parity,
+work limits and memory use need runtime evidence. This revision proposes
+resolutions only. It carries no new review verdict or implementation approval.
