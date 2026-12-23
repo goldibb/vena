@@ -1,5 +1,17 @@
 # Proposed delivery plan
 
+## From five working probes to the first preview
+
+The [concurrency probe](docs/CONCURRENCY_PROBE.md) completed the fifth experiment. Keep Blood 0.0.19, Tree-sitter, bsqlite and atomic publication per checkout. A refresh copies the database. Large-checkout cost remains unknown. The five probes cover a narrower scope than the original feasibility gates, particularly language coverage and crash testing.
+
+1. **Current foundation** — [local explanations and optional traces](docs/DIAGNOSTICS.md) for indexing and caller queries. Keep normal results stable. Verify stale snapshots, publication failures, retry accounting and checkout isolation with synthetic fixtures.
+2. **Discovery** — build an ignore-aware manifest per worktree. Record exclusion reasons and compare incremental edits against a fresh rebuild. Preserve explicit file mode.
+3. **Graph and search** — persist symbol identities and evidence for Go and web declarations, definitions, references and calls. Distinguish unsupported constructs from ambiguous and missing targets.
+4. **Context and impact** — select bounded excerpts, retain before/after evidence for deleted symbols and connect changes to tests. Validate candidate quality independently. Add local summaries only when repeated diagnosis warrants them.
+5. **Preview and hardening** — align CLI and MCP contracts, verify installation and review a frozen revision. Defer dashboards, agent log ingestion and replay. Comparative benchmarks require a useful MVP and separate approval.
+
+## Original planning estimates
+
 No phase has shipped. Estimates are planning ranges in calendar weeks after approval with two active implementers, one integration owner drawn from that pair and timely independent review. They assume macOS arm64 first, prepositioned dependencies and no upstream compiler repair.
 
 | Sequential milestone | Range | Exit |

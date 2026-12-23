@@ -85,6 +85,8 @@ MCP checks the contents of indexed files on every call. Cached CLI queries skip 
 
 ## Development
 
+Use [local diagnostics](docs/DIAGNOSTICS.md) to investigate results with a trailing `--explain`. Persistent traces are off by default.
+
 <details>
 <summary>Run the checks locally</summary>
 
@@ -101,6 +103,9 @@ sh tests/paths.sh
 sh tests/prepare.sh
 sh tests/index.sh
 python3 tests/mcp.py ./vena
+python3 tests/trace.py
+python3 tests/reasons.py ./vena
+python3 tests/diagnostics.py ./vena
 python3 tests/regressions.py ./vena
 python3 tests/publish.py
 python3 tests/worktree.py ./vena

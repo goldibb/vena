@@ -4,6 +4,8 @@
 
 Launch `./vena mcp --db /absolute/path/to/index.db` as a stdio subprocess. Use a trusted dedicated database. The v3 index stores absolute paths with symlink names preserved for freshness checks. Scoped results are relative to the verified checkout root. In explicit database mode, relative paths refer to the indexing directory. The server trusts the paths stored in the database. It does not sandbox or discover sources. Restrict remote agents to synthetic or public fixtures. Responses contain paths, line numbers and caller names.
 
+Pass optional boolean `explain` to request [diagnostics](DIAGNOSTICS.md) on the same tool.
+
 A repeated `initialize` request returns JSON-RPC error `-32600` (Already initialized). Use [scoped publication](CONCURRENCY_PROBE.md) for concurrent readers. A transient storage lock can return `INDEX_BUSY`.
 
 A successful response contains a 64-character lowercase hexadecimal `snapshot` token derived from the sorted input paths, display spellings and versioned content hashes. Pass it back as an optional second argument alongside `target`. If disk contents still match the index but the supplied token differs, the tool returns `STALE_CONTEXT` with `currentSnapshot`. Re-query without the old token to obtain fresh results.
