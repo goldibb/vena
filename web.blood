@@ -1,5 +1,8 @@
 namespace vena
 
+priv const WEB_WIDTH: u64 = 12
+priv const WEB_RECORDS: u64 = 8192
+
 priv extern service WebParser {
     fn nodes(tsx: u32, src: [u8], mut out: [u32]) -> i32 = "vena_web_nodes"
 }
@@ -41,20 +44,17 @@ priv fn resolve_module(path: str, spec: str, files: Set<str>) -> Option<str> {
 /// Collect bindings before uses so imports may follow their call sites.
 priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { WebParser } {
     let path = file.key
-    let buf: Vec<u32> = []
-    for _ in 0..98304 {
-        buf.push(0)
-    }
+    let buf = Vec.filled(WEB_RECORDS * WEB_WIDTH, 0u32)
     let tsx: u32 = if path.ends_with(".tsx") { 1 } else { 0 }
     let count = WebParser.nodes(tsx, std.bytes.of_str(src), mut buf)
     if count < 0 || count % 12 != 0 || count.to_u64() > buf.len() {
         return false
     }
-    let size = count.to_u64() / 12
+    let size = count.to_u64() / WEB_WIDTH
     let imports: Map<str, Binding> = Map.new()
     for i in 0..size {
-        let j = i * 12
-        if buf[j] > 3 && buf[j] != 7 { continue }
+        let j = i * WEB_WIDTH
+        if buf[j] >= 4 && buf[j] <= 6 { continue }
         let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
         if buf[j] == 3 || buf[j] == 7 {
             let spec = web_span(src, buf[j+6], buf[j+7]) ?? continue
@@ -67,11 +67,12 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             if buf[j] == 7 { continue }
             imports.insert(move alias, Binding { name: move name, spec: move spec })
         } else {
-            let visibility = if buf[j] == 2 { "export" } else { "local" }
+            let visibility = if buf[j] == 2 || buf[j] == 9 { "export" } else { "local" }
             if !declare(mut graph.facts, src, Declaration {
                 name: name.clone(), visibility: visibility.clone(), start: buf[j+1], stop: buf[j+2], line: buf[j+3],
                 extent: buf[j+8], end: buf[j+4], body: buf[j+9], body_end: buf[j+10]
             }) { return false }
+            if buf[j] >= 8 { continue }
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })
         }
     }
@@ -81,7 +82,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     let owner_start: u32 = 0
     let uncertain = false
     for i in 0..size {
-        let j = i * 12
+        let j = i * WEB_WIDTH
         let kind = buf[j]
         let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
         if kind == 1 || kind == 2 {

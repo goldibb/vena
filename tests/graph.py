@@ -1,13 +1,13 @@
 """Hand-labelled graph transitions, checked after reopen against a clean image."""
 import json
-import sqlite3
 import os
-
-from stdio_client import start_client, close_client
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+from stdio_client import close_client, start_client
 
 binary = Path(sys.argv[1]).resolve()
 
@@ -37,7 +37,10 @@ def check(*args, parsed=None):
     index(fresh, "--full", *reversed(args))
     clean = read(fresh)
     for name in actual:
-        if name != "meta":
+        if name == "meta":
+            for key in ("format", "root", "manifest", "resolver"):
+                assert actual[name][0][key] == clean[name][0][key], key
+        else:
             assert actual[name] == clean[name], (name, actual[name], clean[name])
     return actual
 
@@ -59,7 +62,15 @@ with tempfile.TemporaryDirectory() as tmp:
     state = check()
     site, = [s for s in state["sites"] if s["path"] == "client.ts" and s["role"] == "call"]
     assert (site["start_byte"], site["end_byte"], site["line_no"]) == (60, 63, 2)
-    assert calls(state, "client.ts")[0]["outcome"] == "bound"
+    bound, = calls(state, "client.ts")
+    assert bound["outcome"] == "bound"
+    symbols = {row["id"]: row for row in state["symbols"]}
+    call_edge, = [e for e in state["edges"] if e["site"] == bound["site"]]
+    binding, = [e for e in state["edges"] if e["site"] == bound["binding"] and e["relation"] == "import"]
+    assert binding["target"] == call_edge["target"]
+    assert symbols[call_edge["source"]]["name"] == "run"
+    assert symbols[call_edge["target"]]["name"] == "save"
+    assert symbols[call_edge["target"]]["path"] == "api.ts"
     proc, timer, send, call = start_client(binary, cache, "--cache", root)
     try:
         send("initialize", 1, {"protocolVersion": "2025-11-25"})
@@ -135,6 +146,8 @@ with tempfile.TemporaryDirectory() as tmp:
     g.write_text(plain)
     before = check()
     target, = [s["id"] for s in before["symbols"] if s["path"] == "a/f.go" and s["name"] == "F"]
+    frames = [b"symbol-v1", b"go", b"a", b"p", b"a/f.go", b"", b"function", b"F", b""]
+    assert target == b"".join(len(part).to_bytes(4, "big") + part for part in frames).hex()
     assert [e["target"] for e in before["edges"]] == [target, target]
     assert sorted(s["start_byte"] for s in before["sites"]) == [21, 26]
     g.write_text("\n" + plain)
@@ -163,7 +176,28 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sorted(e["relation"] for e in check()["edges"]) == ["call", "import", "module"]
     view.write_text(render.replace("import", "import type"))
     assert [e["relation"] for e in check()["edges"]] == ["module"]
-    previous = read(cache)["meta"][0]
+    overload = root / "overload.ts"
+    overload.write_text("function F(x: number): void; function F(x: any) {} function G(){F(1)}")
+    decision, = calls(check(), "overload.ts")
+    assert (decision["outcome"], decision["reason"]) == ("unsupported", "prototype")
+    overload.write_text("function F() {} function F() {} function G(){F()}")
+    decision, = calls(check(), "overload.ts")
+    assert decision["outcome"] == "ambiguous" and len(set(json.loads(decision["alternatives"]))) == 2
+    overload.write_text("export function F(x: number): void; export function F(x: any) {}")
+    view.write_text('import { F } from "./overload"; function G(){ F(1) }')
+    decision, = calls(check(), "view.tsx")
+    assert (decision["outcome"], decision["reason"]) == ("unsupported", "prototype")
+    view.write_text(render)
+    overload.unlink()
+    (root / "a/f_linux.go").write_text("package p\nfunc F() {}")
+    assert [d["reason"] for d in calls(check(), "a/g.go")] == ["build", "build"]
+    (root / "a/f.go").write_text("package p\nfunc F()")
+    mixed = check("a/f_linux.go", "a/f.go", "a/g.go")
+    assert [d["reason"] for d in calls(mixed, "a/g.go")] == ["build", "build"]
+    (root / "a/f_linux.go").unlink()
+    (root / "a/f.go").write_text('package p\nimport "C"\nfunc F() {}')
+    assert [d["reason"] for d in calls(check(), "a/g.go")] == ["build", "build"]
+    previous = check()["meta"][0]
     with sqlite3.connect(db_path) as db:
         db.execute("update graph_meta set resolver='old'")
     refreshed = check(parsed=0)["meta"][0]

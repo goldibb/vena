@@ -1,5 +1,8 @@
 namespace vena
 
+priv const GO_WIDTH: u64 = 9
+priv const GO_RECORDS: u64 = 13107
+
 priv extern service GoParser {
     fn nodes(src: [u8], mut out: [u32]) -> i32 = "vena_go_nodes"
 }
@@ -45,10 +48,7 @@ priv fn empty_graph() -> Graph {
 /// Index direct, unqualified call candidates in a single Go package.
 priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { GoParser } {
     let path = file.key
-    let buf: Vec<u32> = []
-    for _ in 0..117963 {
-        buf.push(0)
-    }
+    let buf = Vec.filled(GO_RECORDS * GO_WIDTH, 0u32)
     let count = GoParser.nodes(std.bytes.of_str(src), mut buf)
     if count < 9 || count % 9 != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
         return false
@@ -58,8 +58,8 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
     let end: u64 = 0
     let owner_start: u32 = 0
     let uncertain = false
-    for i in 0..(count.to_u64() / 9) {
-        let offset = i * 9
+    for i in 0..(count.to_u64() / GO_WIDTH) {
+        let offset = i * GO_WIDTH
         let start = buf[offset + 1].to_u64()
         let stop = buf[offset + 2].to_u64()
         if start >= stop || stop > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(stop) {
@@ -72,7 +72,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                     return false
                 }
                 graph.facts.pkg = name.clone()
-                graph.facts.conditional = conditional_go(path, src)
+                graph.facts.conditional = buf[8] >= 2 || conditional_go(path, src)
                 graph.package_name = move name
             },
             2 => {

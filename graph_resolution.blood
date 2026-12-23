@@ -25,17 +25,18 @@ priv fn choose_symbol(symbols: Symbols, key: str, external: bool) -> Decision {
     let reason = if external { "export" } else { "declaration" }
     let result = Decision { outcome: "missing", reason, probes: [key.clone()] }
     let .Some(options) = symbols.names.get_view(key) else { return move result }
-    let blocked = ""
+    let prototype = false
+    let conditional = false
     for item in options.view_of() {
         if external && !item.exported { continue }
         result.alternatives.push(item.id.clone())
-        if !item.executable { blocked = "prototype" }
-        if item.conditional { blocked = "build" }
+        if !item.executable { prototype = true }
+        if item.conditional { conditional = true }
     }
     result.alternatives.sort()
-    if !blocked.is_empty() {
+    if conditional || prototype {
         result.outcome = "unsupported"
-        result.reason = move blocked
+        result.reason = if conditional { "build" } else { "prototype" }
     } else if result.alternatives.len() > 1 {
         result.outcome = "ambiguous"
     } else if result.alternatives.len() == 1 {

@@ -35,7 +35,7 @@ static bool skip_subtree(TSNode n) {
 
 // Emit only top-level callable bindings, named imports and bare uses.
 // Layout: tag, name range, row, alias range / declaration end, module range,
-// declaration start, implementation range, scope flags. Tag 7 is type-only.
+// declaration start, implementation range, scope flags. Tag 7 is type-only, 8/9 local/exported prototypes.
 static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
     TSNode name = {0}, alias = {0}, source = {0};
     uint32_t tag;
@@ -48,17 +48,19 @@ static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
         source = field(stmt, "source");
         if (!is(source, "string")) return true;
         tag = token(stmt, "type") || token(n, "type") ? 7 : 3;
-    } else if (is(n, "function_declaration") || is(n, "variable_declarator")) {
+    } else if (is(n, "function_declaration") || is(n, "function_signature") || is(n, "variable_declarator")) {
         TSNode parent = ts_node_parent(n);
         if (is(n, "variable_declarator")) {
             TSNode value = field(n, "value");
             if (!is(value, "arrow_function") && !is(value, "function_expression")) return true;
             parent = ts_node_parent(parent);
         }
+        if (is(parent, "ambient_declaration")) parent = ts_node_parent(parent);
         bool exported = is(parent, "export_statement");
         if (!is(exported ? ts_node_parent(parent) : parent, "program")) return true;
         name = field(n, "name");
         tag = exported && !token(parent, "default") ? 2 : 1;
+        if (is(n, "function_signature")) tag += 7;
     } else if (is(n, "required_parameter") || is(n, "optional_parameter")) {
         scope = ts_node_parent(ts_node_parent(n));
         if (!is(scope, "function_declaration") && !is(scope, "arrow_function") &&
