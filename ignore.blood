@@ -38,6 +38,8 @@ priv fn match_segment(pattern: str, text: str) -> bool {
                 let negate = q < plen && (pattern.byte(q) == '!' || pattern.byte(q) == '^')
                 let class_start = if negate { q + 1 } else { q }
                 let q2 = class_start
+                // A leading ] is a member, including immediately after ! or ^.
+                if q2 < plen && pattern.byte(q2) == ']' { q2 += 1 }
                 while q2 < plen && pattern.byte(q2) != ']' {
                     q2 += 1
                 }

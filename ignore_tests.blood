@@ -201,3 +201,13 @@ test "ignore descendants but allow direct negation" {
     assert match_segment("*.go", "*x.go")
     assert !match_segment("[abc]", "[")
 }
+
+test "ignore literal closing bracket at start of a class" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "app/[[]id[]]/\nx[]a].go\n")
+    assert ignored(rules, "app/[id]", true)
+    assert ignored(rules, "xa.go", false)
+    assert ignored(rules, "x].go", false)
+    assert !match_segment("[!]]", "]")
+    assert match_segment("[!]]", "a")
+}
