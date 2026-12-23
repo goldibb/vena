@@ -224,7 +224,7 @@ priv fn search_once(scope: IndexScope, opts: SearchOptions) -> Page needs { std.
 
 priv fn read_failure(e: bsqlite.Error) -> Page {
     if e is .ResourceLimit { return Page { code: "RESULT_TOO_LARGE" } }
-    if e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
+    if e is .Full || e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
     Page { code: "INDEX_UNAVAILABLE" }
 }
 

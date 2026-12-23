@@ -22,7 +22,7 @@ priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo
     for i in 0..rows.len() {
         let path = text_cell(rows, i, 0)?
         let digest = text_cell(rows, i, 1)?
-        if !supported(path) || path.starts_with("/") || path.starts_with("../") || std.path.normalize(path) != path ||
+        if info.digests.contains(path) || !supported(path) || path.starts_with("/") || path.starts_with("../") || std.path.normalize(path) != path ||
             !valid_digest(digest) || text_cell(rows, i, 2)? != extraction_version(path) { fail .Corrupt }
         entries.push(graph_entry(path, digest))
         info.digests.insert(move path, move digest)

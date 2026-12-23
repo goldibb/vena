@@ -1,12 +1,13 @@
 """Independent scoped graph CLI oracle. Run with python3 tests/search.py ./vena."""
 import errno
-import time
+import hashlib
 import json
 import os
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve()
@@ -42,6 +43,18 @@ def query(verb, name, *flags, error=None):
         assert len(data["snapshot"]) == 64
         assert data["freshness"] == ("unchecked" if "--snapshot-only" in flags else "checked")
     return data
+
+
+def update_manifest(con):
+    # Keep the publisher hashes consistent to isolate duplicate-path validation.
+    def compact(value):
+        return json.dumps(value, separators=(",", ":"))
+    entries = [compact(row) for row in con.execute("select path,digest,extractor from graph_files")]
+    entries.append(con.execute("select format from vena_meta").fetchone()[0])
+    manifest = hashlib.sha256(compact(sorted(entries)).encode()).hexdigest()
+    instance, generation, resolver = con.execute("select instance,generation,resolver from graph_meta").fetchone()
+    token = hashlib.sha256(f"{instance}:{generation}:{manifest}:{resolver}".encode()).hexdigest()
+    con.execute("update graph_meta set manifest=?,token=?", (manifest, token))
 
 
 def write(files):
@@ -111,7 +124,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert rows[4]["conditional"] and rows[4]["package"] == "p" and rows[4]["nameSpan"] == [15, 19]
     for name, spans in [("saveAs", [[13, 19], [13, 29], [22, 29]]), ("café", [[25, 30], [16, 35], [33, 35]])]:
         hit, = query("symbol", name)["results"]
+        assert hit["line"] == (2 if name == "café" else 1)
         assert [hit[k+"Span"] for k in ("name", "declaration", "body")] == spans
+    assert paths(query("symbol", "outer")["results"]) == ["h.ts"]
     for name in ("ave", "%", "s_", "'", "cafe\u0301", "put", "inner", "Box", "é"*128):
         assert not query("search", name)["results"]
     assert paths(query("search", "Save")["results"]) == ["g.ts"]
@@ -277,11 +292,25 @@ with tempfile.TemporaryDirectory() as tmp:
     assert paths(short["results"]) == ["small.ts"] and short["nextOffset"] == short["omitted"] == 1
     query("search", "oversized", "--offset", "1", "--snapshot", short["snapshot"], error="RESULT_TOO_LARGE")
     image = db.read_bytes()
-    with sqlite3.connect(db) as con:
-        con.execute("update graph_symbols set id=? where name='oversized'", ("z"*33000,))
-    con.close()
-    query("search", "oversized", error="INDEX_UNAVAILABLE")
-    db.write_bytes(image)
+    for path, key in [("small.ts", "z"*33000), ("huge.ts", "00"*16500)]:
+        with sqlite3.connect(db) as con:
+            assert con.execute("update graph_symbols set id=? where path=? and kind='function'", (key, path)).rowcount == 1
+        con.close()
+        query("search", "oversized", error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
+    for table in ("graph_symbols", "graph_files"):
+        with sqlite3.connect(db) as con:
+            con.executescript(f"""
+                create table copy as select * from {table};
+                drop table {table};
+                alter table copy rename to {table};
+                insert into {table} select * from {table} where path='small.ts';
+            """)
+            if table == "graph_files":
+                update_manifest(con)
+        con.close()
+        query("symbol", short["results"][0]["id"], "--snapshot-only", error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
     for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
                 "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",
                 "update graph_files set extractor='old'", "update graph_symbols set declaration='{' where name='x'"):
