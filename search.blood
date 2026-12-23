@@ -207,10 +207,13 @@ priv fn exact_count(declarations: Vec<Declaration>, name: str) -> u64 {
 // The v1 publisher writes compact JSON. Only declarations have a "name"
 // field. Use the encoded key/value to find candidate files, then count
 // decoded declarations, including signatures omitted from vena_defs.
-// Files already checked for this page must not be decoded twice.
+// Also decode files without the expected array marker so a missing/null
+// inventory cannot look like zero matches. This scans stored bytes once
+// per name query. An indexed independent count needs a new graph format.
 priv fn verify_name(mut db: bsqlite.Database, name: str, total: u64, selected: Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let needle = "\"name\":${std.json.encode(name)}"
-    let paths = db.query_params("SELECT path FROM graph_files WHERE instr(facts, ?) > 0", [sql_text(needle)])?
+    let paths = db.query_params("SELECT path FROM graph_files WHERE facts IS NULL OR instr(facts, ?) = 0 OR instr(facts, ?) > 0",
+        [sql_text("\"declarations\":["), sql_text(needle)])?
     let count: u64 = 0
     for i in 0..paths.len() {
         let path = text_cell(paths, i, 0)?

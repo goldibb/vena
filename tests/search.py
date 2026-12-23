@@ -224,6 +224,19 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     assert not query("search", "save")["results"]
     query("symbol", "save", error="TARGET_NOT_FOUND")
+    write({"empty.ts": "// no declarations", "helper.ts": "function helper() {}"})
+    index()
+    assert paths(query("symbol", "helper")["results"]) == ["helper.ts"]
+    image = db.read_bytes()
+    for broken in (None, "{}", '{"pkg":"","conditional":false,"declarations":null}',
+                   '{"pkg":"","conditional":false,"declarations":{}}'):
+        with sqlite3.connect(db) as con:
+            assert con.execute("update graph_files set facts=? where path='empty.ts'", (broken,)).rowcount == 1
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "helper", mode, error="INDEX_UNAVAILABLE")
+            query("symbol", "missing", mode, error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
     write({"link.ts": "function linked() {}"})
     os.link(root/"link.ts", root/"alias.ts")
     index("link.ts")

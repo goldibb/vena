@@ -10,7 +10,7 @@ priv fn envelope(page: Page, offset: u64, items: str) -> str {
     let token = if page.token.is_empty() || code == "STALE_CONTEXT" { "null" } else { std.json.encode(page.token) }
     let error = if code.is_empty() { "null" }
         else if code == "AMBIGUOUS_TARGET" { "{\"code\":\"$code\",\"choices\":$items}" }
-        else if code == "STALE_CONTEXT" { "{\"code\":\"$code\",\"currentSnapshot\":\"${page.token}\"}" }
+        else if code == "STALE_CONTEXT" { "{\"code\":\"$code\",\"currentSnapshot\":${std.json.encode(page.token)}}" }
         else { "{\"code\":\"$code\"}" }
     let results = if code.is_empty() { items.clone() } else { "[]" }
     "{\"schema\":1,\"snapshot\":$token,\"freshness\":\"${page.freshness}\",\"coverage\":\"partial\",\"results\":$results,\"omitted\":${page.remaining},\"warnings\":[\"FUNCTIONS_ONLY\"],\"nextOffset\":${next_offset(page, offset)},\"error\":$error}"
