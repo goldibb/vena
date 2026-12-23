@@ -2,7 +2,13 @@ namespace context
 
 priv fn repeated(n: u64) -> str {
     let s = ""
-    for _ in 0..n { s.push("x") }
+    let block = "x"
+    let left = n
+    while left > 0 {
+        if left % 2 == 1 { s.push(block) }
+        left = left / 2
+        if left > 0 { block.push(block.clone()) }
+    }
     s
 }
 
