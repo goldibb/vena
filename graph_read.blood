@@ -46,20 +46,23 @@ priv fn listed_source(path: str) -> Option<str> needs { Checkout } {
     }
 }
 
-priv fn observe(root: str, info: PublicationInfo) -> Option<Map<str, str>> needs { std.sys.Fs, Checkout } {
-    if (std.path.resolve(".") ?? "") != root { return .None }
+// The second observation checks selected spans against the same bytes
+// it hashes. Explicit scopes only need one source buffer at a time.
+priv fn observe(root: str, info: PublicationInfo, checks: Map<str, Vec<Declaration>>) -> bool needs { std.sys.Fs, Checkout } fails { bsqlite.Error } {
+    if (std.path.resolve(".") ?? "") != root { return false }
     let sources: Map<str, str> = Map.new()
     if info.automatic {
         let scratch = Metrics {}
-        let scan = discover(mut scratch) ?? return .None
+        let scan = discover(mut scratch) ?? return false
         sources = move scan.sources
-        if sources.len() != info.digests.len() { return .None }
+        if sources.len() != info.digests.len() { return false }
     }
     for path in info.digests.keys_view() {
-        if !info.automatic { sources.insert(path.clone(), listed_source(path) ?? return .None) }
-        let src = sources.get_view(path) ?? return .None
-        if info.digests.lookup(path) != .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))) { return .None }
+        let src = if info.automatic { sources.remove(path) ?? return false } else { listed_source(path) ?? return false }
+        if info.digests.lookup(path) != .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))) { return false }
+        if checks.get_view(path) is .Some(decls) {
+            for decl in decls.view_of() { if !valid_decl(src, decl) { fail .Corrupt } }
+        }
     }
-    if (std.path.resolve(".") ?? "") != root { return .None }
-    .Some(move sources)
+    (std.path.resolve(".") ?? "") == root
 }

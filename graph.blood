@@ -52,12 +52,14 @@ priv fn conditional_go(path: str) -> bool {
     tags.len() > 1 && platforms.contains(" ${tags[tags.len()-1]} ")
 }
 
+priv fn symbol_language(path: str) -> str { if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" } }
+
 /// Exact key, hex encoded for SQLite TEXT. The owner sequence is empty for
 /// the supported top-level subset. The last field is the overload discriminator.
 priv fn symbol_key(path: str, facts: FileFacts, name: str) -> str {
     let pkg = facts.pkg
     let kind = if name.is_empty() { "module" } else { "function" }
-    let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
+    let lang = symbol_language(path)
     let bytes = std.bytes.Bytes.new()
     let fields = ["symbol-v1", lang, if pkg.is_empty() { path.clone() } else { std.path.parent(path) ?? "." }, pkg.clone(), path.clone(), kind.clone(), name.clone(), ""]
     for i in 0..fields.len() {

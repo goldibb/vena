@@ -1,5 +1,6 @@
 """Independent scoped graph CLI oracle. Run with python3 tests/search.py ./vena."""
-from concurrent.futures import ThreadPoolExecutor
+import errno
+import time
 import json
 import os
 import sqlite3
@@ -70,7 +71,9 @@ with tempfile.TemporaryDirectory() as tmp:
     query("search", "save", error="INDEX_BUSY")
     con.rollback()
     con.close()
-    page = query("search", "save", "--limit", "1")
+    for args in [("--db", db), ("--cache", root), ("--cache", b"\xff"), ("--cache", cache, "--offset", "0")]:
+        run("symbol", "save", *args, "--json", status=2)
+    page = query("search", "save", "--limit", "1", "--offset", "0")
     assert page["snapshot"] == token and paths(page["results"]) == ["a.ts"]
     assert page["omitted"] == page["nextOffset"] == 1
     choices = query("symbol", "save", error="AMBIGUOUS_TARGET")["error"]["choices"]
@@ -81,6 +84,8 @@ with tempfile.TemporaryDirectory() as tmp:
     assert choices[1] == expected
     assert query("symbol", expected["id"], "--snapshot", token)["results"] == [expected]
     query("search", "save", "--snapshot", legacy, error="STALE_CONTEXT")
+    stale = run("search", "save", "--cache", cache, "--snapshot", legacy, status=4)
+    assert not stale.stdout and ("currentSnapshot="+token).encode() in stale.stderr
     files.update({"c.ts": "function save(x: string): string;\nfunction save(x: string) { return x }",
                   "d.ts": "export const saveAs = () => 1", "e_linux.go": "package p\nfunc save() {}",
                   "f.ts": "// 😀\r\nexport function café() {}", "g.ts": "function Save() {} function unsaved() {}",
@@ -122,7 +127,8 @@ with tempfile.TemporaryDirectory() as tmp:
             ("--json",), ("--strict", "--snapshot-only"), ("--explain",), ("--root", ".")]:
         run("search", "x", "--cache", cache, "--json", *flags, status=2)
     run("symbol", "x", "--cache", cache, "--limit", "1", status=2)
-    assert not run("symbol", "save", "--cache", cache, status=3).stdout
+    ambiguity = run("symbol", "save", "--cache", cache, status=3)
+    assert not ambiguity.stdout and b"AMBIGUOUS_TARGET" in ambiguity.stderr and b"a.ts:1 save" in ambiguity.stderr
     assert b"b.tsx:1 save function id:" in run("search", "save", "--cache", cache).stdout
     index()
     query("search", "save", *pin)
@@ -169,6 +175,12 @@ with tempfile.TemporaryDirectory() as tmp:
     assert query("search", "save")["results"] == rows
     (root/"a.ts").unlink()
     query("search", "save", error="STALE_INDEX")
+    stale = run("search", "save", "--cache", cache, status=4)
+    assert not stale.stdout and b"STALE_INDEX" in stale.stderr and b"freshness=stale" in stale.stderr
+    (root/"copy.ts").write_text(files["a.ts"])
+    (root/"a.ts").symlink_to(root/"copy.ts")
+    query("search", "save", error="STALE_INDEX")
+    (root/"a.ts").unlink()
     (base/"outside").write_text(files["a.ts"])
     (root/"a.ts").symlink_to(base/"outside")
     query("search", "save", error="STALE_INDEX")
@@ -206,12 +218,41 @@ with tempfile.TemporaryDirectory() as tmp:
     old = query("search", "f")
     assert "@" not in old["results"][0]["id"]
     write({"x.ts": "\nfunction f() {}"})
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        refresh = pool.submit(index, "a.ts", "x.ts")
+    # Hold the staging writer at its first FIFO read. Replace the path with
+    # identical regular bytes before EOF so its second observation can finish.
+    gate = root/"gate.ts"
+    os.mkfifo(gate)
+    writer = subprocess.Popen([binary, "index", "--cache", cache, "a.ts", "x.ts", "gate.ts"],
+                              cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic()+10
+        while True:
+            try:
+                fd = os.open(gate, os.O_WRONLY | os.O_NONBLOCK)
+                break
+            except OSError as exc:
+                assert exc.errno == errno.ENXIO and writer.poll() is None and time.monotonic() < deadline
+                time.sleep(.01)
+        with os.fdopen(fd, "wb") as stream:
+            assert query("search", "f", "--snapshot-only") == dict(old, freshness="unchecked")
+            gate.unlink()
+            gate.write_bytes(b"function fresh() {}")
+            stream.write(gate.read_bytes())
         reads = [run("search", "f", "--cache", cache, "--snapshot-only", "--json") for _ in range(6)]
-        refresh.result()
+        output = writer.communicate(timeout=10)
+        assert writer.returncode == 0, output
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+            writer.wait()
     new = query("search", "f")
     assert new["snapshot"] != old["snapshot"] and new["results"][0]["line"] == 2
+    assert paths(new["results"]) == ["x.ts", "gate.ts"]
+    query("search", "f", "--offset", "1", "--snapshot", old["snapshot"], error="STALE_CONTEXT")
+    write({"bad\x1b.ts": "function control() {}"})
+    index("bad\x1b.ts")
+    line = run("symbol", "control", "--cache", cache).stdout
+    assert b"\x1b" not in line and b"bad\\u001b.ts" in line
     for read in reads:
         answer = json.loads(read.stdout)
         assert answer in [dict(p, freshness="unchecked") for p in (old, new)]

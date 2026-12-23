@@ -72,15 +72,17 @@ priv fn search_options(args: Vec<str>) -> Option<SearchOptions> {
 // The exclusive upper bound skips surrogate code points. A prefix made
 // entirely of maximal scalars has no finite upper bound.
 priv fn prefix_end(prefix: str) -> str {
-    let end = ""
-    let current = ""
-    for c in prefix.chars() {
+    let cut: u64 = 0
+    let next: u32 = 0
+    for (i, c) in prefix.char_indices() {
         if c < 1114111 {
-            end = current.clone()
-            end.push_scalar(if c == 55295 { 57344 } else { c + 1 })
+            cut = i
+            next = if c == 55295 { 57344 } else { c + 1 }
         }
-        current.push_scalar(c)
     }
+    if next == 0 { return "" }
+    let end = prefix[0..cut].clone()
+    end.push_scalar(next)
     move end
 }
 
@@ -88,9 +90,15 @@ priv struct Page {
     hits: Vec<SearchHit> = [], remaining: u64 = 0, token: str = "", code: str = "", freshness: str = "unchecked",
 }
 
-priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page) -> Option<bsqlite.RowSet> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if opts.by_id {
+        let rows = db.query_params("SELECT id, path, name, declaration FROM graph_symbols WHERE kind = 'function' AND id = ? LIMIT 2", [sql_text(opts.target)])?
+        if rows.len() > 1 { fail .Corrupt }
+        if rows.is_empty() { page.code = "TARGET_NOT_FOUND"; return .None }
+        return .Some(move rows)
+    }
     let params: Vec<bsqlite.OwnedVal> = [sql_text(opts.target)]
-    let predicate = if opts.by_id { "id = ?" } else if opts.symbol { "name = ?" } else {
+    let predicate = if opts.symbol { "name = ?" } else {
         let upper = prefix_end(opts.target)
         if upper.is_empty() { "name >= ?" } else {
             params.push(sql_text(upper))
@@ -105,14 +113,15 @@ priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page)
     let total = count.to_u64()
     if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
     if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
+    if opts.offset >= total { return .None }
     // Binary ordering places an exact match before its proper extensions.
     // Ask the engine to order numeric JSON starts before applying the page.
     let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
     let rows = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
-    let available = total - std.num.min(total, opts.offset)
+    let available = total - opts.offset
     if rows.len() != std.num.min(available, opts.limit) { fail .Corrupt }
     page.remaining = available - rows.len()
-    move rows
+    .Some(move rows)
 }
 
 @derive(std.Json)
@@ -158,9 +167,9 @@ priv fn declaration_index(mut db: bsqlite.Database, path: str) -> DeclarationInd
     DeclarationIndex { facts: move facts, duplicate: move duplicate, positions: move positions }
 }
 
-priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, sources: Map<str, str>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
     let page = Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
-    let rows = page_rows(mut db, opts, mut page)?
+    let rows = page_rows(mut db, opts, mut page)? ?? return move page
     let files: Map<str, DeclarationIndex> = Map.new()
     for i in 0..rows.len() {
         let id = text_cell(rows, i, 0)?
@@ -168,7 +177,6 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         let name = text_cell(rows, i, 2)?
         let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
         if !info.digests.contains(path) || !valid_key(id) || name.is_empty() || name != decl.name || !well_formed(decl) { fail .Corrupt }
-        if opts.strict && !valid_decl(sources.get_view(path) ?? fail .Corrupt, decl) { fail .Corrupt }
         if !files.contains(path) { files.insert(path.clone(), declaration_index(mut db, path)?) }
         let index = files.get_view(path) ?? fail .Corrupt
         // A missing sibling must never turn a known duplicate into a unique name.
@@ -176,10 +184,15 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         let position = index.positions.lookup(decl.start) ?? fail .Corrupt
         let facts = index.facts
         if facts.declarations[position] != decl || declaration_key(path, facts, index.duplicate, decl) != id { fail .Corrupt }
-        let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
+        let lang = symbol_language(path)
         if lang == "go" {
             if decl.visibility != "go" { fail .Corrupt }
         } else if decl.visibility != "local" && decl.visibility != "export" { fail .Corrupt }
+        if opts.strict {
+            let pending = checks.remove(path) ?? []
+            pending.push(decl.clone())
+            checks.insert(path.clone(), move pending)
+        }
         if id.len() > MAX_KEY_BYTES {
             if page.hits.is_empty() { return Page { code: "RESULT_TOO_LARGE" } }
             page.remaining += rows.len() - i
@@ -200,14 +213,19 @@ priv fn search_once(scope: IndexScope, opts: SearchOptions) -> Page needs { std.
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
     let info = read_publication(mut db, scope.root)?
-    let sources: Map<str, str> = Map.new()
-    if opts.strict { sources = observe(scope.root, info) ?? return Page { code: "STALE_INDEX" } }
+    let checks: Map<str, Vec<Declaration>> = Map.new()
+    if opts.strict && !observe(scope.root, info, checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
     let page = if !opts.expected.is_empty() && opts.expected != info.token {
         Page { code: "STALE_CONTEXT", token: info.token.clone() }
-    } else { collect_page(mut db, opts, info, sources)? }
-    sources.clear()
-    if opts.strict && observe(scope.root, info).is_none() { return Page { code: "STALE_INDEX" } }
+    } else { collect_page(mut db, opts, info, mut checks)? }
+    if opts.strict && !observe(scope.root, info, checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
     move page
+}
+
+priv fn read_failure(e: bsqlite.Error) -> Page {
+    if e is .ResourceLimit { return Page { code: "RESULT_TOO_LARGE" } }
+    if e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
+    Page { code: "INDEX_UNAVAILABLE" }
 }
 
 priv fn search_page(scope: IndexScope, opts: SearchOptions) -> Page needs { std.sys.Fs, Checkout } {
@@ -215,7 +233,7 @@ priv fn search_page(scope: IndexScope, opts: SearchOptions) -> Page needs { std.
         let attempt = try { search_once(scope, opts)? }
         match attempt {
             .Ok(page) => return move page,
-            .Err(e) => { if !(e is .Busy) { return Page { code: "INDEX_UNAVAILABLE" } } },
+            .Err(e) => { if !(e is .Busy) { return read_failure(e) } },
         }
     }
     Page { code: "INDEX_BUSY" }

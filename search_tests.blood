@@ -26,3 +26,13 @@ test "scoped search key and literal prefix boundaries" {
     assert prefix_end("café") == "cafê"
     assert safe_text("a\nxyz") == "\"a\\nxyz\""
 }
+
+test "search distinguishes engine limits from corruption and internal errors" {
+    assert read_failure(.ResourceLimit).code == "RESULT_TOO_LARGE"
+    assert read_failure(.Corrupt).code == "INDEX_UNAVAILABLE"
+    assert read_failure(.Usage).code == "INTERNAL_ERROR"
+    let max = ""
+    max.push_scalar(1114111)
+    assert prefix_end(max) == ""
+    assert prefix_end("a$max") == "b"
+}
