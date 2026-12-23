@@ -89,3 +89,18 @@ test "J repeated containment encodes the shared text once" {
     }
     assert p.textEncodes == 1 && p.used == render(p).len()
 }
+
+test "J rejected escaped range is measured once and resumes with more space" {
+    let files: Vec<Source> = [Source { text: repeated(9000).replace("x", "\t") }]
+    let p = Pack { budget: 16000 }
+    for _ in 0..100 {
+        assert trial(mut p, files, 0, span(0, 9000), "1") == .Budget
+    }
+    assert p.scanned > 0 && p.scanned < 9000
+    assert render(p) == "[]" && p.used == 2
+    let small: Vec<Source> = [Source { text: repeated(300).replace("x", "\t") }]
+    let other = Pack { budget: 800 }
+    assert trial(mut other, small, 0, span(0, 300), repeated(250)) == .Budget
+    assert trial(mut other, small, 0, span(0, 300), "1") == .Accepted
+    assert other.scanned == 300 && other.used == render(other).len()
+}
