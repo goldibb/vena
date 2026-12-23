@@ -18,7 +18,7 @@ priv fn name_key(path: str, pkg: str, name: str) -> str {
 
 priv struct Decision {
     outcome: str, reason: str, target: str = "", alternatives: Vec<str> = [],
-    probes: Vec<str> = [], binding: str = "",
+    module_path: str = "", probes: Vec<str> = [], binding: str = "",
 }
 
 priv fn choose_symbol(symbols: Symbols, key: str, external: bool) -> Decision {
@@ -67,7 +67,9 @@ priv fn module_decision(symbols: Symbols, path: str, spec: str) -> Decision {
     }
     if result.alternatives.len() == 1 {
         result.outcome = "bound"
-        result.target = symbols.modules.lookup(result.alternatives[0]) ?? ""
+        result.module_path = result.alternatives[0].clone()
+        result.target = symbols.modules.lookup(result.module_path) ?? ""
+        result.alternatives.clear()
     } else if result.alternatives.len() > 1 {
         result.outcome = "ambiguous"
     }
@@ -77,7 +79,9 @@ priv fn module_decision(symbols: Symbols, path: str, spec: str) -> Decision {
 priv fn import_decision(symbols: Symbols, site: UseSite, module_result: Decision) -> Decision {
     if site.type_only { return Decision { outcome: "excluded", reason: "type" } }
     if module_result.outcome != "bound" { return module_result.clone() }
-    choose_symbol(symbols, name_key(module_result.alternatives[0], "", site.imported), true)
+    let binding = choose_symbol(symbols, name_key(module_result.module_path, "", site.imported), true)
+    for probe in module_result.probes { binding.probes.push(probe.clone()) }
+    move binding
 }
 
 priv fn resolve_use(symbols: Symbols, imports: Map<str, Decision>, path: str, facts: FileFacts, site: UseSite) -> Decision {
@@ -88,6 +92,7 @@ priv fn resolve_use(symbols: Symbols, imports: Map<str, Decision>, path: str, fa
     if facts.conditional { return Decision { outcome: "unsupported", reason: "build", probes: [move key] } }
     if imports.lookup(site.spelling) is .Some(binding) {
         if symbols.names.contains(key) {
+            if binding.reason == "type" { return choose_symbol(symbols, key, false) }
             return Decision { outcome: "unsupported", reason: "scope", probes: [move key] }
         }
         binding.probes.push(move key)

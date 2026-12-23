@@ -33,19 +33,26 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
                       !strcmp(type, "range_clause") || !strcmp(type, "receive_statement") ||
                       !strcmp(type, "type_switch_statement") || !strcmp(type, "type_parameter_list")))
             owner[8] = 1;
+        TSNode name = {0};
+        uint32_t kind = 0;
         if (pos && !strcmp(type, "import_spec")) {
             // An unprofiled cgo import conditions declarations as well as uses.
             TSNode path = ts_node_child_by_field_name(node, "path", 4);
-            out[8] |= 1;
+            name = ts_node_child_by_field_name(node, "name", 4);
+            if (ts_node_is_null(name)) {
+                name = path;
+                kind = 6;
+            } else if (!strcmp(ts_node_type(name), "dot")) {
+                out[8] |= 1;
+            } else {
+                kind = 5;
+            }
             if (!ts_node_is_null(path)) {
                 const uint8_t *lit = src + ts_node_start_byte(path);
                 size_t n = ts_node_end_byte(path) - ts_node_start_byte(path);
                 if ((n == 3 && lit[1] == 'C') || memchr(lit, 92, n)) out[8] |= 2;
             }
-        }
-        TSNode name = {0};
-        uint32_t kind = 0;
-        if (!strcmp(type, "package_clause")) {
+        } else if (!strcmp(type, "package_clause")) {
             uint32_t child_count = ts_node_named_child_count(node);
             for (uint32_t i = 0; i < child_count; i++) {
                 TSNode child = ts_node_named_child(node, i);

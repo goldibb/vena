@@ -53,6 +53,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
     if count < 9 || count % 9 != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
         return false
     }
+    let imported: Set<str> = Set.new()
     let parameters: Set<str> = Set.new()
     let owner = ""
     let end: u64 = 0
@@ -89,7 +90,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
             },
             3 => {
                 if start < end {
-                    let gap = if parameters.contains(name) { "parameter" } else if uncertain { "scope" } else { "" }
+                    let gap = if parameters.contains(name) { "parameter" } else if uncertain || imported.contains(name) { "scope" } else { "" }
                     graph.facts.sites.push(UseSite { spelling: name.clone(), role: "call", start: buf[offset+1],
                         stop: buf[offset+2], line: buf[offset+3], owner: owner.clone(), owner_start, gap: move gap })
                 }
@@ -99,6 +100,13 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                 }
             },
             4 => { parameters.insert(move name) },
+            5 => { imported.insert(move name) },
+            6 => {
+                // A path basename is only a conservative exclusion, never a target.
+                if name.len() < 2 { return false }
+                let parts = name[1..name.len()-1].clone().split("/")
+                imported.insert(parts[parts.len()-1].clone())
+            },
             _ => { return false },
         }
     }

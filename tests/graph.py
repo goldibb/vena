@@ -64,6 +64,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (site["start_byte"], site["end_byte"], site["line_no"]) == (60, 63, 2)
     bound, = calls(state, "client.ts")
     assert bound["outcome"] == "bound"
+    for key in (bound["site"], bound["binding"]):
+        assert {"api.ts", "api.tsx"} <= {x["probe"] for x in state["lookups"] if x["site"] == key}
+    assert all(d["alternatives"] == "[]" for d in state["decisions"] if d["outcome"] == "bound")
     symbols = {row["id"]: row for row in state["symbols"]}
     call_edge, = [e for e in state["edges"] if e["site"] == bound["site"]]
     binding, = [e for e in state["edges"] if e["site"] == bound["binding"] and e["relation"] == "import"]
@@ -135,6 +138,8 @@ with tempfile.TemporaryDirectory() as tmp:
     empty = check()
     assert not any(rows for name, rows in empty.items() if name != "meta")
     assert calls(check("client.ts", "api.ts"), "client.ts")[0]["outcome"] == "bound"
+    manual = subprocess.run([binary, "callers", "save", "--db", db_path], cwd=base, capture_output=True)
+    assert manual.returncode == 1 and not manual.stdout
     for file in root.iterdir():
         file.unlink()
 
@@ -150,6 +155,9 @@ with tempfile.TemporaryDirectory() as tmp:
     assert target == b"".join(len(part).to_bytes(4, "big") + part for part in frames).hex()
     assert [e["target"] for e in before["edges"]] == [target, target]
     assert sorted(s["start_byte"] for s in before["sites"]) == [21, 26]
+    for spec, outcome in [('"fmt"', "bound"), ('F "fmt"', "unsupported"), ('. "fmt"', "unsupported")]:
+        g.write_text(f'package p\nimport {spec}\nfunc G() {{ F() }}')
+        assert [d["outcome"] for d in calls(check(), "a/g.go")] == [outcome]
     g.write_text("\n" + plain)
     after = check(parsed=1)
     assert sorted(s["start_byte"] for s in after["sites"]) == [22, 27]
@@ -176,6 +184,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert sorted(e["relation"] for e in check()["edges"]) == ["call", "import", "module"]
     view.write_text(render.replace("import", "import type"))
     assert [e["relation"] for e in check()["edges"]] == ["module"]
+    type_binding = 'import type { Card as C } from "./card"; '
+    view.write_text(type_binding + 'function C() {} function G(){ C() }')
+    assert calls(check(), "view.tsx")[0]["outcome"] == "bound"
+    view.write_text(type_binding + render)
+    assert sorted(e["relation"] for e in check()["edges"]) == ["import", "jsx", "module", "module"]
+    view.write_text('import { Card as C } from "./card"; ' + render)
+    assert [e["relation"] for e in check()["edges"]] == ["module", "module"]
     overload = root / "overload.ts"
     overload.write_text("function F(x: number): void; function F(x: any) {} function G(){F(1)}")
     decision, = calls(check(), "overload.ts")

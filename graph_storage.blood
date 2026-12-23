@@ -2,7 +2,7 @@ namespace vena
 
 priv const GRAPH_FORMAT: str = "vena-graph-v1"
 priv const GRAPH_RESOLVER: str = "syntax-v1"
-priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor2"
+priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor3"
 
 priv fn extraction_version(path: str) -> str {
     if path.ends_with(".go") { "$GRAPH_EXTRACTOR:go-0.25.0" } else { "$GRAPH_EXTRACTOR:web-0.23.2" }
@@ -103,6 +103,13 @@ priv fn record_decision(mut db: bsqlite.Database, evidence: Evidence, relation: 
 priv fn add_sites(mut db: bsqlite.Database, symbols: Symbols, path: str, digest: str, facts: FileFacts) needs { std.sys.Fs } fails { bsqlite.Error } {
     // Extraction emits all bindings before uses, even for late imports.
     let imports: Map<str, Decision> = Map.new()
+    let values: Set<str> = Set.new()
+    let duplicates: Set<str> = Set.new()
+    for site in facts.sites {
+        if site.role == "import" && !site.type_only && !values.insert(site.spelling.clone()) {
+            duplicates.insert(site.spelling.clone())
+        }
+    }
     for site in facts.sites {
         let id = "$path:${site.start}:${site.stop}:${site.role}"
         let owner = if site.owner.is_empty() { symbols.modules.lookup(path) ?? fail .Corrupt }
@@ -115,9 +122,12 @@ priv fn add_sites(mut db: bsqlite.Database, symbols: Symbols, path: str, digest:
             let resolved = module_decision(symbols, path, site.spec)
             record_decision(mut db, evidence, "module", resolved)?
             let binding = import_decision(symbols, site, resolved)
+            if !site.type_only && duplicates.contains(site.spelling) {
+                binding = Decision { outcome: "unsupported", reason: "duplicate-import", probes: resolved.probes.clone() }
+            }
             record_decision(mut db, evidence, "import", binding)?
+            if site.type_only && values.contains(site.spelling) { continue }
             binding.binding = id.clone()
-            if imports.contains(site.spelling) { binding = Decision { outcome: "unsupported", reason: "duplicate-import" } }
             imports.insert(site.spelling.clone(), move binding)
         } else {
             let result = resolve_use(symbols, imports, path, facts, site)

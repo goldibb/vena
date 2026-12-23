@@ -9,13 +9,13 @@ priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.text(s)
 }
 
-priv fn check_format(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn check_format(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let meta = db.query("SELECT format FROM vena_meta")?
     if meta.len() != 1 { fail .Unsupported }
     let format = text_cell(meta, 0, 0)?
-    if format == "vena-graph-discovery-v1" || format == "vena-discovery-v1" { return true }
+    if format == "vena-graph-discovery-v1" || format == "vena-discovery-v1" { return move format }
     if format != "vena-graph-explicit-v1" && format != "vena-callers-v3" { fail .Unsupported }
-    false
+    move format
 }
 
 priv fn setup(mut db: bsqlite.Database, full: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -264,7 +264,14 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
-    let automatic = check_format(mut db)?
+    let format = check_format(mut db)?
+    let automatic = format == "vena-discovery-v1" || format == "vena-graph-discovery-v1"
+    if format.starts_with("vena-graph-") {
+        if scope.root.is_empty() { return .None }
+        let graph_meta = db.query("SELECT root, format FROM graph_meta")?
+        if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != scope.root ||
+            text_cell(graph_meta, 0, 1)? != GRAPH_FORMAT { return .None }
+    }
     let files: Set<str> = Set.new()
     let token = if strict || !scope.root.is_empty() {
         let state = db.query("SELECT token, root FROM vena_snapshot")?
