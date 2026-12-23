@@ -1,0 +1,66 @@
+namespace probe
+
+priv fn expected(extra: u64, callee: str) -> str {
+    let a = extra * 2
+    let b = extra * 3
+    "priv vena.leaf [${36+a},${40+a}) [${28+a},${54+a}) priv fn leaf() -> u8 { 1 }\npub vena.run [${62+b},${65+b}) [${55+b},${84+b}) pub fn run() -> u8 { $callee() }\ncall vena.run $callee [${76+b},${80+b}) [${76+b},${82+b}) $callee() unresolved\n"
+}
+
+test "Blood original byte spans and recovery" {
+    provide { Parser } {
+        let src = fixture()
+        assert extract(src) == expected(0, "leaf")
+        assert extract(src.replace("\n", "\r\n")) == expected(1, "leaf")
+        assert extract(src.replace("leaf() }", "leaf( }")) == "parse error\n"
+        assert extract(src) == expected(0, "leaf")
+        assert extract(src.replace("leaf() }", "lost() }")) == expected(0, "lost")
+    }
+}
+
+test "unsupported syntax never publishes partial facts" {
+    provide { Parser } {
+        let src = fixture()
+        assert extract(src.replace("leaf() }", "x.leaf() }")) == "gap\n"
+        assert extract(src.replace("fn run", "fn x.run")) == "gap\n"
+        assert extract(src.replace("fn run()", "fn run(leaf: u8)")) == "gap\n"
+        assert extract(src.replace("leaf() }", "leaf(leaf()) }")) == "gap\n"
+    }
+}
+
+test "namespace and caller follow source order" {
+    provide { Parser } {
+        let src = "namespace a\npub fn f() -> u8 { g() }\nnamespace b\npriv fn h() -> u8 { i() }\n"
+        assert extract(src) == "pub a.f [19,20) [12,36) pub fn f() -> u8 { g() }\ncall a.f g [31,32) [31,34) g() unresolved\npriv b.h [57,58) [49,74) priv fn h() -> u8 { i() }\ncall b.h i [69,70) [69,72) i() unresolved\n"
+    }
+}
+
+test "anonymous block header excludes closure calls" {
+    provide { Parser } {
+        assert extract(fixture().replace("leaf() }", "=> leaf() }")) == "gap\n"
+    }
+}
+
+test "empty sources have no facts" {
+    provide { Parser } {
+        assert extract("") == ""
+        assert extract(" \n") == ""
+        assert extract("// c\n") == ""
+    }
+}
+
+test "node limit rejects the entire report" {
+    provide { Parser } {
+        let src = fixture()
+        // 1 root, 2 namespace nodes, 1 comment, 9 and 12 function nodes.
+        for _ in 0..231 { src.push("// c\n") }
+        assert extract(src) == expected(0, "leaf")
+        src.push("// c\n")
+        assert extract(src) == "overflow\n"
+    }
+}
+
+test "one runtime registers all host languages" {
+    provide { Parser } {
+        assert Parser.languages() == 1
+    }
+}

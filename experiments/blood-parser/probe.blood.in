@@ -1,0 +1,130 @@
+namespace probe
+
+priv extern service Parser {
+    fn languages() -> i32 = "probe_host_languages"
+    fn nodes(src: [u8], mut out: [u32]) -> i32 = "probe_nodes"
+}
+
+// Wire tags in bridge.c kind() order.
+priv const SOURCE_FILE: u32 = 1
+priv const NAMESPACE_ITEM: u32 = 2
+priv const IDENTIFIER: u32 = 3
+priv const LINE_COMMENT: u32 = 4
+priv const FN_ITEM: u32 = 5
+priv const VISIBILITY: u32 = 6
+priv const PARAMETERS: u32 = 7
+priv const SCALAR_TYPE: u32 = 8
+priv const BLOCK: u32 = 9
+priv const STATEMENT: u32 = 10
+priv const PRIMARY: u32 = 11
+priv const NUMBER: u32 = 12
+priv const CALL_EXPR: u32 = 13
+priv const PATH: u32 = 14
+priv const PATH_SEGMENT: u32 = 15
+
+@derive(Copy)
+priv struct Node {
+    kind: u32,
+    depth: u32,
+    lo: u64,
+    hi: u64,
+}
+
+priv fn spelling(src: str, node: Node) -> str {
+    src[node.lo..node.hi].clone()
+}
+
+priv fn spans(name: Node, whole: Node) -> str {
+    "[${name.lo},${name.hi}) [${whole.lo},${whole.hi})"
+}
+
+// Match one chain of named children. No extra nodes may hide in the subtree.
+priv fn chain(nodes: Vec<Node>, at: u64, kinds: Vec<u32>) -> bool {
+    let end = at + kinds.len()
+    if end > nodes.len() { return false }
+    for j in 0..kinds.len() {
+        if nodes[at+j].kind != kinds[j] || nodes[at+j].depth.to_u64() != nodes[at].depth.to_u64() + j {
+            return false
+        }
+    }
+    end == nodes.len() || nodes[end].depth <= nodes[at].depth
+}
+
+priv fn facts(src: str, nodes: Vec<Node>) -> str {
+    if nodes.is_empty() || nodes[0].kind != SOURCE_FILE { return "gap\n" }
+    let ns = ""
+    let result = ""
+    let i: u64 = 1
+    while i < nodes.len() {
+        if nodes[i].depth != 1 { return "gap\n" }
+        if nodes[i].kind == LINE_COMMENT {
+            i += 1
+            continue
+        }
+        if chain(nodes, i, [NAMESPACE_ITEM, IDENTIFIER]) {
+            ns = spelling(src, nodes[i+1])
+            i += 2
+            continue
+        }
+        // fn_item with visibility, one name, empty parameters, scalar return and block.
+        if ns.is_empty() || i + 5 >= nodes.len() || nodes[i].kind != FN_ITEM { return "gap\n" }
+        let header: Vec<u32> = [VISIBILITY, IDENTIFIER, PARAMETERS, SCALAR_TYPE, BLOCK]
+        for j in 0..header.len() {
+            if nodes[i+j+1].depth != 2 || nodes[i+j+1].kind != header[j] { return "gap\n" }
+        }
+        let access = spelling(src, nodes[i+1])
+        let owner = "$ns.${spelling(src, nodes[i+2])}"
+        result.push("$access $owner ${spans(nodes[i+2], nodes[i])} ${spelling(src, nodes[i])}\n")
+        i += 6
+        if i >= nodes.len() || nodes[i].depth != 3 { return "gap\n" }
+        // statement -> primary -> number, or a zero-argument call on a bare path.
+        if chain(nodes, i, [STATEMENT, PRIMARY, NUMBER]) {
+            i += 3
+        } else if chain(nodes, i, [STATEMENT, CALL_EXPR, PRIMARY, PATH, PATH_SEGMENT, IDENTIFIER]) {
+            let name = nodes[i+5]
+            let call = nodes[i+1]
+            result.push("call $owner ${spelling(src, name)} ${spans(name, call)} ${spelling(src, call)} unresolved\n")
+            i += 6
+        } else {
+            return "gap\n"
+        }
+    }
+    result
+}
+
+priv fn extract(src: str) -> str needs { Parser } {
+    let buf: Vec<u32> = []
+    for _ in 0..1024 { buf.push(0) }
+    let count = Parser.nodes(std.bytes.of_str(src), mut buf)
+    if count == -3 { return "overflow\n" }
+    if count == -2 { return "parse error\n" }
+    if count <= 0 || count.to_u64() > buf.len() || count % 4 != 0 { return "host error\n" }
+    let nodes: Vec<Node> = []
+    for i in 0..(count.to_u64() / 4) {
+        let p = i * 4
+        let lo = buf[p+1].to_u64()
+        let hi = buf[p+2].to_u64()
+        let root = i == 0 && buf[p] == SOURCE_FILE
+        if lo > hi || (lo == hi && !root) || hi > src.len() || !src.is_char_boundary(lo) || !src.is_char_boundary(hi) {
+            return "range error\n"
+        }
+        nodes.push(Node { kind: buf[p], depth: buf[p+3], lo: lo, hi: hi })
+    }
+    facts(src, nodes)
+}
+
+priv fn fixture() -> str {
+    "namespace vena\n// ł leaf()\npriv fn leaf() -> u8 { 1 }\npub fn run() -> u8 { leaf() }\n"
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Parser } {
+        if Parser.languages() != 1 { return 1 }
+        let src = fixture()
+        for input in [src.clone(), src.replace("\n", "\r\n"), src.replace("leaf() }", "leaf( }"), src.clone(), src.replace("leaf() }", "lost() }")] {
+            let report = extract(input)
+            std.sys.Stdio.write_out(std.bytes.of_str(report)) ?? return 1
+        }
+        0
+    }
+}
