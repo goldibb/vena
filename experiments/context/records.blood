@@ -29,6 +29,7 @@ priv struct Call {
 }
 
 priv struct Image {
+    focus: u64 = 0
     sizes: Sizes = Sizes {}
     extractionGaps: Option<u64> = .None
     unsupportedRoles: Option<u64> = .None
@@ -66,8 +67,8 @@ priv fn checked_decl(text: str, d: Decl) -> bool {
     true
 }
 
-priv fn checked_line(text: str, owner: Span, site: Span, line: Span) -> bool {
-    if !valid(text, line) || !contains_range(line, site) { return false }
+priv fn checked_line(text: str, owner: Span, line: Span) -> bool {
+    if !valid(text, line) { return false }
     if line.start > 0 && text.byte(line.start - 1) != '\n' { return false }
     if line.end < text.len() && text.byte(line.end - 1) != '\n' { return false }
     for i in line.start..line.end {
@@ -81,6 +82,7 @@ priv fn checked_line(text: str, owner: Span, site: Span, line: Span) -> bool {
 }
 
 priv struct Streams {
+    checkedBytes: u64 = 0
     incoming: Vec<u64> = []
     outgoing: Vec<u64> = []
 }
@@ -95,7 +97,7 @@ priv fn compare_calls(image: Image, a: Call, b: Call) -> Ordering {
     a.id.cmp(b.id)
 }
 
-priv fn publish(image: Image, focus: u64) -> Option<Streams> {
+priv fn publish(image: Image) -> Option<Streams> {
     let paths = Set.new<str>()
     for f in image.files {
         if f.path.is_empty() || f.digest.is_empty() || !paths.insert(f.path.clone()) { return .None }
@@ -106,6 +108,7 @@ priv fn publish(image: Image, focus: u64) -> Option<Streams> {
         if !checked_decl(image.files[d.file].text, d) { return .None }
     }
     let seen = Map.new<str, u64>()
+    let lines = Set.new<str>()
     let rows = Streams {}
     for i in 0..image.calls.len() {
         let c = image.calls[i]
@@ -119,10 +122,14 @@ priv fn publish(image: Image, focus: u64) -> Option<Streams> {
         let text = image.files[src.file].text
         if image.decls[c.target].module || !contains_range(src.extent, c.site) || !valid(text, c.site) { return .None }
         if c.safeLine is .Some(line) {
-            if !checked_line(text, src.extent, c.site, line) { return .None }
+            if !contains_range(line, c.site) { return .None }
+            if lines.insert("${c.source}:${line.start}:${line.end}") {
+                if !checked_line(text, src.extent, line) { return .None }
+                rows.checkedBytes += line.end - line.start
+            }
         }
-        if c.source == focus { rows.outgoing.push(i) }
-        if c.target == focus { rows.incoming.push(i) }
+        if c.source == image.focus { rows.outgoing.push(i) }
+        if c.target == image.focus { rows.incoming.push(i) }
     }
     rows.incoming.sort_by { a, b => compare_calls(image, image.calls[a], image.calls[b]) }
     rows.outgoing.sort_by { a, b => compare_calls(image, image.calls[a], image.calls[b]) }

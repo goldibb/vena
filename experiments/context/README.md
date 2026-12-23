@@ -27,7 +27,8 @@ All records are original synthetic data. The caller supplies one immutable
 Discovery observation with a verified schema, opaque token, eligible UTF-8
 buffers, unique paths, digest labels and prevalidated publication counters.
 The selector borrows these records and returns owned evidence. Numeric
-indices are local references within one image. The focus is already resolved.
+indices are local references within one image. Each image supplies its own resolved focus for the same request, including
+after a busy retry. No ordinal carries over between images.
 One file index identifies one path and digest throughout the observation.
 The fixture issuer vouches for actual digest equality, extraction, executable
 body boundaries, language visibility, lexical proof and binding validity.
@@ -45,7 +46,8 @@ separate. None means unknown. The reader never sums directional counts into
 a global count. Resolver classification remains upstream.
 
 The synthetic publisher validates and folds raw duplicates before sorting
-the complete stream for each endpoint direction. This setup costs memory
+the complete stream for each endpoint direction. Line validation is cached
+by owner and range. Each site still has to lie inside its attested line. This setup costs memory
 linear in fixture size and precedes reader work. It assumes trusted small
 fixtures within Discovery and graph limits. Sizes represents pre-fold
 publisher totals including facts outside this projection. No encoded graph

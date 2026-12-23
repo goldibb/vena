@@ -18,9 +18,18 @@ priv fn fan(n: u64, incoming: bool) -> Image {
 test "B numeric prefix and probe precede declaration order, tied rows use ID" {
     for incoming in [true, false] {
         let image = fan(102, incoming)
-        let rows = publish(image, 0) ?? Streams {}
+        let rows = publish(image) ?? Streams {}
         let order = if incoming { rows.incoming.clone() } else { rows.outgoing.clone() }
         assert order.len() == 102
+        if incoming { assert rows.checkedBytes == 150 }
+        let visits = Visits { record: true }
+        let pack = Pack { budget: 4000 }
+        let report = Report {}
+        let dir = drain(mut visits, mut pack, mut report, image, order, incoming, 204)
+        assert dir.inspected == 100 && visits.inspected.len() == 100
+        for i in 0..100 { assert image.calls[visits.inspected[i]].site.start == 9 + i }
+        assert visits.probe.is_some()
+        assert image.calls[visits.probe ?? 0].site.start == 109
         for i in 0..102 { assert image.calls[order[i]].site.start == i + 9 }
         let task = if incoming { Task.Callers } else { Task.Dependencies }
         let r = select(image, Request { task })
@@ -32,7 +41,7 @@ test "B numeric prefix and probe precede declaration order, tied rows use ID" {
         let tied = image.calls[101].clone()
         tied.id = "a"
         image.calls.push(tied)
-        let sorted = publish(image, 0) ?? Streams {}
+        let sorted = publish(image) ?? Streams {}
         let index = if incoming { sorted.incoming[0] } else { sorted.outgoing[0] }
         assert image.calls[index].id == "a"
         image.ordered = false
@@ -132,7 +141,7 @@ test "M missing lexical proof suppresses only the line, safe fallback preserves 
     assert (safe.results ?? "").contains("\"text\":\"F()\\r\\n\"")
     image.calls[0].safeLine = .Some(span(11, 14))
     assert callers(image, 600).error == "INDEX_UNAVAILABLE"
-    assert !checked_line("F(); G()\n", span(0, 3), span(0, 1), span(0, 9))
+    assert !checked_line("F(); G()\n", span(0, 3), span(0, 9))
 }
 
 test "E final drift suppresses hits, misses, ambiguity and stale token errors" {
@@ -144,8 +153,9 @@ test "E final drift suppresses hits, misses, ambiguity and stale token errors" {
     assert observe([a.clone()], q, "checkout", .Some("old")).error == "STALE_INDEX"
     a.verified = true
     a.unchanged = false
-    for focus in [q.focus, 99] {
-        let r = observe([a.clone()], Request { focus }, "checkout", .None)
+    for focus in [a.image.focus, 99] {
+        a.image.focus = focus
+        let r = observe([a.clone()], q, "checkout", .None)
         assert r.error == "STALE_INDEX" && r.results.is_none()
     }
     a.ambiguous = true
@@ -176,4 +186,38 @@ test "N publisher counters are inclusive and precede traversal" {
         let r = callers(image, 4000)
         assert r.error == "PREPARATION_LIMIT" && r.results.is_none() && r.steps == 0
     }
+}
+
+test "M equal ranges still have distinct encoded form costs" {
+    let image = fixture()
+    image.files[0].text = "package p\nfunc F() { H() }\nfunc G() { F(); F() }"
+    image.decls = [go_decl("F", 10, 26), go_decl("G", 27, 48)]
+    image.calls = [Call { id: "s", source: 1, target: 0, site: span(38, 39), safeLine: .Some(span(27, 48)) }]
+    let full = callers(image, 4000)
+    assert full.included == 2 && full.lines == 0
+    let exact = callers(image, full.used - 7)
+    assert exact.lines == 1 && exact.included == 2 && exact.used == full.used - 7
+    assert callers(image, full.used - 8).overBudget == 1
+}
+
+test "F retry resolves F again after declaration reordering" {
+    let busy = Attempt { image: fixture(), busyAtRelease: true }
+    let fresh = Attempt { image: leaf() }
+    fresh.image.token = "new"
+    fresh.image.focus = 1
+    fresh.image.decls = [go_decl("G", 27, 48), go_decl("F", 10, 26)]
+    let r = observe([busy, fresh], Request {}, "checkout", .None)
+    assert r.resolved == "F" && r.snapshot == "new"
+}
+
+test "M cached proof still checks membership for every site" {
+    let image = fixture()
+    image.decls[1].module = true
+    image.decls[1].signature = .None
+    image.decls[1].extent = span(0, 61)
+    image.calls[0].safeLine = .Some(span(27, 49))
+    image.calls[2].safeLine = .Some(span(27, 49))
+    assert (publish(image) ?? Streams {}).checkedBytes == 22
+    image.calls[2].site = span(21, 22)
+    assert publish(image).is_none()
 }
