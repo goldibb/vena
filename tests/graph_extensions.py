@@ -249,7 +249,7 @@ class AdapterTest(GraphCase):
         safe = ("f();\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n")
         shared = ("const x = f(), sib = () => 1;\n", "export const sib = () => 1, x = f();\n", "const big = () => {\n  return 2;\n}, y = f();\n",
                   "namespace N { f(); function inner() {} }\n", "if (true) { f(); function inner() {} }\n",
-                  "f(); class C {}\n", "{ class C {} f(); }\n")
+                  "f(); class C {}\n", "{ class C {} f(); }\n", "f(); 1;\n")
         for i, text in enumerate(safe + shared):
             self.write(f"m{i}.ts", text)
         self.refresh()

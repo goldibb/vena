@@ -360,3 +360,12 @@ test "extension charges every raw copy and folds duplicate imports" {
         assert three.p.largest == one.p.largest
     }
 }
+
+test "extension steps count probes, alternatives and the binding of each copy" {
+    let ext = Extension {}
+    let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
+    let e = Evidence { copies: 2, id: "a:9", path: "a", digest: "hash", owner: "G" }
+    let d = Decision { outcome: "ambiguous", reason: "export", alternatives: ["A", "B", "C"], probes: ["f", "g"], binding: "a:1" }
+    extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+    assert ext.p.steps == 12
+}
