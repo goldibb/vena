@@ -1,0 +1,203 @@
+namespace vena
+
+priv extern service GoParser {
+    fn nodes(src: [u8], mut out: [u32]) -> i32 = "vena_go_nodes"
+}
+
+priv struct Definition {
+    path: str,
+    name: str,
+    visibility: str,
+}
+
+@derive(std.Eq, std.Ord)
+priv struct Location {
+    display: str,
+    line: u32,
+    owner: str,
+}
+
+priv fn render_hit(hit: Location) -> str {
+    let path = hit.display
+    let line = hit.line
+    let owner = hit.owner
+    "$path:$line $owner"
+}
+
+priv struct Call {
+    path: str,
+    name: str,
+    spec: str,
+    hit: Location,
+}
+
+priv struct Graph {
+    package_name: str,
+    definitions: Vec<Definition>,
+    calls: Vec<Call>,
+}
+
+priv fn empty_graph() -> Graph {
+    Graph { package_name: "", definitions: [], calls: [] }
+}
+
+/// Index direct, unqualified call candidates in a single Go package.
+priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { GoParser } {
+    let path = file.key
+    let buf: Vec<u32> = []
+    for _ in 0..65536 {
+        buf.push(0)
+    }
+    let count = GoParser.nodes(std.bytes.of_str(src), mut buf)
+    if count < 5 || count % 5 != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
+        return false
+    }
+    let parameters: Set<str> = Set.new()
+    let owner = ""
+    let end: u64 = 0
+    for i in 0..(count.to_u64() / 5) {
+        let offset = i * 5
+        let start = buf[offset + 1].to_u64()
+        let stop = buf[offset + 2].to_u64()
+        if start >= stop || stop > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(stop) {
+            return false
+        }
+        let name = src[start..stop].clone()
+        match buf[offset] {
+            1 => {
+                if i != 0 || (!graph.package_name.is_empty() && graph.package_name != name) {
+                    return false
+                }
+                graph.package_name = move name
+            },
+            2 => {
+                graph.definitions.push(Definition { path: path.clone(), name: name.clone(), visibility: "go" })
+                parameters = Set.new()
+                owner = move name
+                end = buf[offset + 4].to_u64()
+            },
+            3 => {
+                if start < end && !parameters.contains(name) {
+                    let line = buf[offset + 3]
+                    graph.calls.push(Call { path: path.clone(), name: move name, spec: "", hit: Location { display: file.display.clone(), line, owner: owner.clone() } })
+                }
+            },
+            4 => { parameters.insert(move name) },
+            _ => { return false },
+        }
+    }
+    true
+}
+
+priv fn collect(mut graph: Graph, file: PathInput, src: str) -> bool needs { GoParser, WebParser } {
+    if file.key.ends_with(".go") {
+        return index_file(mut graph, file, src)
+    }
+    index_web(mut graph, file, src)
+}
+
+/// Resolve against the supplied manifest, including when a previously absent module appears.
+priv fn matches(def: Definition, site: Call, files: Set<str>) -> bool {
+    if def.name != site.name { return false }
+    if def.visibility == "go" { return site.path.ends_with(".go") }
+    if site.spec.is_empty() { return site.path == def.path }
+    if def.visibility != "export" { return false }
+    let resolved = resolve_module(site.path, site.spec, files) ?? return false
+    resolved == std.path.normalize(def.path)
+}
+
+priv struct Answer {
+    count: u64,
+    hits: Vec<str>,
+    too_large: bool = false,
+}
+
+priv fn callers(graph: Graph, files: Set<str>, target: str) -> Answer {
+    let n: u64 = 0
+    let selected: u64 = 0
+    for i in 0..graph.definitions.len() {
+        if graph.definitions[i].name == target {
+            n += 1
+            selected = i
+        }
+    }
+    if n != 1 { return Answer { count: n, hits: [] } }
+    let hits: Vec<Location> = []
+    for site in graph.calls {
+        if matches(graph.definitions[selected], site, files) {
+            hits.push(site.hit.clone())
+        }
+    }
+    ordered_answer(move hits)
+}
+
+priv fn ordered_answer(move hits: Vec<Location>) -> Answer {
+    hits.sort()
+    let lines: Vec<str> = []
+    for hit in hits { lines.push(render_hit(hit)) }
+    Answer { count: 1, hits: move lines }
+}
+
+priv fn report(answer: Answer, target: str) -> u8 needs { std.sys.Stdio } {
+    let n = answer.count
+    if n != 1 {
+        std.sys.Stdio.eprintln("expected one definition of $target, found $n")
+        return 3
+    }
+    std.sys.Stdio.eprintln("syntax candidates only: local bindings and types are not fully resolved")
+    for hit in answer.hits {
+        std.sys.Stdio.write_out(std.bytes.of_str("$hit\n")) ?? return 1
+    }
+    0
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: vena mcp --db DB | vena index --db DB [--full] FILE ... | vena callers NAME (--db DB | FILE ...)")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, GoParser, WebParser } {
+        let args = std.os.args()
+        if args.is_empty() { return usage() }
+        if args[0] == "mcp" {
+            if args.len() != 3 || args[1] != "--db" || args[2].is_empty() {
+                return usage()
+            }
+            return serve(args[2])
+        }
+        if args[0] == "index" {
+            if args.len() < 4 || args[1] != "--db" { return usage() }
+            return try { refresh(args)? } catch { e => {
+                std.sys.Stdio.eprintln("index failed: $e")
+                1
+            } }
+        }
+        if args[0] != "callers" || args.len() < 3 { return usage() }
+        if args[2] == "--db" {
+            if args.len() != 4 || args[3].is_empty() { return usage() }
+            return try { cached(args[3], args[1])? } catch { e => {
+                std.sys.Stdio.eprintln("cannot read index: $e")
+                1
+            } }
+        }
+        let graph = empty_graph()
+        let files: Set<str> = Set.new()
+        let inputs: Vec<PathInput> = []
+        let code = validate_inputs(args, 2, mut files, mut inputs)
+        if code != 0 { return code }
+        for i in 0..inputs.len() {
+            let path = inputs[i].display.clone()
+            let key = inputs[i].key.clone()
+            let src = std.sys.Fs.read_text(key) ?? {
+                std.sys.Stdio.eprintln("cannot read $path")
+                return 1
+            }
+            if !collect(mut graph, inputs[i], src) {
+                std.sys.Stdio.eprintln("parse failure, mixed packages or node limit exceeded: $path")
+                return 1
+            }
+        }
+        report(callers(graph, files, args[1]), args[1])
+    }
+}

@@ -1,0 +1,126 @@
+namespace vena
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ToolArgs {
+    target: str,
+}
+
+@derive(std.Json)
+priv struct ToolCall {
+    name: str,
+    arguments: ToolArgs,
+}
+
+@derive(std.Json)
+priv struct InitParams {
+    @std.Json(rename: "protocolVersion")
+    version: str,
+}
+
+priv fn rpc_error(id: jsonrpc.Id, code: i32, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, jsonrpc.RpcError.new(code, message.clone()), mut out)
+    out
+}
+
+priv fn result(id: jsonrpc.Id, raw: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_result_raw_into(id, raw, mut out) ?? return rpc_error(id, -32603, "Encoding failed")
+    out
+}
+
+priv fn tool_result(id: jsonrpc.Id, data: str, failed: bool) -> std.bytes.Bytes {
+    let text = std.json.encode(data)
+    result(id, "{\"content\":[{\"type\":\"text\",\"text\":$text}],\"structuredContent\":$data,\"isError\":$failed}")
+}
+
+priv fn tool_error(id: jsonrpc.Id, code: str) -> std.bytes.Bytes {
+    tool_result(id, "{\"error\":\"$code\"}", true)
+}
+
+priv fn call_tool(id: jsonrpc.Id, params: str, db: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let call = std.json.decode<ToolCall>(params) ?? return rpc_error(id, -32602, "Expected target")
+    let target = call.arguments.target
+    if call.name != "vena_callers" || target.trim().is_empty() || target.len() > 256 {
+        return rpc_error(id, -32602, "Invalid tool or target")
+    }
+    let snapshot = lookup_snapshot(db, target, true) ?? return tool_error(id, "INDEX_UNAVAILABLE")
+    let answer = snapshot ?? return tool_error(id, "STALE_INDEX")
+    if answer.count == 0 { return tool_error(id, "TARGET_NOT_FOUND") }
+    if answer.count > 1 { return tool_error(id, "AMBIGUOUS_TARGET") }
+    if answer.too_large { return tool_error(id, "RESULT_TOO_LARGE") }
+    let hits = std.json.encode(answer.hits)
+    let data = "{\"freshness\":\"checked\",\"evidence\":\"syntax candidates\",\"coverage\":\"indexed manifest only\",\"results\":$hits}"
+    if data.len() > MCP_MAX_DATA { return tool_error(id, "RESULT_TOO_LARGE") }
+    tool_result(id, data, false)
+}
+
+priv fn request(req: jsonrpc.Request, mut phase: u8, db: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let id = req.id
+    if id is .Null { return rpc_error(id, -32600, "Invalid ID") }
+    if req.method == "ping" { return result(id, "{}") }
+    let params = req.params ?? "{}"
+    if req.method == "initialize" {
+        if phase != 0 { return rpc_error(id, -32600, "Already initialized") }
+        let init = std.json.decode<InitParams>(params) ?? return rpc_error(id, -32602, "Missing protocolVersion")
+        let version = match init.version {
+            "2025-03-26" => "2025-03-26",
+            "2025-06-18" => "2025-06-18",
+            _ => "2025-11-25",
+        }
+        phase = 1
+        return result(id, "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vena\",\"version\":\"0.0.1\"}}")
+    }
+    if phase != 2 { return rpc_error(id, -32600, "Initialize first") }
+    if req.method == "tools/list" {
+        return result(id, "{\"tools\":[{\"name\":\"vena_callers\",\"description\":\"Find syntax candidates calling one exact function name in a fixed local index. On STALE_INDEX refresh with vena index.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"target\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":256}},\"required\":[\"target\"],\"additionalProperties\":false},\"annotations\":{\"readOnlyHint\":true}}]}")
+    }
+    if req.method == "tools/call" { return call_tool(id, params, db) }
+    rpc_error(id, -32601, "Method not found")
+}
+
+priv fn dispatch(line: [u8], mut phase: u8, db: str) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let msg = try { jsonrpc.parse_message_bytes(line)? } catch {
+        err => {
+            if err.kind is .ParseError { return rpc_error(.Null, -32700, "Parse error") }
+            return rpc_error(.Null, -32600, "Invalid request")
+        },
+    }
+    match msg {
+        .Request { request: req } => request(req, mut phase, db),
+        .Notification { notification: note } => {
+            if phase == 1 && note.method == "notifications/initialized" { phase = 2 }
+            std.bytes.Bytes.new()
+        },
+        .Response { .. } => std.bytes.Bytes.new(),
+    }
+}
+
+priv fn serve(db: str) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let phase: u8 = 0
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    let oversized = false
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) ?? return 1
+        if n == 0 { return 0 }
+        for b in chunk.view_of() {
+            if b == 10 {
+                let out = if oversized { rpc_error(.Null, -32600, "Message too large") } else { dispatch(line.view_of(), mut phase, db) }
+                if out.len() > 262143 { return 1 }
+                if out.len() > 0 {
+                    out.push_byte(10)
+                    std.sys.Stdio.write_out(out.view_of()) ?? return 1
+                }
+                line.clear()
+                oversized = false
+            } else if line.len() < 65536 {
+                line.push_byte(b)
+            } else {
+                oversized = true
+            }
+        }
+    }
+}

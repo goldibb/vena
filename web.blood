@@ -1,0 +1,97 @@
+namespace vena
+
+priv extern service WebParser {
+    fn nodes(tsx: u32, src: [u8], mut out: [u32]) -> i32 = "vena_web_nodes"
+}
+
+priv struct Binding {
+    name: str,
+    spec: str,
+}
+
+priv fn web_span(src: str, a: u32, b: u32) -> Option<str> {
+    let start = a.to_u64()
+    let stop = b.to_u64()
+    if start >= stop || stop > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(stop) {
+        return .None
+    }
+    .Some(src[start..stop].clone())
+}
+
+priv fn resolve_module(path: str, spec: str, files: Set<str>) -> Option<str> {
+    if !spec.starts_with("./") && !spec.starts_with("../") {
+        return .None
+    }
+    // Directory imports cannot resolve to a sibling file after normalization.
+    if spec.ends_with("/") || spec.ends_with("/.") || spec.ends_with("/..") {
+        return .None
+    }
+    let dir = std.path.parent(path) ?? "."
+    let base = std.path.normalize(std.path.join(dir, spec))
+    if files.contains(base) {
+        return .Some(move base)
+    }
+    let ts = "$base.ts"
+    let tsx = "$base.tsx"
+    if files.contains(ts) == files.contains(tsx) {
+        return .None
+    }
+    if files.contains(ts) { .Some(move ts) } else { .Some(move tsx) }
+}
+
+/// Collect bindings before uses so imports may follow their call sites.
+priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { WebParser } {
+    let path = file.key
+    let buf: Vec<u32> = []
+    for _ in 0..65536 {
+        buf.push(0)
+    }
+    let tsx: u32 = if path.ends_with(".tsx") { 1 } else { 0 }
+    let count = WebParser.nodes(tsx, std.bytes.of_str(src), mut buf)
+    if count < 0 || count % 8 != 0 || count.to_u64() > buf.len() {
+        return false
+    }
+    let size = count.to_u64() / 8
+    let imports: Map<str, Binding> = Map.new()
+    for i in 0..size {
+        let j = i * 8
+        if buf[j] > 3 { continue }
+        let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
+        if buf[j] == 3 {
+            let spec = web_span(src, buf[j+6], buf[j+7]) ?? continue
+            let alias = if buf[j+5] == 0 { name.clone() } else { web_span(src, buf[j+4], buf[j+5]) ?? return false }
+            imports.insert(move alias, Binding { name: move name, spec: move spec })
+        } else {
+            let visibility = if buf[j] == 2 { "export" } else { "local" }
+            graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })
+        }
+    }
+    let shadow_end: Map<str, u32> = Map.new()
+    let owner = ""
+    let end: u64 = 0
+    for i in 0..size {
+        let j = i * 8
+        let kind = buf[j]
+        let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
+        if kind == 1 || kind == 2 {
+            owner = move name
+            end = buf[j+4].to_u64()
+        } else if kind == 6 {
+            let previous = shadow_end.lookup(name) ?? 0
+            if previous < buf[j+4] {
+                shadow_end.insert(move name, buf[j+4])
+            }
+        } else if kind >= 4 && buf[j+1].to_u64() < end {
+            if (shadow_end.lookup(name) ?? 0) > buf[j+1] { continue }
+            if kind == 5 && name.byte(0) >= 97 && name.byte(0) <= 122 { continue }
+            let line = buf[j+3]
+            let hit = Location { display: file.display.clone(), line, owner: owner.clone() }
+            if imports.get_view(name) is .Some(binding) {
+                graph.calls.push(Call { path: path.clone(), name: binding.name.clone(), spec: binding.spec.clone(), hit: move hit })
+            } else {
+                graph.calls.push(Call { path: path.clone(), name: move name, spec: "", hit: move hit })
+            }
+        }
+    }
+    true
+}

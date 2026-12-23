@@ -1,0 +1,181 @@
+namespace vena
+
+priv fn text_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str fails { bsqlite.Error } {
+    let value = rows.cell(i, col) ?? fail .Corrupt
+    value.as_str() ?? fail .Corrupt
+}
+
+priv fn sql_text(s: str) -> bsqlite.OwnedVal {
+    bsqlite.OwnedVal.text(s)
+}
+
+priv fn check_format(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let meta = db.query("SELECT format FROM vena_meta")?
+    if meta.len() != 1 || text_cell(meta, 0, 0)? != "vena-callers-v3" {
+        fail .Unsupported
+    }
+}
+
+priv fn setup(mut db: bsqlite.Database, full: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("BEGIN")?
+    let tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'")?
+    if !tables.is_empty() {
+        let meta = db.query("SELECT format FROM vena_meta")?
+        if full && meta.len() == 1 && (text_cell(meta, 0, 0)? == "vena-callers-v1" || text_cell(meta, 0, 0)? == "vena-callers-v2") {
+            // Only replace the obsolete cache inside the refresh transaction.
+            let _ = db.exec("DROP TABLE vena_calls")?
+            let _ = db.exec("DROP TABLE vena_defs")?
+            let _ = db.exec("DROP TABLE vena_files")?
+            let _ = db.exec("DROP TABLE vena_meta")?
+        } else {
+            check_format(mut db)?
+            return
+        }
+    }
+    let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
+    let _ = db.exec("INSERT INTO vena_meta VALUES ('vena-callers-v3')")?
+    let _ = db.exec("CREATE TABLE vena_files(path TEXT PRIMARY KEY, digest TEXT NOT NULL, pkg TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE vena_defs(path TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE vena_calls(path TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, display TEXT NOT NULL, line_no INTEGER NOT NULL, owner TEXT NOT NULL)")?
+    let _ = db.exec("CREATE INDEX vena_defs_name ON vena_defs(name)")?
+    let _ = db.exec("CREATE INDEX vena_calls_name ON vena_calls(name)")?
+    let _ = db.exec("CREATE INDEX vena_calls_path ON vena_calls(path)")?
+    let _ = db.exec("CREATE INDEX vena_defs_path ON vena_defs(path)")?
+}
+
+priv fn forget(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("DELETE FROM vena_calls WHERE path = ?", [sql_text(path)])?
+    let _ = db.exec_params("DELETE FROM vena_defs WHERE path = ?", [sql_text(path)])?
+    let _ = db.exec_params("DELETE FROM vena_files WHERE path = ?", [sql_text(path)])?
+}
+
+priv fn save_file(mut db: bsqlite.Database, path: str, digest: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("INSERT INTO vena_files VALUES (?, ?, ?)", [sql_text(path), sql_text(digest), sql_text(graph.package_name)])?
+    for def in graph.definitions {
+        let _ = db.exec_params("INSERT INTO vena_defs VALUES (?, ?, ?)", [sql_text(path), sql_text(def.name), sql_text(def.visibility)])?
+    }
+    for site in graph.calls {
+        let _ = db.exec_params("INSERT INTO vena_calls VALUES (?, ?, ?, ?, ?, ?)", [sql_text(path), sql_text(site.name), sql_text(site.spec), sql_text(site.hit.display), .Int(site.hit.line.to_i64()), sql_text(site.hit.owner)])?
+    }
+}
+
+/// Each invocation supplies the entire desired file set. Closing before COMMIT rolls back.
+priv fn refresh(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser } fails { bsqlite.Error } {
+    let full = args[3] == "--full"
+    let first: u64 = if full { 4 } else { 3 }
+    if args.len() <= first || args[2].is_empty() || supported(args[2]) { return usage() }
+    let inputs: Vec<PathInput> = []
+    let paths: Set<str> = Set.new()
+    let code = validate_inputs(args, first, mut paths, mut inputs)
+    if code != 0 { return code }
+    let db = bsqlite.Database.open_rw(args[2])?
+    defer bsqlite.Database.close(move db)
+    setup(mut db, full)?
+    let old = db.query("SELECT path, digest FROM vena_files")?
+    let previous: Map<str, str> = Map.new()
+    let removed: u64 = 0
+    for i in 0..old.len() {
+        let path = text_cell(old, i, 0)?
+        if !paths.contains(path) {
+            forget(mut db, path)?
+            removed += 1
+        } else {
+            previous.insert(move path, text_cell(old, i, 1)?)
+        }
+    }
+    let parsed: u64 = 0
+    let reused: u64 = 0
+    for file in inputs {
+        let path = file.key
+        let src = std.sys.Fs.read_text(path) ?? {
+            std.sys.Stdio.eprintln("cannot read $path")
+            return 1
+        }
+        let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
+        let digest = "v3.1:$hash"
+        if !full && previous.lookup(path) == .Some(digest.clone()) {
+            let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE path = ? AND display <> ?", [sql_text(file.display), sql_text(path), sql_text(file.display)])?
+            reused += 1
+            continue
+        }
+        let graph = empty_graph()
+        if !collect(mut graph, file, src) {
+            std.sys.Stdio.eprintln("parse failure or node limit exceeded: $path")
+            return 1
+        }
+        forget(mut db, path)?
+        save_file(mut db, path, digest, graph)?
+        parsed += 1
+    }
+    let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
+    if packages.len() > 1 {
+        std.sys.Stdio.eprintln("mixed Go packages")
+        return 1
+    }
+    let _ = db.exec("COMMIT")?
+    std.sys.Stdio.write_out(std.bytes.of_str("parsed=$parsed reused=$reused removed=$removed\n")) ?? return 1
+    0
+}
+
+priv fn lookup_snapshot(path: str, target: str, strict: bool) -> Option<Answer> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    check_format(mut db)?
+    let files: Set<str> = Set.new()
+    let manifest = db.query("SELECT path, digest FROM vena_files")?
+    for i in 0..manifest.len() {
+        let file = text_cell(manifest, i, 0)?
+        if strict {
+            let src = std.sys.Fs.read_text(file) ?? return .None
+            let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
+            if text_cell(manifest, i, 1)? != "v3.1:$hash" { return .None }
+        }
+        files.insert(std.path.normalize(file))
+    }
+    let defs_sql = if strict {
+        "SELECT path, visibility FROM vena_defs WHERE name = ? LIMIT 2"
+    } else {
+        "SELECT path, visibility FROM vena_defs WHERE name = ?"
+    }
+    let defs = db.query_params(defs_sql, [sql_text(target)])?
+    if defs.len() != 1 {
+        return .Some(Answer { count: defs.len(), hits: [] })
+    }
+    let def = Definition { path: text_cell(defs, 0, 0)?, name: target.clone(), visibility: text_cell(defs, 0, 1)? }
+    let hits: Vec<Location> = []
+    let last: i64 = 0
+    let payload: u64 = 0
+    // Filter before counting. Many same-name imports can point to other modules.
+    loop {
+        let page = db.query_params("SELECT rowid, path, spec, display, line_no, owner FROM vena_calls WHERE name = ? AND rowid > ? ORDER BY rowid LIMIT 32", [sql_text(target), .Int(last)])?
+        for i in 0..page.len() {
+            let id = page.cell(i, 0) ?? fail .Corrupt
+            let next = id.as_i64() ?? fail .Corrupt
+            if next <= last { fail .Corrupt }
+            last = next
+            let value = page.cell(i, 4) ?? fail .Corrupt
+            let line = value.as_i64() ?? fail .Corrupt
+            if line < 1 || line > 4294967295 { fail .Corrupt }
+            let hit = Location { display: text_cell(page, i, 3)?, line: line.to_u32(), owner: text_cell(page, i, 5)? }
+            let site = Call { path: text_cell(page, i, 1)?, name: target.clone(), spec: text_cell(page, i, 2)?, hit: move hit }
+            if matches(def, site, files) {
+                if strict {
+                    payload += site.hit.display.len() + site.hit.owner.len()
+                    if hits.len() >= MCP_MAX_HITS || payload > MCP_MAX_DATA {
+                        return .Some(Answer { count: 1, hits: [], too_large: true })
+                    }
+                }
+                hits.push(move site.hit)
+            }
+        }
+        if page.len() < 32 { break }
+    }
+    .Some(ordered_answer(move hits))
+}
+
+priv fn cached(path: str, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
+    let answer = lookup_snapshot(path, target, false)? ?? return 1
+    std.sys.Stdio.eprintln("indexed snapshot only: disk changes are unchecked")
+    report(answer, target)
+}

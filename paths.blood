@@ -1,0 +1,47 @@
+namespace vena
+
+priv struct PathInput {
+    key: str,
+    display: str,
+}
+
+priv fn supported(path: str) -> bool {
+    path.ends_with(".go") || path.ends_with(".ts") || path.ends_with(".tsx")
+}
+
+priv fn validate_inputs(args: Vec<str>, first: u64, mut files: Set<str>, mut inputs: Vec<PathInput>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cwd = std.path.resolve(".") ?? return 1
+    let physical: Set<str> = Set.new()
+    let go_dir = ""
+    for i in first..args.len() {
+        let path = args[i]
+        if !supported(path) {
+            std.sys.Stdio.eprintln("unsupported extension: $path")
+            return 2
+        }
+        let resolved = std.path.resolve(path) ?? {
+            std.sys.Stdio.eprintln("cannot resolve $path")
+            return 1
+        }
+        // Preserve the supplied module path for imports and future freshness checks.
+        let key = std.path.normalize(std.path.join(cwd, path))
+        let canonical = std.path.resolve(key) ?? return 1
+        if canonical != resolved || physical.contains(resolved) || files.contains(key) {
+            std.sys.Stdio.eprintln("ambiguous or duplicate input: $path")
+            return 2
+        }
+        physical.insert(move resolved)
+        if key.ends_with(".go") {
+            let dir = std.path.parent(key) ?? return 1
+            if go_dir != "" && go_dir != dir {
+                std.sys.Stdio.eprintln("expected one Go directory: $path")
+                return 2
+            }
+            go_dir = move dir
+        }
+        let item = PathInput { key: move key, display: path.clone() }
+        files.insert(item.key.clone())
+        inputs.push(move item)
+    }
+    0
+}

@@ -1,0 +1,25 @@
+namespace vena
+
+test "relative module resolution rejects ambiguous extensions" {
+    let files: Set<str> = Set.new()
+    files.insert("web/api.ts")
+    assert resolve_module("web/ui/form.tsx", "../api", files) == .Some("web/api.ts")
+    files.insert("web/api.tsx")
+    assert resolve_module("web/ui/form.tsx", "../api", files) == .None
+    assert resolve_module("web/ui/form.tsx", "../api.tsx", files) == .Some("web/api.tsx")
+    assert resolve_module("web/ui/form.tsx", "api", files) == .None
+}
+
+test "TSX captures one opening component tag per use" {
+    provide { WebParser } {
+        let files: Set<str> = Set.new()
+        files.insert("form.tsx")
+        let graph = empty_graph()
+        let src = "import { Form as F } from './form'; function Page() { return <F>text</F> }"
+        assert index_web(mut graph, PathInput { key: "page.tsx", display: "page.tsx" }, src)
+        assert index_web(mut graph, PathInput { key: "form.tsx", display: "form.tsx" }, "export function Form() {}")
+        assert graph.calls.len() == 1
+        assert render_hit(graph.calls[0].hit) == "page.tsx:1 Page"
+        assert matches(graph.definitions[1], graph.calls[0], files)
+    }
+}

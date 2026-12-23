@@ -1,0 +1,21 @@
+Package {
+    name: "vena"
+    toolchain: "0.0.19"
+    entry: "vena.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
+    deps: [Dep { name: "jsonrpc", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
+    ffi: .Some { value: Ffi {
+        symbols: ["vena_go_nodes", "vena_web_nodes"]
+        common: Link {
+            c_sources: [
+                "native/go.c", "native/web.c",
+                ".native/tree-sitter/lib/src/lib.c", ".native/tree-sitter-go/src/parser.c",
+                ".native/tree-sitter-typescript/typescript/src/parser.c",
+                ".native/tree-sitter-typescript/typescript/src/scanner.c",
+                ".native/tree-sitter-typescript/tsx/src/parser.c",
+                ".native/tree-sitter-typescript/tsx/src/scanner.c"
+            ]
+            include_dirs: [".native/tree-sitter/lib/include", ".native/tree-sitter/lib/src", ".native/tree-sitter-typescript/tsx/src"]
+        }
+    } }
+}

@@ -1,0 +1,21 @@
+namespace vena
+
+test "direct call candidates survive reverse file order" {
+    provide { GoParser } {
+        let graph = empty_graph()
+        assert index_file(mut graph, PathInput { key: "a.go", display: "a.go" }, "package p\nfunc A() { B(); s.B() }\n")
+        assert index_file(mut graph, PathInput { key: "b.go", display: "b.go" }, "package p\nfunc B() {}\n")
+        assert graph.definitions.len() == 2
+        assert graph.definitions[1].name == "B"
+        assert graph.calls.len() == 1
+        assert render_hit(graph.calls[0].hit) == "a.go:2 A"
+        assert matches(graph.definitions[1], graph.calls[0], Set.new<str>())
+    }
+}
+
+test "malformed Go is rejected" {
+    provide { GoParser } {
+        let graph = empty_graph()
+        assert !index_file(mut graph, PathInput { key: "bad.go", display: "bad.go" }, "package p\nfunc Missing(\n")
+    }
+}

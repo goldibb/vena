@@ -1,0 +1,4 @@
+namespace vena
+
+priv const MCP_MAX_HITS: u64 = 100
+priv const MCP_MAX_DATA: u64 = 60000
