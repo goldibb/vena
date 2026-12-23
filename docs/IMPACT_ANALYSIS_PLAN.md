@@ -104,9 +104,13 @@ target field. Match those probes to the dependency, including relevant
 alternatives. A spelling in an unrelated module supplies no evidence.
 Require bounded ordered adjacency and lookup access with continuation
 after the full tuple. Enforce [publication uniqueness](GRAPH_READ_CONTRACT.md).
-Reject repeated published keys within one stream. The current relation and textual site indexes cannot
-supply this order. Fail closed without a proven access path. Sorting a
-limited page cannot repair it.
+Reject repeated published keys within one stream. The current relation
+and textual site indexes cannot supply this order. Validate bounded,
+ordered adjacency and reverse lookup capabilities on every input image
+during index validation, before traversal. If either is absent or cannot
+guarantee the required order, return `INDEX_UNAVAILABLE` (CLI exit 4,
+MCP tool error). Never substitute a raw scan, sort a limited page or
+return partial findings.
 
 1. Process distance first, then side (base before head), stable seed key,
    kind (call, reference, gap), witness and owner. Compare whole sequences
@@ -179,6 +183,8 @@ path hops and omission reasons. Never traverse a gap or join sides.
 |---|---|
 | A → C precedes both A → B sites, B → D precedes C → D. Include D → D and D → A. Query D. | Depth one B then C. Two adds A once via B, counts three sites and samples both A → B sites before A → C. Three adds no owner. Record self at one and ancestor at three. Adding A → D makes A direct. |
 | Add B → C to the acyclic diamond without D's outgoing edges | B remains direct. No cycle proof from the cross edge. |
+| Missing adjacency cursor with valid reverse lookup and otherwise valid image | INDEX_UNAVAILABLE, CLI exit 4, zero traversal reads, no fallback scan or partial results. |
+| Missing reverse lookup cursor with valid adjacency and otherwise valid image | Same failure even when a direct call would fill the group limit. Repeat with each side of a pair and an unordered cursor. |
 | Reverse insert 102 incoming sites including starts 9, 100 and 109 in one path | Numeric order 9 before 100 before 109 across page boundaries. Identical first group after reopen. |
 | Reference stored before higher-priority call, limit one | Call first, unknown tail. Interrupt before first call and require no reference. |
 | One gap in the last probe stream, all other streams at EOF, depth one, limit one, physical pages 1, 17 and 10,000 | Byte-identical responses including counters, partial cycle status and unknown remainder. No EOF advance after admission. With limit two, require a charged final EOF for completion. At 9,999 prior steps the last row exhausts work with unknown tail. At 9,998 the row and EOF fit exactly. |
