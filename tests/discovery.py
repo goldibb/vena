@@ -164,6 +164,10 @@ with tempfile.TemporaryDirectory() as tmp:
         run("index", "--cache", cache, "--discover")
         hits = run("callers", "Target", "--cache", cache).stdout.splitlines()
         assert len(hits) == 2 and json.loads(hits[1]) == "a/x\ny.go:2 Strange", hits
+        put("a/x\ny.go", "invalid")
+        failed = run("index", "--cache", cache, "--discover", "--explain", status=1)
+        assert len(failed.stderr.splitlines()) == 2, failed.stderr
+        assert json.loads(failed.stderr.splitlines()[-1])["outcome"] == "EXTRACTION_FAILED"
         run("index", "--cache", cache, "a/api.go")
         assert "error" not in call("Target")
     finally:
