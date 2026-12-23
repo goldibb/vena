@@ -211,3 +211,11 @@ test "ignore literal closing bracket at start of a class" {
     assert !match_segment("[!]]", "]")
     assert match_segment("[!]]", "a")
 }
+
+test "ignore malformed and negated closing bracket classes" {
+    assert !match_segment("[!].go", "a.go")
+    assert !match_segment("[^].go", "x.go")
+    assert match_segment("[!]a].go", "b.go")
+    assert !match_segment("[!]a].go", "a.go")
+    assert !match_segment("[!]a].go", "].go")
+}

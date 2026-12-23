@@ -180,4 +180,66 @@ with tempfile.TemporaryDirectory() as tmp:
     for path in trace.glob("*.jsonl"):
         for word in ("Target", "secrets.tsx", "api.go", str(root)):
             assert word not in path.read_text()
+
+    root = base / "readonly"
+    root.mkdir()
+    cache = base / "second"
+    cache.mkdir()
+    rules = "\ufeffbuild/**\n!build/keep.ts\n!secrets.tsx\n!.env.go\n!vendor/\n"
+    ignore = put(".gitignore", rules)
+    put("build/keep.ts", "export function keep() {}")
+    put("view.tsx", 'import { keep } from "./build/keep";\nexport function View() { keep() }')
+    for invalid in ("build/no.go", "vendor/no.go", "secrets.tsx", ".env.go"):
+        put(invalid, "invalid")
+    os.link(base / "outside.go", root / "hard.go")
+    (root / "bytes.go").write_bytes(b"\xff")
+    names = {"view.tsx", "build/keep.ts"}
+    original = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    directories = [root, root / "vendor", root / "build"]
+    try:
+        for path in original:
+            path.chmod(0o444)
+        for directory in directories:
+            directory.chmod(0o555)
+        diag = compare(names, "parsed=2 reused=0 removed=0")
+        assert diag["skip_binary"] == diag["skip_unsafe"] == diag["skip_dependency"] == 1
+        assert diag["skip_secret"] == 2
+        assert run("callers", "keep", "--cache", cache).stdout == "view.tsx:2 View\n"
+        assert original == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    finally:
+        for directory in directories:
+            directory.chmod(0o755)
+        for path in original:
+            path.chmod(0o644)
+    db = next(cache.glob("*.db"))
+    run("callers", "keep", "--db", db, status=1)
+    proc, timer, send, call = start_client(binary, db, "--db", root)
+    try:
+        send("initialize", 1, {"protocolVersion": "2025-11-25"})
+        send("notifications/initialized")
+        assert call("keep")["error"] == "STALE_INDEX"
+    finally:
+        close_client(proc, timer)
+    snapshot = facts(cache)
+    ignore.write_text(rules + "# no effective change\n")
+    compare(names, "parsed=0 reused=2 removed=0")
+    assert facts(cache) == snapshot
+    for bad in (b"\xff", b"\0", b"#" * (1048576 + 1)):
+        ignore.write_bytes(bad)
+        run("index", "--cache", cache, "--discover", status=1)
+        assert facts(cache) == snapshot
+    ignore.unlink()
+    os.link(base / "outside.go", ignore)
+    run("index", "--cache", cache, "--discover", status=1)
+    assert facts(cache) == snapshot
+    ignore.unlink()
+    ignore.mkdir()
+    run("index", "--cache", cache, "--discover", status=1)
+    assert facts(cache) == snapshot
+    ignore.rmdir()
+    ignore.write_text(rules)
+    run("index", "--cache", cache, *sorted(names))
+    assert facts(cache)[-1] != snapshot[-1]
+    compare(names, "parsed=0 reused=2 removed=0")
+    assert facts(cache) == snapshot
 print("Discovery checks passed")
