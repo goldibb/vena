@@ -239,8 +239,8 @@ with tempfile.TemporaryDirectory() as tmp:
         view.write_text(f'import {{ F as {escaped} }} from "./overload"; function F() {{}} function G() {{ F() }}')
         decision, = calls(check(), "view.tsx")
         assert (decision["outcome"], decision["reason"]) == ("unsupported", "scope")
-    for shadow in ("abstract class F {}", "class F {}", "enum F { A }", "function* F() {}", ""):
-        body = f"function G(cb: (arg: number) => void) {{ {shadow} F() }}"
+    for shadow in ("abstract class F {}", "class F {}", "enum F { A }", "function* F() {}", "with (cb)", ""):
+        body = f"function G(cb: (arg: number) => void) {{ {shadow} {{ F() }} }}"
         overload.write_text("export function F() {} " + body)
         view.write_text('import { F } from "./overload"; ' + body)
         state = check()
@@ -248,6 +248,8 @@ with tempfile.TemporaryDirectory() as tmp:
             decision, = calls(state, path)
             expected = ("unsupported", "scope") if shadow else ("bound", "export" if path == "view.tsx" else "declaration")
             assert (decision["outcome"], decision["reason"]) == expected, (shadow, path, decision)
+            edges = [e for e in state["edges"] if e["site"] == decision["site"]]
+            assert len(edges) == (0 if shadow else 1), (shadow, path, edges)
     view.write_text(render)
     overload.unlink()
     for filename, expected in [("f_linux.generated.go", "unsupported"), ("f.generated.go", "bound")]:

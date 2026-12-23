@@ -35,7 +35,7 @@ static bool runtime_function(TSNode n) {
 static bool uncertain_scope(TSNode n, bool recorded) {
     if (is(n, "required_parameter") || is(n, "optional_parameter"))
         return !recorded && runtime_function(ts_node_parent(ts_node_parent(n)));
-    return skipped_binding(n) || is(n, "variable_declarator") || is(n, "catch_clause") ||
+    return is(n, "with_statement") || skipped_binding(n) || is(n, "variable_declarator") || is(n, "catch_clause") ||
            is(n, "function_declaration") || is(n, "function_signature") ||
            is(n, "enum_declaration") || is(n, "for_in_statement") ||
            is(n, "internal_module") || is(n, "module") || is(n, "import_alias") ||
