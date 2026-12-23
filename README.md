@@ -89,7 +89,7 @@ For a follow-up, copy the graph `snapshot` and the selected ID or `nextOffset` f
 
 Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
 
-Both commands check indexed content twice by default (`--strict`). Discovery also checks membership. Strict reads require ordinary files and reject symlinks even when an explicit index followed a link inside the checkout. Use `--snapshot-only` for an unchecked read of the current publication. Refresh after `STALE_INDEX`, and restart without the old token after `STALE_CONTEXT`. JSON errors go to stdout except for invalid usage (exit 2). Text errors go to stderr. See the [complete contract](docs/SEARCH_SYMBOL_PLAN.md) for identity, coverage, ordering and exit codes.
+Both commands check indexed content twice by default (`--strict`). Discovery also checks membership. Strict reads require regular files with one hard link on the root device. They reject symlinks and paths below a nested `.git` marker, even when explicit indexing accepted those paths. Use `--snapshot-only` for an unchecked read of the current publication. Refresh after `STALE_INDEX`, and restart without the old token after `STALE_CONTEXT`. JSON errors go to stdout except for invalid usage (exit 2). Text errors go to stderr. See the [complete contract](docs/SEARCH_SYMBOL_PLAN.md) for identity, coverage, ordering and exit codes.
 
 ## Connect an agent
 

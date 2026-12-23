@@ -92,12 +92,13 @@ with tempfile.TemporaryDirectory() as tmp:
     choices = query("symbol", "save", error="AMBIGUOUS_TARGET")["error"]["choices"]
     assert paths(choices) == ["a.ts", "b.tsx"]
     image = db.read_bytes()
-    with sqlite3.connect(db) as con:
-        assert con.execute("delete from graph_symbols where path='b.tsx' and name='save'").rowcount == 1
-    con.close()
-    for mode in ("--strict", "--snapshot-only"):
-        query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
-    db.write_bytes(image)
+    for mutation in ("delete from graph_symbols", "update graph_symbols set name='other'"):
+        with sqlite3.connect(db) as con:
+            assert con.execute(mutation+" where path='b.tsx' and name='save'").rowcount == 1
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
     with sqlite3.connect(db) as con:
         con.execute("update graph_files set facts=json_set(facts,'$.conditional',json('true')) where path='b.tsx'")
     con.close()
@@ -181,6 +182,12 @@ with tempfile.TemporaryDirectory() as tmp:
     con.close()
     query("symbol", "café", error="INDEX_UNAVAILABLE")
     db.write_bytes(image)
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_files set facts=json_set(facts,'$.conditional',json('false')) where path='e_linux.go'")
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("symbol", rows[4]["id"], mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     stamp = (root/"a.ts").stat().st_mtime_ns
     write({"a.ts": files["a.ts"].replace("save", "Save")})
     os.utime(root/"a.ts", ns=(stamp, stamp))
@@ -217,6 +224,18 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     assert not query("search", "save")["results"]
     query("symbol", "save", error="TARGET_NOT_FOUND")
+    write({"link.ts": "function linked() {}"})
+    os.link(root/"link.ts", root/"alias.ts")
+    index("link.ts")
+    query("symbol", "linked", error="STALE_INDEX")
+    (root/"alias.ts").unlink()
+    (root/"link.ts").unlink()
+    nested = root/"nested"
+    nested.mkdir()
+    (nested/".git").mkdir()
+    write({"nested/local.ts": "function nestedLocal() {}"})
+    index("nested/local.ts")
+    query("symbol", "nestedLocal", error="STALE_INDEX")
     write({"x.ts": "function f() {}"+" "*85+"function f() {}", "z.ts": "function saveA() {}",
            "a.ts": "function saveZ() {}", "zz.ts": "function save() {}"})
     index()
@@ -293,6 +312,13 @@ with tempfile.TemporaryDirectory() as tmp:
     page = query("search", "x")
     amb = query("symbol", "x", error="AMBIGUOUS_TARGET")
     assert page["omitted"] == amb["omitted"] == 81 and amb["error"]["choices"] == page["results"]
+    image = db.read_bytes()
+    with sqlite3.connect(db) as con:
+        assert con.execute("update graph_symbols set name='away' where path='100.ts' and name='x'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("symbol", "x", mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     first = query("search", "x", "--limit", "100")
     last = query("search", "x", "--offset", "100", "--snapshot", first["snapshot"])
     assert paths(first["results"]+last["results"]) == [f"{i:03}.ts" for i in range(101)]
