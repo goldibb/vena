@@ -91,6 +91,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     // Graph lookup sees the entire parameter scope, including later
     // parameters in default expressions. Keep legacy probe order separate.
     scopes.sort()
+    let escaped_end: u32 = 0
     let next_scope: u64 = 0
     let lexical_end: Map<str, u32> = Map.new()
     let shadow_end: Map<str, u32> = Map.new()
@@ -117,13 +118,15 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             let nested = buf[j+1].to_u64() < end
             while next_scope < scopes.len() && scopes[next_scope].start <= buf[j+1] {
                 let scope = scopes[next_scope]
+                // Raw escapes can denote a different spelling of any visible name.
+                if scope.spelling.contains("\\") && scope.stop > escaped_end { escaped_end = scope.stop }
                 if (lexical_end.lookup(scope.spelling) ?? 0) < scope.stop {
                     lexical_end.insert(scope.spelling.clone(), scope.stop)
                 }
                 next_scope += 1
             }
             let shadow = (lexical_end.lookup(name) ?? 0) > buf[j+1]
-            let gap = if shadow { "parameter" } else if !nested || uncertain { "scope" } else { "" }
+            let gap = if shadow { "parameter" } else if !nested || uncertain || escaped_end > buf[j+1] { "scope" } else { "" }
             graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
                 start: buf[j+1], stop: buf[j+2], line: buf[j+3], owner: if nested { owner.clone() } else { "" },
                 owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })

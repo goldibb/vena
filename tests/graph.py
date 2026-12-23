@@ -217,7 +217,16 @@ with tempfile.TemporaryDirectory() as tmp:
         state = check()
         callback, = [s for s in state["sites"] if s["path"] == "overload.ts" and json.loads(s["evidence"])["callback"]]
         assert [d["outcome"] for d in calls(state, "overload.ts") if d["site"] == callback["id"]] == [expected]
+    for parameter, expected in [(r"\u0046", "unsupported"), (r"\u{46}", "unsupported"), ("other", "bound")]:
+        overload.write_text("function F() {} function G(" + parameter + ": () => void) { F() }")
+        decision, = calls(check(), "overload.ts")
+        assert decision["outcome"] == expected, decision
     overload.unlink()
+    for filename, expected in [("f_linux.generated.go", "unsupported"), ("f.generated.go", "bound")]:
+        generated = root / "a" / filename
+        generated.write_text("package p\nfunc F() {}")
+        assert [d["outcome"] for d in calls(check(), "a/g.go")] == [expected, expected]
+        generated.unlink()
     (root / "a/f_linux.go").write_text("package p\nfunc F() {}")
     assert [d["reason"] for d in calls(check(), "a/g.go")] == ["build", "build"]
     (root / "a/f.go").write_text("package p\nfunc F()")

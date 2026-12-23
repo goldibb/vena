@@ -2,7 +2,7 @@ namespace vena
 
 priv const GRAPH_FORMAT: str = "vena-graph-v1"
 priv const GRAPH_RESOLVER: str = "syntax-v1"
-priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor5"
+priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor6"
 
 priv fn extraction_version(path: str) -> str {
     if path.ends_with(".go") { "$GRAPH_EXTRACTOR:go-0.25.0" } else { "$GRAPH_EXTRACTOR:web-0.23.2" }

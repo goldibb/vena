@@ -45,8 +45,9 @@ priv fn declare(mut facts: FileFacts, src: str, move decl: Declaration) -> bool 
 priv fn conditional_go(path: str) -> bool {
     let parts = path.split("/")
     let name = parts[parts.len()-1]
-    if name.starts_with("_") || name.starts_with(".") { return true }
-    let tags = name[0..name.len()-3].clone().split("_")
+    if name.starts_with("_") || name.starts_with(".") || name.ends_with("_test.go") { return true }
+    let segments = name.split(".")
+    let tags = segments[0].split("_")
     let platforms = " test aix android darwin dragonfly freebsd hurd illumos ios js linux netbsd openbsd plan9 solaris wasip1 windows zos 386 amd64 amd64p32 arm arm64 loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc64 ppc64le riscv64 s390x sparc64 wasm "
     tags.len() > 1 && platforms.contains(" ${tags[tags.len()-1]} ")
 }
