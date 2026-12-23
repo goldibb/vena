@@ -33,6 +33,9 @@ static bool runtime_function(TSNode n) {
 
 // A skipped declaration can still shadow a value in the enclosing function.
 static bool uncertain_scope(TSNode n, bool recorded, const uint8_t *src) {
+    // Computed method keys run in the enclosing scope even when we skip
+    // the method body. Their expressions can contain direct eval.
+    if (is(n, "method_definition")) return is(field(n, "name"), "computed_property_name");
     // Direct eval can introduce bindings into a non-strict function.
     // Check identifiers so parentheses around eval cannot hide it.
     if (is(n, "identifier")) {

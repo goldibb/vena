@@ -261,7 +261,16 @@ with tempfile.TemporaryDirectory() as tmp:
     assert legacy.stdout == "overload.ts:1 G\n", legacy
     overload.write_text('function F() {} function G() { eval("var F = 1"); F() }')
     state = check()
-    assert [d["reason"] for d in calls(state, "overload.ts")] == ["scope", "scope"]
+    direct = calls(state, "overload.ts")
+    assert [(d["outcome"], d["reason"]) for d in direct] == [("unsupported", "scope")] * 2
+    assert not any(e["site"] in {d["site"] for d in direct} for e in state["edges"])
+    for key, expected in [("""[eval("var F = () => 1; 'x'")]""", "unsupported"), ("plain", "bound")]:
+        overload.write_text("function F() {} function G() { ({" + key + "() {}}); F() }")
+        state = check()
+        decision, = calls(state, "overload.ts")
+        assert decision["outcome"] == expected, decision
+        assert decision["reason"] == ("scope" if expected == "unsupported" else "declaration")
+        assert any(e["site"] == decision["site"] for e in state["edges"]) == (expected == "bound")
     overload.unlink()
     for filename, expected in [("f_linux.generated.go", "unsupported"), ("f.generated.go", "bound")]:
         generated = root / "a" / filename
