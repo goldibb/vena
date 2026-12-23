@@ -74,22 +74,10 @@ priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 need
     let inputs: Vec<PathInput> = []
     let paths: Set<str> = Set.new()
     let automatic = args[first] == "--discover"
-    let sources: Map<str, str> = Map.new()
     if automatic {
         if scope.root.is_empty() || args.len() != first + 1 { return usage() }
         let cache = std.path.parent(scope.path) ?? return usage()
         if Checkout.external_cache(std.bytes.of_str(cache)) != 1 { return usage() }
-        let manifest = discover(mut data) ?? {
-            data.outcome = "DISCOVERY_FAILED"
-            std.sys.Stdio.eprintln("cannot read complete checkout manifest")
-            return 1
-        }
-        sources = move manifest.sources
-        for relative in sources.keys_view() {
-            let key = std.path.join(scope.root, relative)
-            paths.insert(key.clone())
-            inputs.push(PathInput { key: move key, display: relative.clone() })
-        }
     } else {
         let code = validate_inputs(args, first, mut paths, mut inputs)
         if code != 0 { return code }
@@ -109,7 +97,7 @@ priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 need
         return 1
     }
     let stats = ""
-    let status = try { stage("$path.next", scope.root, inputs, paths, full, automatic, sources, mut stats, mut data)? } catch {
+    let status = try { stage("$path.next", scope.root, mut inputs, mut paths, full, automatic, mut stats, mut data)? } catch {
         err => {
             let _ = Publication.finish(path, fd, 0)
             fail err
@@ -129,7 +117,22 @@ priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 need
 }
 
 /// Close the database before the writer publishes or discards the staging file.
-priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, full: bool, automatic: bool, sources: Map<str, str>, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser } fails { bsqlite.Error } {
+priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Set<str>, full: bool, automatic: bool, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser, Checkout } fails { bsqlite.Error } {
+    // Capture inputs only after acquiring the writer lock.
+    let sources: Map<str, str> = Map.new()
+    if automatic {
+        let manifest = discover(mut data) ?? {
+            data.outcome = "DISCOVERY_FAILED"
+            std.sys.Stdio.eprintln("cannot read complete checkout manifest")
+            return 1
+        }
+        sources = move manifest.sources
+        for relative in sources.keys_view() {
+            let key = std.path.join(root, relative)
+            paths.insert(key.clone())
+            inputs.push(PathInput { key: move key, display: relative.clone() })
+        }
+    }
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
     setup(mut db, full)?

@@ -35,8 +35,8 @@ The name filter cannot detect credentials embedded in ordinary source. Exclude s
 
 ## Freshness and resolution
 
-An incremental refresh hashes all eligible source and reuses unchanged parser facts. Go direct calls require both the same directory and declared package. Duplicate definitions remain ambiguous across the checkout. Build tags and qualified Go imports remain unresolved. Existing relative web import rules apply.
+A writer acquires the cache lock before scanning. An incremental refresh hashes all eligible source and reuses unchanged parser facts. Go direct calls require both the same directory and declared package. Duplicate definitions remain ambiguous across the checkout. Build tags and qualified Go imports remain unresolved. Existing relative web import rules apply.
 
-Cached CLI reads use the published snapshot. MCP repeats discovery and hashing without parsing and reports STALE_INDEX on membership or content drift. Rule edits with unchanged effective membership preserve the token. Publication is atomic. The filesystem scan itself is not a point-in-time snapshot. Avoid concurrent directory moves or edits and refresh after changes.
+Cached CLI reads use the published snapshot. CLI hits with ASCII control characters are printed as JSON strings to preserve line boundaries. MCP repeats discovery and hashing without parsing and reports STALE_INDEX on membership or content drift. Rule edits with unchanged effective membership preserve the token. Publication is atomic. The filesystem scan itself is not a point-in-time snapshot. Avoid concurrent directory moves or edits and refresh after changes.
 
 Run `python3 tests/discovery.py ./vena` after building. The synthetic oracle compares sorted logical rows and tokens with independent full rebuilds, exercises a live MCP reader and checks rollback, package separation, redaction and empty manifests. Permission denial is tested as an unprivileged user. Blood unit tests cover the rule matcher.

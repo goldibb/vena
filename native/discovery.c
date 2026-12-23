@@ -13,7 +13,23 @@ static int32_t list_entries(int fd, dev_t device, uint8_t *out, size_t cap) {
     DIR *dir = fdopendir(fd);
     if (!dir) { close(fd); return -1; }
     int32_t result = -1;
-    size_t pos = 0;
+    // Resolve the control file by its actual filesystem lookup semantics.
+    // readdir can return different spelling on case-insensitive volumes.
+    struct stat rules;
+    if (!cap) { closedir(dir); return -2; }
+    if (fstatat(fd, ".gitignore", &rules, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(rules.st_mode) || rules.st_nlink != 1 || rules.st_dev != device) {
+            closedir(dir);
+            return -1;
+        }
+        out[0] = 1;
+    } else if (errno == ENOENT) {
+        out[0] = 0;
+    } else {
+        closedir(dir);
+        return -1;
+    }
+    size_t pos = 1;
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(dir);

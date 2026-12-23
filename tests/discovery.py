@@ -1,4 +1,6 @@
 """Synthetic checkout oracle. Compare every transition with a new database."""
+import fcntl
+import time
 import json
 import os
 from pathlib import Path
@@ -126,8 +128,42 @@ with tempfile.TemporaryDirectory() as tmp:
         run("index", "--cache", cache, "--discover", status=1)
         assert facts(cache) == previous
         (root / "broken.go").unlink()
-        put(".gitignore", "*\n")
-        compare(set(), "parsed=0 reused=0 removed=5")
+        alias = root / ".GitIgnore"
+        (root / ".gitignore").rename(alias)
+        if (root / ".gitignore").exists():
+            # The filesystem resolves this alias even though readdir preserves case.
+            assert "error" not in call("Target")
+            compare(names, "parsed=0 reused=5 removed=0")
+            nested = root / "web/.GitIgnore"
+            (root / "web/.gitignore").rename(nested)
+            nested.write_text("!ok.ts\n")
+            assert call("Target")["error"] == "STALE_INDEX"
+            nested.unlink()
+            nested.symlink_to(base / "outside.go")
+            run("index", "--cache", cache, "--discover", status=1)
+            nested.unlink()
+            alias.unlink()
+            alias.symlink_to(base / "outside.go")
+            run("index", "--cache", cache, "--discover", status=1)
+            assert facts(cache) == previous
+        alias.unlink()
+        put(".gitignore", "*.ts\ndrop/\n")
+        with next(cache.glob("*.lock")).open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            writer = subprocess.Popen([binary, "index", "--cache", cache, "--discover"],
+                                      cwd=root, stdout=subprocess.PIPE, text=True)
+            time.sleep(0.2)
+            assert writer.poll() is None
+            put(".gitignore", "*\n")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            output, _ = writer.communicate(timeout=10)
+            assert writer.returncode == 0 and output == "parsed=0 reused=0 removed=5\n", output
+        compare(set(), "parsed=0 reused=0 removed=0")
+        put(".gitignore", "*.ts\ndrop/\n")
+        put("a/x\ny.go", "package p\nfunc Strange() { Target() }\n")
+        run("index", "--cache", cache, "--discover")
+        hits = run("callers", "Target", "--cache", cache).stdout.splitlines()
+        assert len(hits) == 2 and json.loads(hits[1]) == "a/x\ny.go:2 Strange", hits
         run("index", "--cache", cache, "a/api.go")
         assert "error" not in call("Target")
     finally:
