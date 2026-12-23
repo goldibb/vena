@@ -1,0 +1,3 @@
+package projects
+
+func CreateProject() {}

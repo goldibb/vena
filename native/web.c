@@ -1,0 +1,140 @@
+#include <tree_sitter/api.h>
+#include <string.h>
+
+extern const TSLanguage *tree_sitter_typescript(void);
+extern const TSLanguage *tree_sitter_tsx(void);
+
+static bool is(TSNode n, const char *type) {
+    return !ts_node_is_null(n) && !strcmp(ts_node_type(n), type);
+}
+
+static TSNode field(TSNode n, const char *key) {
+    return ts_node_child_by_field_name(n, key, (uint32_t)strlen(key));
+}
+
+static bool token(TSNode n, const char *key) {
+    for (uint32_t i = 0; i < ts_node_child_count(n); ++i)
+        if (is(ts_node_child(n, i), key)) return true;
+    return false;
+}
+
+// Classes, generators and nested declarations are outside the supported subset:
+// their bodies resolve names through untracked parameters and local
+// declarations, so calls recorded there would be false callers. Arrow
+// functions, including JSX callbacks, stay supported.
+static bool skip_subtree(TSNode n) {
+    if (is(n, "method_definition") || is(n, "class") || is(n, "class_declaration") ||
+        is(n, "abstract_class_declaration") || is(n, "generator_function") ||
+        is(n, "generator_function_declaration")) return true;
+    if (is(n, "function_declaration")) {
+        TSNode parent = ts_node_parent(n);
+        return !is(parent, "program") && !is(parent, "export_statement");
+    }
+    return false;
+}
+
+// Emit only top-level callable bindings, named runtime imports and bare uses.
+// Layout: tag, name range, row, alias range / declaration end, module range.
+static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
+    TSNode name = {0}, alias = {0}, source = {0};
+    uint32_t tag;
+    TSNode scope = n;
+    if (is(n, "import_specifier")) {
+        TSNode stmt = ts_node_parent(ts_node_parent(ts_node_parent(n)));
+        if (!is(stmt, "import_statement") || !is(ts_node_parent(stmt), "program") ||
+            token(stmt, "type") || token(n, "type")) return true;
+        name = field(n, "name");
+        alias = field(n, "alias");
+        source = field(stmt, "source");
+        if (!is(source, "string")) return true;
+        tag = 3;
+    } else if (is(n, "function_declaration") || is(n, "variable_declarator")) {
+        TSNode parent = ts_node_parent(n);
+        if (is(n, "variable_declarator")) {
+            TSNode value = field(n, "value");
+            if (!is(value, "arrow_function") && !is(value, "function_expression")) return true;
+            parent = ts_node_parent(parent);
+        }
+        bool exported = is(parent, "export_statement");
+        if (!is(exported ? ts_node_parent(parent) : parent, "program")) return true;
+        name = field(n, "name");
+        tag = exported && !token(parent, "default") ? 2 : 1;
+    } else if (is(n, "required_parameter") || is(n, "optional_parameter")) {
+        scope = ts_node_parent(ts_node_parent(n));
+        if (!is(scope, "function_declaration") && !is(scope, "arrow_function") &&
+            !is(scope, "function_expression")) return true;
+        TSNode pattern = field(n, "pattern");
+        name = pattern;
+        if (is(pattern, "rest_pattern")) {
+            name = (TSNode){0};
+            for (uint32_t i = 0; i < ts_node_child_count(pattern); ++i) {
+                TSNode child = ts_node_child(pattern, i);
+                if (is(child, "identifier")) { name = child; break; }
+            }
+        }
+        tag = 6;
+    } else if (is(n, "function_expression")) {
+        // A named expression binds its own name only inside the expression.
+        name = field(n, "name");
+        tag = 6;
+    } else if (is(n, "arrow_function")) {
+        name = field(n, "parameter");
+        tag = 6;
+    } else if (is(n, "call_expression")) {
+        name = field(n, "function");
+        tag = 4;
+    } else if (is(n, "jsx_self_closing_element") || is(n, "jsx_opening_element")) {
+        name = field(n, "name");
+        tag = 5;
+    } else return true;
+    if (!is(name, "identifier")) return true;
+    if (cap - *used < 8) return false;
+    uint32_t *r = out + *used;
+    r[0] = tag;
+    r[1] = ts_node_start_byte(name);
+    r[2] = ts_node_end_byte(name);
+    r[3] = ts_node_start_point(name).row + 1;
+    r[4] = ts_node_is_null(alias) ? ts_node_end_byte(scope) : ts_node_start_byte(alias);
+    r[5] = ts_node_is_null(alias) ? 0 : ts_node_end_byte(alias);
+    r[6] = ts_node_is_null(source) ? 0 : ts_node_start_byte(source) + 1;
+    r[7] = ts_node_is_null(source) ? 0 : ts_node_end_byte(source) - 1;
+    *used += 8;
+    return true;
+}
+
+int32_t vena_web_nodes(uint32_t tsx, const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
+    if (len > UINT32_MAX || cap > INT32_MAX) return -1;
+    TSParser *parser = ts_parser_new();
+    TSTree *tree = NULL;
+    int32_t result = -1;
+    if (!parser || !ts_parser_set_language(parser, tsx ? tree_sitter_tsx() : tree_sitter_typescript())) goto done;
+    tree = ts_parser_parse_string(parser, NULL, (const char *)src, (uint32_t)len);
+    if (!tree) goto done;
+    TSNode root = ts_tree_root_node(tree);
+    if (ts_node_has_error(root)) {
+        result = -2;
+        goto done;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    size_t used = 0;
+    for (;;) {
+        TSNode current = ts_tree_cursor_current_node(&cursor);
+        if (!record(current, out, cap, &used)) {
+            result = -3;
+            break;
+        }
+        if (!skip_subtree(current) && ts_tree_cursor_goto_first_child(&cursor)) continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                result = (int32_t)used;
+                goto finish;
+            }
+        }
+    }
+finish:
+    ts_tree_cursor_delete(&cursor);
+done:
+    ts_tree_delete(tree);
+    if (parser) ts_parser_delete(parser);
+    return result;
+}
