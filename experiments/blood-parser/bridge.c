@@ -18,18 +18,33 @@ static uint32_t kind(const char *type) {
     return 0;
 }
 
-// Four words per named node: kind, start, end, depth (including unnamed parents).
+static bool register_blood(TSParser *parser) {
+    const TSLanguage *blood = tree_sitter_blood();
+    return blood && ts_language_abi_version(blood) == 15 &&
+           ts_parser_set_language(parser, blood);
+}
+
+int32_t probe_host_languages(void) {
+    TSParser *parser = ts_parser_new();
+    if (!parser) return 0;
+    const TSLanguage *go = tree_sitter_go();
+    const TSLanguage *ts = tree_sitter_typescript();
+    const TSLanguage *tsx = tree_sitter_tsx();
+    bool ok = go && ts && tsx && ts_parser_set_language(parser, go) &&
+              ts_parser_set_language(parser, ts) && ts_parser_set_language(parser, tsx) &&
+              register_blood(parser);
+    ts_parser_delete(parser);
+    return ok;
+}
+
+// Four words per record: kind, start, end, depth (including unnamed parents).
 int32_t probe_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
     if (len > UINT32_MAX) return -1;
     TSParser *parser = ts_parser_new();
     if (!parser) return -1;
     TSTree *tree = NULL;
     int32_t result = -1;
-    if (!ts_parser_set_language(parser, tree_sitter_go()) ||
-        !ts_parser_set_language(parser, tree_sitter_typescript()) ||
-        !ts_parser_set_language(parser, tree_sitter_tsx()) ||
-        ts_language_abi_version(tree_sitter_blood()) != 15 ||
-        !ts_parser_set_language(parser, tree_sitter_blood())) goto done;
+    if (!register_blood(parser)) goto done;
     tree = ts_parser_parse_string(parser, NULL, (const char *)src, (uint32_t)len);
     if (!tree) goto done;
     TSNode root = ts_tree_root_node(tree);
@@ -41,7 +56,8 @@ int32_t probe_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
     size_t pos = 0;
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
-        if (ts_node_is_named(node)) {
+        // Keep the anonymous block header as an unsupported shape.
+        if (ts_node_is_named(node) || !strcmp(ts_node_type(node), "=>")) {
             if (cap - pos < 4 || pos > INT32_MAX - 4) {
                 result = -3;
                 break;

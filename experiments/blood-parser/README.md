@@ -14,12 +14,12 @@ The script stages a separate package with BLOOD_DB under .work.
 The initial one-test oracle failed to link without the grammar. The negative
 mode repeats that failure with the final bridge. With the grammar added,
 one Tree-sitter 0.25.10 runtime accepted Go, TypeScript, TSX, then Blood
-ABI 15 on each fresh parser. Both Blood C units include their local quoted
+ABI 15 in a startup check. Each buffer gets a fresh Blood-only parser. Both Blood C units include their local quoted
 parser header. The grammar and scanner hashes match Blood v0.0.19.
 The generated C hash matches the [pin](../../docs/BLOOD_LANGUAGE_SUPPORT.md).
 Generation was not replayed.
 
-Blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1) passed all three native
+Blood 0.0.19 (#54f5e63e, store vintage #c0ae8ad1) passed all seven native
 tests, check, lint and build. The Mach-O arm64 executable links only
 /usr/lib/libSystem.B.dylib dynamically. Its output follows in input order
 (LF, CRLF, missing closing parenthesis, restored LF, renamed call).
@@ -56,6 +56,18 @@ parameters, scalar returns and one number or zero-argument bare call in a
 block are exercised. The reader matches named tree shapes, not compiler
 semantics. Unknown shapes discard the entire report as a gap. The tests
 include dotted names, qualified calls, nested calls and a shadowing parameter.
-The bridge caps output at 256 named nodes and rejects lengths above u32.
+The bridge caps output at 256 records (named nodes plus anonymous `=>` markers) and rejects lengths above u32.
 No resolution, incremental reuse, persistence, repository discovery, MCP,
 C#, combined P0, product suite, isolation, fuzzing or release verification.
+
+
+## Review regression checks
+
+Before the fix, the anonymous block header in `{ => leaf() }` produced a
+spurious owner, empty input returned a range error and record 257 returned
+a generic host error. The regression tests now require a gap, no facts and
+a distinct overflow report respectively. Record 256 still fits. Only the
+root may have a zero-width range. The registration test checks all four
+languages on a single parser and verifies the Blood ABI before parsing.
+Running the binary under `sandbox-exec -p '(version 1)(allow default)(deny network*)'`
+reproduced the output above byte for byte.

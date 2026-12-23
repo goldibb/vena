@@ -1,6 +1,7 @@
 namespace probe
 
 priv extern service Parser {
+    fn languages() -> i32 = "probe_host_languages"
     fn nodes(src: [u8], mut out: [u32]) -> i32 = "probe_nodes"
 }
 
@@ -95,6 +96,7 @@ priv fn extract(src: str) -> str needs { Parser } {
     let buf: Vec<u32> = []
     for _ in 0..1024 { buf.push(0) }
     let count = Parser.nodes(std.bytes.of_str(src), mut buf)
+    if count == -3 { return "overflow\n" }
     if count == -2 { return "parse error\n" }
     if count <= 0 || count.to_u64() > buf.len() || count % 4 != 0 { return "host error\n" }
     let nodes: Vec<Node> = []
@@ -102,7 +104,8 @@ priv fn extract(src: str) -> str needs { Parser } {
         let p = i * 4
         let lo = buf[p+1].to_u64()
         let hi = buf[p+2].to_u64()
-        if lo >= hi || hi > src.len() || !src.is_char_boundary(lo) || !src.is_char_boundary(hi) {
+        let root = i == 0 && buf[p] == SOURCE_FILE
+        if lo > hi || (lo == hi && !root) || hi > src.len() || !src.is_char_boundary(lo) || !src.is_char_boundary(hi) {
             return "range error\n"
         }
         nodes.push(Node { kind: buf[p], depth: buf[p+3], lo: lo, hi: hi })
@@ -116,6 +119,7 @@ priv fn fixture() -> str {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Parser } {
+        if Parser.languages() != 1 { return 1 }
         let src = fixture()
         for input in [src.clone(), src.replace("\n", "\r\n"), src.replace("leaf() }", "leaf( }"), src.clone(), src.replace("leaf() }", "lost() }")] {
             let report = extract(input)

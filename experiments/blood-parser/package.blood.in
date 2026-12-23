@@ -4,7 +4,7 @@ Package {
     entry: "probe.main"
     caps: [.Stdio]
     ffi: .Some { value: Ffi {
-        symbols: ["probe_nodes"]
+        symbols: ["probe_nodes", "probe_host_languages"]
         common: Link {
             c_sources: [
                 "bridge.c", ".native/tree-sitter/lib/src/lib.c", ".native/tree-sitter-go/src/parser.c",
