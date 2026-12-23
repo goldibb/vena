@@ -72,3 +72,28 @@ Test reversed insertion, offsets 9 and 109, identical names across files,
 a concurrent publication, old tokens with stale disk, same-size edits,
 corrupt metadata, busy retries and exact byte limits plus one. Future
 adjacency tests must distinguish a capped prefix from completed traversal.
+
+## Shared research prerequisites for Context and Impact
+
+For ambiguity require the first choice. If it or required metadata cannot
+fit, return RESULT_TOO_LARGE. One fitting choice among many still means
+AMBIGUOUS_TARGET. Use Search IDs unchanged with separate snapshot fields.
+
+Reserve 6–10 person-days once across both designs for verified components,
+visibility, lexical boundaries, rebuild, ordered tagged adjacency and lookup
+cursors, gap summaries and publisher-verified size counters. Both enforce
+Discovery limits and per image 100,000 declarations, 250,000 site decisions,
+500,000 total probe, alternative and binding steps, 1 MiB per encoded fact
+and 64 MiB total facts before decoding. Count duplicates. Fail overflow
+with PREPARATION_LIMIT. These are proposals pending memory validation.
+
+Charge raw duplicates against preparation limits only. At publication
+fold identical provider records by directional endpoint and complete site
+tuple, or lookup stream key and complete tuple. Reject conflicting evidence.
+Each published stream must enforce unique keys. A repeated key within a
+stream or invalid uniqueness constraint means `INDEX_UNAVAILABLE`. Different
+lookup streams may point at one decision. Resume strictly after the last
+key in each stream. Physical batch size never changes logical charges.
+Both consumers reject preparation overflow before traversal with
+`PREPARATION_LIMIT` (proposed CLI exit 1, MCP tool error, no partial data).
+Test exact caps and one above each cap, including duplicate raw facts.

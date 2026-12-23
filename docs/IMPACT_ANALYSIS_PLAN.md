@@ -1,14 +1,17 @@
 # Impact analysis plan
 
-Research only at `8e5d78d`. No new command, tool, dependency or schema is
-approved here. The question is which consumers and tests deserve inspection
-and what evidence connects them to an edit.
+Research only, based on `71edbada`. Start with pre-edit analysis of one
+verified Discovery image. Identify consumers worth inspecting for a
+hypothetical body edit. Show references, public exposure and test coverage
+separately. No prediction of breakage, new command, MCP tool, dependency,
+schema change or implementation approval follows from this plan.
 
-## First failing case and input contract
+## Pre-edit input and first failing case
 
-Take two complete, compatible graph snapshots of one synthetic Go directory.
-In the base, `fee.go` contains `package p\nfunc Fee() {}\n`. The unchanged
-`use.go` contains these UTF-8 bytes with LF endings and a final newline.
+Take one pinned graph, a Search ID (`id:<hex>[@N]`, optional separate snapshot, unpinned selects current) or unique exact name,
+depth 1–3 (default 1) and group limit 1–100 (default 20). Reject invalid
+limits. Use these original LF-terminated files in the checkout root.
+`fee.go` contains `package p\nfunc Fee() {}\n`. The bytes of `use.go` are
 
 ```go
 package p
@@ -16,243 +19,395 @@ func Bill() { Fee() }
 func Send() { Bill() }
 ```
 
-Delete only `fee.go`. A walk starting exclusively in the new graph loses both
-consumers. At depth two expect a removed Fee, base Bill at distance one via
-[24,27), base Send at distance two via [46,50) then [24,27), and a head
-missing lookup at [24,27). The head still has Send → Bill. It has no edge
-to Fee. Restoring the file reverses the lookup transition. This is a red
-case for a future implementation, not a test run.
+Ask for Fee at depth two. Require Bill at distance one via [24,27) and
+Send at two via [46,50) then [24,27), with both hops in use.go. At depth
+one return Bill and mark the depth boundary. A direct-only reader misses
+Send. A known target with no observed uses still returns a seed summary,
+exposure and coverage. These are expected results for a future reader.
 
-Require the [graph contract](SYMBOL_GRAPH_PLAN.md) per side. Pin checkout,
-instance, generation, manifest, input mode, policy and provider fingerprints,
-file digests, declarations with checked extents and visibility, sites with
-owners, lookups including misses, decisions, reverse adjacency and coverage.
-Diff also needs signature and implementation comparisons against the exact
-hashed buffers or versioned component digests computed during extraction.
-Do not persist source bodies. A pre-edit request supplies one target and one
-snapshot. A diff supplies two explicitly identified observations. Each
-returns evidence within those observations only.
+## Shared read and evidence prerequisites
 
-## Current boundary
+Follow the [graph read contract](GRAPH_READ_CONTRACT.md). The integrated
+[publisher](../graph_storage.blood) stores `vena-graph-v1` with `syntax-v2`,
+file facts, symbols, sites, decisions, lookup probes and bound edges.
+It replaces rows on publication. A token cannot retrieve a previous image.
+The [callers tool](../mcp.blood) retains its own token and limits.
 
-- [Caller selection](../main.blood) requires one exact definition by name.
-  [Web matching](../web.blood) handles a subset of imports. The
-  [store](../storage.blood) keeps candidate names, specifiers, display paths,
-  lines and owners under `vena-callers-v3` or `vena-discovery-v1`. There is
-  no persistent resolved graph, byte-level path proof or retained base.
-  Repeated name queries could conflate owners and lose same-line sites.
-- [Discovery](DISCOVERY.md) includes eligible untracked files without Git.
-  Cached CLI reads are unchecked. [MCP code](../mcp.blood) checks freshness
-  before the supplied token and advertises only `vena_callers`.
-  [Impact CLI](CLI.md) and [expanded MCP](MCP.md) are proposals.
-- Everything below depends on graph publication and a separate owner decision.
-  Start in Blood with bounded indexed reads from direct bsqlite as in the
-  [index probe](INDEX_PROBE.md), retaining the isolation proposed by the
-  [storage decision](decisions/0002-storage.md). Avoid loading an entire
-  graph or persisting transitive closure, which would add invalidation work
-  even for unused paths. Keep impact independent of context generation.
+1. Validate arguments and external cache scope. Pin a read-only transaction
+   per image. Validate metadata cardinality, format, canonical root, input
+   mode, instance, generation, manifest, extractors, resolver and recomputed
+   graph token. Reject corrupt or incompatible stored facts as
+   `INDEX_UNAVAILABLE`. On busy, discard the whole attempt and reopen all
+   handles, at most four attempts total. Never create or repair the index.
+2. Require scoped [Discovery](DISCOVERY.md). In strict mode repeat membership
+   and safe digest checks before comparing any supplied `graph_meta.token`,
+   then select the target. Disk drift or incomplete validation wins as
+   `STALE_INDEX`, then old token as `STALE_CONTEXT`, then
+   `TARGET_NOT_FOUND` or `AMBIGUOUS_TARGET`. Count all exact candidates
+   before limiting choices. No traversal on failure. An empty index cannot
+   establish absence in source. Reserve unchecked snapshot-only for a later
+   single-image mode with explicit unchecked status and no fresh claims.
+3. Use immutable verified bytes throughout. A reread requires the same
+   digest. Validate half-open UTF-8 boundaries, spelling, containment,
+   site owner, endpoints, decision and binding links against that image.
+   Before release repeat strict membership and digest checks even for
+   misses, ambiguity and stale-token answers. Discard both sides on any
+   live drift. A later write falls outside this observation.
+4. Qualify every opaque ID by checkout, side and publication. Keep the
+   versioned stable declaration key separately for pairing. Require checked
+   declaration, identifier, signature and optional implementation ranges,
+   explicit visibility and provenance. Compare exact component bytes or
+   versioned digests over those ranges. Keep bodies out of storage and
+   excerpts out of answers. Missing required proof blocks that operation.
+   Unsupported descriptors leave semantic details unknown.
 
-## Before editing
+[Declaration facts](../graph.blood) lack separate signature bounds.
+[Web extraction](../native/web.c) can put the entire initializer in the
+body. Require arrow parameters and return annotation through the arrow
+in signature evidence and isolate the expression or block as implementation.
+[Go extraction](../main.blood) marks visibility `go`, while the publisher
+tests for `export`. Require a versioned Unicode Lu check on package function
+names and explicit inline named export evidence for supported TS/TSX.
+Do not infer visibility from the current exported flag alone.
 
-Pin one scoped graph reader. Check identity and format, verify the stored
-manifest mode strictly by default, then check the graph token, then select
-an ID or unique exact name. Report disk drift as `STALE_INDEX`, token mismatch
-as `STALE_CONTEXT`, absence as `TARGET_NOT_FOUND` and duplicates as
-`AMBIGUOUS_TARGET` with sorted choices. No traversal on failure. An explicit
-snapshot-only read labels freshness unchecked. Explicit lists cover only
-their members. A verified scan describes one observation.
-
-Return a review list for a hypothetical body edit. Include direct references
-and public exposure separately so a caller considering a signature change
-can inspect them too. Do not simulate a new signature, resolve hypothetical
-overloads or predict a break. A known target with no observed uses returns
-success with scope, gaps and omissions.
-
-## One walk per side and seed
-
-1. Store the direction consumer → dependency. Walk **incoming bound calls**
-   breadth first from the seed at distance zero. A one-hop owner is direct.
-   Two or three hops are indirect. Never follow outgoing dependencies into
-   siblings. Module owners terminate a path. Keep callback attribution flags.
-2. At every expanded node collect bound imports, JSX, value and type uses
-   as separate terminal references where supported. Charge one hop and
-   preserve the relation. An unused import cannot turn its module into a
-   caller. Never expand a reference as a call. Keep reference and call
-   findings distinct even for the same owner.
-3. For each side and seed mark the seed visited before expansion. Visit a
-   call owner once at its shortest distance. Record self or back edges as
-   evidence without requeueing or reporting the seed as its own consumer.
-   A repeated node alone does not prove a cycle. Flag recursion only for an
-   self-edge or edge to an ancestor on the witness path. Do not enumerate all cycles.
-4. Sort seeds by encoded key. Process each breadth layer in witness order,
-   then incoming sites by relative UTF-8 path bytes, start, end, relation,
-   source and target keys. The first path in seed-outward order wins ties.
-   Keep one predecessor per visited owner. Retain site counts for each inspected owner pair
-   and a bounded sample, deduplicating by graph edge key across providers.
-   Return paths in consumer-to-seed order. Group by side, seed, finding kind
-   and owner, keeping relation and site for terminal uses. Never splice sides.
-5. Collect possible uses via matching scope, namespace, requested name and
-   module lookup alternatives. Show the failing step and sorted alternatives.
-   Missing, ambiguous and unsupported decisions stop there. A proven
-   exclusion is diagnostic only. Never traverse a spelling match or invent
-   a site for unobserved syntax. Preserve [syntax provenance](decisions/0003-evidence.md)
-   on every hop. An indirect path establishes potential exposure only.
-
-Use depth 1 by default, range 1–3, and 20 result groups by default, range
-1–100. Reject invalid values. Proposed initial request-wide ceilings are
-32 seeds, 2,000 visited states and 10,000 inspected adjacency or lookup rows,
-including duplicates, across both sides. Page ordered reads within the
-remaining allowance. Count a state per side, seed and node. Process distance
-before side (base first), seed and witness so deep walks cannot hide direct
-hits. Order results by distance, side, seed, kind (call, reference, gap),
-witness and owner. Annotate test candidates on the corresponding result.
-
-Depth defines scope. Report the unexpanded boundary separately. On work
-exhaustion return the proven prefix, affected sides, limit reason and unknown
-remaining count. Never claim an exact total from a partial scan. For output
-limits admit only complete witnesses in order, counting omitted groups when
-known. Reserve space for status and seed summaries inside the proposed
-256 KiB serialized response including any MCP text copy. Refuse if required
-metadata cannot fit. Keep current caller limits unchanged.
-
-## Git changes
-
-**Recommended sequence.** First compare two supplied immutable manifests
-in original fixtures. Later let a CLI-only, read-only local object adapter
-materialize a base from an explicit full commit ID and compare it to either
-another full commit ID or a strictly verified Discovery observation. Report
-the ordered pair and resolved tree identities or worktree manifest token.
-The latter compares final disk bytes including eligible untracked files.
-It does not isolate staged changes. Never guess a parent, merge base or
-branch. Defer index-only, merge-base and cross-checkout modes. A patch alone
-cannot supply deleted callees or the unchanged importers needed for resolution.
-
-- Require a verified repository root. Read only authorized local metadata
-  and objects. Apply the same containment, ignore and resource rules to
-  each virtual tree using its own rule files. Reject unsafe paths, duplicate
-  keys, malformed objects and exhausted decode limits. Skip symlinks and
-  submodules with aggregate coverage reasons. Never check out a tree, fetch,
-  run Git, filters, hooks, compilers or project tools. Evaluate the pinned
-  Blood Git package separately against [release research](RESEARCH.md).
-  Verify object formats, packed objects, limits, provenance and transitive
-  notices before adoption. Unsupported storage or missing history fails
-  explicitly without fallback to HEAD.
-- Build separate private scratch images under the external cache using the
-  same graph rules. Reuse an existing pinned side only on exact provenance.
-  Never replace the live index to analyze history. Recheck live inputs
-  before returning. On drift discard the pair. Release both readers and
-  clean scratch images on success or error. Fail the comparison on missing
-  sides, invalid spans, parse failure, incompatible policies or incomplete
-  scans. A bounded walk over valid images can still return partial results.
-- Compare eligible path maps by digest. Distinguish proven tree deletion
-  from leaving scope. Where exclusion prevents proof, report membership
-  uncertainty and suppress newly restricted locations and evidence. Apply
-  a common disclosure policy before presenting either side. Keep excluded
-  paths out of output. A change to effective build or resolution inputs
-  requires fresh resolution and a separate configuration reason. If the
-  profile cannot be interpreted, mark affected coverage unknown.
-- Pair only equal stable graph keys. Compare descriptor, visibility and
-  implementation independently. Use checked half-open byte extents on
-  their own side for optional hunk attribution. An insertion with an empty
-  old interval cannot erase an adjacent declaration. Component comparisons
-  take precedence over line overlap. Preserve unowned edits as file or
-  module changes. Formatting inside a body may produce a conservative hit.
-  A line shift alone changes locations, never the seed set.
-- Seed removals on base, additions on head and modified declarations on
-  both. Treat renames and moves as removal plus addition. Optionally annotate
-  a unique one-to-one identical-blob move as a hint. Duplicate blobs,
-  unstable handles and similar names cannot transfer identity or evidence.
-- Resolve all sites on each side, including untouched files. Compare
-  decisions by site key in byte-identical files with stable owners, including
-  binding chains and failed lookups. Report lost, gained and retargeted uses.
-  For a changed decision seed the affected owner on each applicable side
-  for upstream review, keeping the decision as cause and deduplicating
-  identical seeds. A module change stops at the module. In edited files
-  avoid guessing site correspondence. Compare owner-local dependency sets
-  and conservatively seed owners with changed bindings, including import
-  edits outside their bodies. Keep unmatched sites side-specific.
-- Bound pair preparation independently of query pagination using graph
-  admission limits on both inputs and finite object, inflated-byte and
-  decision-scan budgets. Freeze numeric adapter limits before Git work.
-  Abort on preparation overflow. Never compare a truncated manifest.
-
-## Public contracts and tests
-
-Classify surface changes separately from reachability. Start with Go
-package functions whose names begin with a Unicode uppercase letter and
-inline named TS/TSX exports within the supported profile. Compare visibility,
-parameter order, types, optional/rest markers, generic constraints and
-declared returns when the adapter can describe them. Keep provider and
-descriptor version. Missing descriptors, inferred returns, overload groups,
-re-exports, structural interfaces, receiver methods and dynamic dispatch
-need explicit unknowns where unsupported. Do not infer semantic equivalence
-from unchanged text. Public removal, loss of export or changed signature
-warrants external consumer review even with zero local edges. Added exports
-can alter resolution. A body-only edit still warrants behavioral review.
-No compatibility verdict follows from syntax alone.
-
-Suggest tests reached by a supported path first. Require a versioned test
-classifier with declaration evidence, for example a same-package Go
-`TestInvoice(t *testing.T)` in `invoice_test.go` with a verified testing
-import and supported profile. Identify test files by path convention alone
-as weaker review candidates, including web `*.test.tsx` files with callback
-sites. Never invent individual test names from strings. Separate changed
-tests from reachable tests and label base-only tests historical. Deduplicate
-by side and test ID or file, keeping shortest witnesses and seed links.
-Exclude unrelated same-name tests. Report unsupported runners, external
-test packages and ignored suites as coverage limitations. No execution,
-pass prediction or guarantee that suggested tests suffice.
-
-## Evidence and acceptance
-
-Include schema, side tokens, freshness, scope, coverage by language and role,
-skip counts, depth, work counters, truncation and warnings. Each finding
-needs its seed and change reason, owner, distance, relation and ordered
-witness. Each hop carries endpoint IDs, site path and digest, half-open UTF-8
-bytes, provider, rule version, evidence class and binding reason. Preserve
-CRLF and alias chains. Keep [diagnostics](DIAGNOSTICS.md) aggregate and
-separate. No source excerpts or raw errors. Distinguish incomplete extraction,
-unresolved decisions, missing external consumers and response truncation.
-
-Hand-label the opening case and these independent synthetic controls before
-implementation. Arrows below denote calls unless qualified.
-
-| Case | Expected observation |
+| Synthetic change | Required classification |
 |---|---|
-| A → B twice, A → C, B → D, C → D, D → D, D → A. B's site precedes C's by path. Query D at depths 1, 2, 3. | B and C direct, then A once via B, two A → B sites, no D result or loop. Adding A → D promotes A to direct. |
-| Change exported Fee's parameter type, then edit only its body, then make it private. | Surface warning, behavioral review, then removal and addition with old paths. An unrelated private edit emits no public warning. |
-| Move a file unchanged, then repeat with two identical destinations. | Separate side IDs throughout. Only the unique pair gets a hint. No cross-side path. |
-| Add a competing TSX sibling to a TS named import. Then remove it. | Untouched caller loses a binding to ambiguity and regains it. Explicit suffix control remains bound. Import and JSX alone yield zero calls. |
-| Base X → Y only, head Y → Z only. Query Z. | No X → Y → Z witness. A missing base aborts diff. An ignored removal leaks no path. |
-| TestInvoice → Bill → Fee plus an unrelated test and a web test file with only an import. | Depth two suggests TestInvoice with two hops. No unrelated suggestion or web execution claim. A deleted test stays historical. |
-| Prefix use.go with `//😀` and CRLF. Introduce a split code point separately. | Both sites shift eight bytes without a declaration change. Invalid span aborts preparation. |
-| Duplicate target, stale disk plus old token, then refreshed disk with old token. | Sorted choices on fresh ambiguity. Drift wins over token mismatch. No traversal on either stale read. |
-| Zero callers with unsupported dispatch, then high fan-in with limit one, then forced work exhaustion. | Explicit gap, deterministic first complete witness with known omissions on complete scan, then unknown remainder. |
-| Commit pair versus dirty disk with an eligible untracked caller. Mutate disk during comparison. | Only the live pair includes that caller. Drift discards the result. No live cache replacement. |
+| Multiline Go signature, change a parameter type, then edit only the body in a separate pair | Signature bytes change first, implementation bytes second. Explain the type only with a supported descriptor. |
+| Go Écho versus écho, exported Fee renamed fee | Public then private in each pair. Removal and addition, retain old exposure. |
+| Bodyless prototype | Checked signature, absent body, unsupported execution path. |
+| `export const f = (x: number) => x + 1`, change number to string or only 1 to 2 | Signature-only or implementation-only respectively. Never lose x. |
+| Prefix use.go with `//😀\r\n`, then separately split the emoji with a span | [32,35) and [54,58), no changed declaration or binding. Invalid span rejects the image. |
 
-Repeat with reversed enumeration, reopen and clean rebuild per side.
-Compare normalized paths, spans, reasons and omissions to independent labels.
-Test side identity and tokens separately. Record expected, returned, missed
-and unsupported consumers and tests separately for direct and indirect
-cases. Reject any invented bound hop. Apply [testing gates](TESTING.md)
-after approval and send the same frozen revision and evidence separately
-to both implementation reviewers.
+Report public removal, export loss or signature change even with zero local
+edges. Added exports can affect resolution. A body change merits behavioral
+review. A descriptor may explain parameter order, types, optional/rest
+markers, constraints and declared returns. Mark inferred returns, overloads,
+re-exports, receivers and dynamic dispatch unknown where unsupported.
+Equal text cannot prove semantic equivalence.
 
-## Delivery estimate after graph readiness
+## Ordered bounded walk
 
-One owner per file set, sequential engineering days including fixture work.
-These are planning ranges, excluding graph implementation, external review
-turnaround and new language or semantic providers.
+Use one Blood breadth queue over incoming dependencies, keyed by side,
+seed and node. Store consumer → dependency. Start every admitted seed at
+zero and mark it visited. Expand only bound calls, stopping at module
+owners and the requested depth. Keep callback attribution. Imports, JSX,
+value and type references where supported are terminal. Expand only distances 0 through depth−1. Every step including
+a gap costs one hop. At depth one include Bill calling Fee but exclude
+imports of Bill until depth two. Never enqueue terminal evidence.
+Keep them separate from calls. Excluded uses are diagnostics only.
 
-| Owner and slice | Prerequisite and exit | Days |
-|---|---|---:|
-| Query owner, internal pre-edit walk | Indexed reverse reads and verified tokens. Pass cycle, tie, stale and limit cases. | 2–3 |
-| Evidence owner, surfaces and test mapping | Checked descriptors and test classifier inputs. Pass public and test controls. | 2–3 |
-| Diff owner, immutable pair comparison | Independent images and decision enumeration. Pass deletion, move, rebinding and parity cases. | 3–5 |
-| Git adapter owner, local acquisition | Approved dependency and containment limits. Pass dirty, packed, missing and malformed object cases. | 4–7 |
-| Transport owner, approved exposure | Versioned envelope and resource gates. Verify CLI parity with any separately approved MCP surface. | 2–3 |
+Use one total order before paging. Within a priority group compare relative
+path, numeric start, numeric end, role, relation, site ID, source ID and
+target ID. Strings use unsigned UTF-8 bytes. For a failed lookup substitute
+a tagged scope, namespace, requested name and module probe key for the
+target field. Match those probes to the dependency, including relevant
+alternatives. A spelling in an unrelated module supplies no evidence.
+Require bounded ordered adjacency and lookup access with continuation
+after the full tuple. Enforce [publication uniqueness](GRAPH_READ_CONTRACT.md).
+Reject repeated published keys within one stream. The current relation
+and textual site indexes cannot supply this order. Validate bounded,
+ordered adjacency and reverse lookup capabilities on every input image
+during index validation, before traversal. If either is absent or cannot
+guarantee the required order, return `INDEX_UNAVAILABLE` (CLI exit 4,
+MCP tool error). Never substitute a raw scan, sort a limited page or
+return partial findings.
 
-Stop first at internal pre-edit evidence (4–6 days including mapping).
-The full sequence is 13–21 person-days assuming a usable local object reader.
-Re-estimate if Git admission fails. Keep diff internal until base selection,
-deletion and privacy gates pass. No comparative benchmark is part of this plan.
+1. Process distance first, then side (base before head), stable seed key,
+   kind (call, reference, gap), witness and owner. Compare whole sequences
+   of site tuples lexicographically **from seed outward**. Reverse only
+   for display. A gap ends the outward search at its failed decision.
+   Map a single pre-edit image to one side with one selected seed.
+2. For each side and seed stream calls first, then references, then
+   gaps. Within kind visit the frontier in outward witness order, each
+   parent in numeric site order. For gaps open at most two ordered streams per parent, first
+   alternatives keyed by parent ID, then probes keyed by the parent's
+   canonical (scope, namespace, name, module). Require publisher-normalized
+   keys. Unsupported mappings count as coverage gaps, never wildcard scans.
+   Load one head or EOF per stream in that order. Merge by full tuple,
+   breaking ties by stream order. Refill only the consumed head before
+   selecting again. Stop with unknown tail if a required head cannot be
+   obtained within budget. Charge each fetched head once, even on ties.
+   Fold a shared decision by site and relation, retaining its alternatives. Require ordered seeks before enabling
+   this walk. Equal-length parent prefixes in order followed by sorted
+   steps produce globally ordered witnesses within the kind.
+   First occurrence wins for every group (shortest distance then least
+   full outward path). Group calls by owner and terminals by kind, owner,
+   relation and normalized lookup key for gaps or referenced endpoint
+   for references, per seed and side. Preserve all failed-step alternatives.
+   Count distinct sites and retain the first
+   two distinct sites in full outward witness order per group, using
+   each site's earliest witness. Only call owners enter the next frontier.
+   Commit each complete group representative immediately. Until exhaustion
+   label counts as lower bounds. Samples are append-only in witness
+   order, never replaced. Mark cycle counts partial on every early stop. Stop immediately on admitting the requested number of groups,
+   before any refill or EOF probe. Report an unknown group remainder
+   even if the last group happens to consume the last physical row.
+   Advance distance only after completing all streams at this distance.
+3. Never requeue a visited owner or list the seed as a consumer. Record
+   self and ancestor edges in the seed summary, with count and first two
+   distinct proofs in outward order per seed across committed rows.
+   Include the predecessor segment proving ancestry. A cross edge to a
+   visited peer proves no recursion. Do not enumerate cycles.
+4. Charge at most 2,000 distinct call states including roots and 10,000
+   logical adjacency or lookup advances per request across sides and seeds.
+   Charge tentative states once. Cross-stream matches, lookahead and
+   cache hits count as ordinary advances. Bound each page
+   by the remaining allowance. Apply the per-image fact limits below to single-image reads too.
+   Require publisher-verified size counters before decoding. Keep logical charges independent of caching and insertion order.
+   Only an explicit logical cursor advance returning EOF closes a stream.
+   Each advance costs one work step against the same 10,000-step budget,
+   whether it yields a row or EOF. Count rows and EOF steps separately.
+   Debit before advancing. Never charge a buffered head twice. No advance
+   after a work or group stop. Short pages, physical EOF flags, cache
+   contents and incidental prefetch prove nothing. Physical batch size
+   cannot change witnesses, charges, omissions or tail status. A charged final EOF
+   on step 10,000 can prove exhaustion only if all required streams are
+   closed, all pending heads consumed and no eligible frontier remains.
+5. On interruption keep the ordered prefix, discard any incomplete row and mark cycle counts partial.
+   Retain work charges and earlier complete layers. Report the reason,
+   affected sides and seeds, and unknown remainder including untouched
+   frontiers. At the exact cap require positive end evidence to declare
+   exhaustion. Distinguish witnessed further rows from unknown tail and
+   deliberate depth boundaries. Another raw row need not imply another
+   group. Never infer an exact omission count from lookahead alone.
+
+Keep [syntax provenance](decisions/0003-evidence.md) on every bound hop.
+Carry both endpoint IDs, site ID, path, digest, span, role, relation,
+provider, rule version, evidence class and binding reason including alias
+links. A failed step carries owner, site proof, lookup key, outcome
+(missing, ambiguous or unsupported), reason and sorted alternatives.
+It has **no target ID**. Keep decision changes as seed causes apart from
+path hops and omission reasons. Never traverse a gap or join sides.
+
+| Adversarial fixture | Expected result |
+|---|---|
+| A → C precedes both A → B sites, B → D precedes C → D. Include D → D and D → A. Query D. | Depth one B then C. Two adds A once via B, counts three sites and samples both A → B sites before A → C. Three adds no owner. Record self at one and ancestor at three. Adding A → D makes A direct. |
+| Add B → C to the acyclic diamond without D's outgoing edges | B remains direct. No cycle proof from the cross edge. |
+| Missing adjacency cursor with valid reverse lookup and otherwise valid image | INDEX_UNAVAILABLE, CLI exit 4, zero traversal reads, no fallback scan or partial results. |
+| Missing reverse lookup cursor with valid adjacency and otherwise valid image | Same failure even when a direct call would fill the group limit. Repeat with each side of a pair and an unordered cursor. |
+| Reverse insert 102 incoming sites including starts 9, 100 and 109 in one path | Numeric order 9 before 100 before 109 across page boundaries. Identical first group after reopen. |
+| Reference stored before higher-priority call, limit one | Call first, unknown tail. Interrupt before first call and require no reference. |
+| One gap in the last probe stream, all other streams at EOF, depth one, limit one, physical pages 1, 17 and 10,000 | Byte-identical responses including counters, partial cycle status and unknown remainder. No EOF advance after admission. With limit two, require a charged final EOF for completion. At 9,999 prior steps the last row exhausts work with unknown tail. At 9,998 the row and EOF fit exactly. |
+| 10,000 direct callers, limit 20 | First 20 callers in witness order with incomplete counts, including under reversed insertion. |
+| Ambiguous A via B and C to D, B first in outward order | One gap via B retaining both alternatives under either insertion order. Fold 25 identical JSX uses of one endpoint into one reference group with 25 sites and two samples after exhaustion. |
+| First seed has 10,000 distinct self-call sites in the first call stream without EOF evidence, second seed has a caller | No consumer groups. First seed records 10,000 distinct self-edges with partial cycle count and first two proofs. Second seed unvisited. Repeat with 10,001 sites, reversed insertion and pages 1, 17 and 10,000. Same prefix and charges. |
+| Identical provider facts versus corrupt duplicate key | One published row and one traversal charge after folding. Corrupt stream fails INDEX_UNAVAILABLE. |
+| Same gap via both lookup heads | Two head reads before first emission at limit one, one site. With one advance left on entry and no proof about the other head, emit no gap and report unknown tail. |
+| Injected state cap of 20 with proven end versus a required 21st at limit 100, duplicate provider inputs and cached replay | First fits, next state interrupts the layer. Same logical charges on replay. |
+| Import and JSX alone, unsupported dispatch, same spelling in another module | Zero calls. Supported terminal evidence or explicit coverage gaps only. No unrelated gap. |
+
+## Selection and transport
+
+Select once for all renderers. Include schema, observations, freshness,
+scope, language and role coverage, skips, depth boundary, work counts,
+tail status, truncation, warnings and every admitted seed with its causes.
+Keep [diagnostics](DIAGNOSTICS.md) aggregate. No raw errors. Include side,
+seed, owner, kind, distance and complete ordered witness in each group.
+Limit ambiguity to the first 20 choices by name, path, numeric identifier
+start and ID, with total and omitted counts. Preserve ambiguity even if
+only one choice fits. If zero fit, return RESULT_TOO_LARGE as in Search.
+Test both boundaries. Keep checkout, side and publication separate from
+the wire ID. Pair comparisons use one token per side.
+
+Measure compact UTF-8 JSON including escaping, punctuation and final
+metadata, excluding LF. Choose the longest complete prefix within both
+group limit and 60,000 bytes. Recompute status and counts for each candidate
+prefix and independently measure the final encoding. Never skip an expensive
+earlier row. Report exact group omissions only after complete enumeration,
+otherwise a known lower bound and tail status. Oversized mandatory metadata
+or causes yield a bounded `RESULT_TOO_LARGE` error. A future MCP adapter
+must also fit the entire 262,144-byte frame including framing, request ID
+and escaped copy. Fail with a bounded framing error without reselecting.
+Validate ID size before admission to reserve error space.
+
+Require identical [CLI](CLI.md) and [MCP](MCP.md) data at 60,000 bytes.
+At 60,001 drop the last whole optional group or choice and update counts,
+or fail for mandatory overflow. Exercise 20 and 21 choices, escaped CRLF,
+emoji and long IDs. Frame size 262,144 fits, 262,145 fails. A walk stopped at one of three groups without lookahead reports an
+unknown remainder. Separately pass three fully enumerated groups to the
+transport selector with limit one and require exactly two omissions.
+
+## Test evidence
+
+The [Go file classifier](../graph.blood) marks `_test.go` conditional and
+[resolution](../graph_resolution.blood) makes conditional uses unsupported.
+Today an eligible invoice_test.go supplies a file candidate and coverage
+gap only. Hand-built edges can validate traversal separately.
+
+Require a supported versioned test profile, same-package membership,
+verified testing import, checked top-level `TestInvoice(t *testing.T)`
+declaration and bound calls before suggesting TestInvoice → Bill → Fee at
+depth two. At depth one only Bill is reached. A package p_test control
+remains unsupported. Exclude an unrelated same-name test from reached
+results. A web `*.test.tsx` import or callback gives at most file evidence
+without runner proof. Keep changed tests separate, mark base-only tests
+historical and deduplicate by side and test ID or candidate file, preserving
+shortest paths and seed links. Report ignored suites in aggregate.
+No execution or sufficiency claim.
+
+## Later comparison of supplied images
+
+Start with two complete, immutable synthetic Discovery images with verified
+bytes and manifests. Label historical inputs immutable, separate from a
+live strict observation. Pin and validate both independently before pairing.
+Require the same canonical repository, relative scope, input mode, path
+normalization, eligibility and disclosure policies, graph and component
+versions, extraction, resolver and build/test profile. Allow different
+generations, instances, file membership and digests. Reject unlike scopes,
+explicit lists or incompatible policies as `INCOMPATIBLE_SCOPE` before
+computing removals. Distinguish changed ignore file contents from a change of policy version.
+A changed supported configuration under the same policy
+requires fresh resolution and a configuration cause. Reject uninterpretable
+profiles. Never compare incomplete scans or use patch hunks as proof.
+
+For supplied pairs require immutable bounded input trees with a trusted
+in-memory membership check independent of Discovery. For each candidate
+verify eligibility under both policies (intersection) including evaluation
+of absent paths. A complete parent listing or proven missing ancestor in
+the immutable tree proves absence. Unknown or inaccessible membership
+suppresses comparison. Never persist or log hidden names. Discovery cache
+pairs alone cannot prove removal. Test missing versus ignored and unreadable.
+Require explicit absence proof for a removed file, including in the Fee
+fixture. Apply common disclosure to both sides before emitting any evidence. If
+either policy hides a path eligible on the opposite side, in either direction,
+return only aggregate scope uncertainty
+without a path, ID, witness, alternative or deletion claim. Suppress the
+entire pair including derived consumers. Reverse the pair and require
+the same suppression, including when a previously hidden file becomes visible. A missing eligible entry
+alone cannot establish physical deletion.
+
+Pair unique stable declaration keys only. Compare signature, visibility
+and implementation independently. Keep moves and renames as removal plus
+addition even for identical blobs. Unstable duplicate handles never transfer
+identity. Preserve unowned edits at module or file level. Module causes
+stop there. Use side-local spans for optional hunk attribution. An empty
+old interval cannot erase an adjacent declaration.
+
+Resolve every site on each side including unchanged files. For stable
+owners with byte-identical bodies match by body-relative start, end, role
+and relation. For unchanged whole files also allow file-relative site
+matching. Compare normalized binding chains (local alias, specifier,
+imported name, resolved module and stable target), probes, outcomes,
+reasons and alternatives. Ignore pure offset shifts in import links.
+Keep original side proofs. Lost, gained, retargeted or uncertain decisions
+seed the affected owner on each existing side. For changed bodies or
+uncertain correspondence keep unmatched sites side-specific and seed
+conservatively. Never equate dependency sets or outcome multisets.
+
+Admit removals on base, additions on head and modifications on both.
+Union all distinct causes by (side, stable seed), then sort and count before
+traversal. Use side-local disambiguation for unpaired duplicates. Reject
+more than 32 with `TOO_MANY_SEEDS`, never trim public warnings. Bound
+preparation per side by the [shared image limits](GRAPH_READ_CONTRACT.md). Charge duplicates before deduplication. Abort overflow as
+`PREPARATION_LIMIT` (CLI exit 1 or MCP tool error) without walking a partial image.
+
+### Deletion oracle
+
+Delete only fee.go from the opening pair. Require all three declaration
+seeds below at depth two. Keep file inventory changes separate. The lost
+binding cause links the base bound call at [24,27) to the head missing
+lookup for directory ".", package p, name Fee at [24,27). Send → Bill at
+[46,50) remains bound on both sides.
+
+| Side and seed | Cause | Required call groups |
+|---|---|---|
+| Base Fee | Removed public function | Bill at one, Send at two via Bill |
+| Base Bill | Previously bound Fee use lost | Send at one |
+| Head Bill | Missing Fee lookup | Send at one |
+
+Thus four call groups survive even though Send appears three times.
+No head Fee or fabricated edge. Restore fee.go and require base Bill
+(missing) and head Bill (gained) each with Send at one, plus head Fee
+(added) with Bill at one and Send at two. No cross-side witness.
+
+| Pair control | Expected result |
+|---|---|
+| Import F as x and G as y from the same module, then G as x and F as y. Keep `function Run(){ x(); y() }` unchanged. | Relative to the opening brace x at [2,3) changes F → G and y at [7,8) changes G → F. Two retarget causes per Run seed, one Run per side despite unchanged multisets. |
+| Add then remove competing TSX sibling for an extensionless named import | Untouched owner loses binding to ambiguity then regains it. Explicit suffix control remains bound. |
+| Move a file to one then two identical destinations. Base X → Y only, head Y → Z only in a separate pair | Separate removals and additions. No X → Y → Z path. |
+| 15 modified declarations plus one removal, then 16 modifications, then 16 plus one addition | 31 and 32 admitted, 33 rejected before any walk. Repeated causes add no seed. Zero changes give zero groups. |
+| Different subroots, changed policy version, absent side, truncated scan | Reject before pairing. No synthetic removal or partial comparison. |
+| Stale disk plus old token, refresh then old token, write after hashing on a live side | STALE_INDEX, STALE_CONTEXT, then STALE_INDEX discarding both sides. Include same-size writes, miss and ambiguity. |
+| Corrupt metadata, busy on second handle, publication during read | INDEX_UNAVAILABLE for corruption. Retry both together on busy, stop after four attempts. Never mix publications. |
+
+## Deferred Git acquisition
+
+The [roadmap](../ROADMAP.md) defers changes. Require separate approval and
+a release-specific [Blood reader review](RESEARCH.md) covering object
+formats, loose and packed reads, containment, transitive licenses and
+notices. Record source, version and obligations before adoption. Proposed
+per-side ceilings before allocation or inflation are 100,000 object reads,
+128 tree levels, 32 delta links, 16 MiB per decoded object, 256 MiB each
+for cumulative compressed and inflated bytes including repeated bases.
+Apply stricter Discovery and preparation limits too. Validate exact limits
+and one over for every counter before enabling acquisition.
+
+Accept explicit full local commit IDs for both sides or one base and a
+strict live Discovery head. Record commit and tree IDs or live manifest
+token. The live side includes eligible untracked files and final disk bytes.
+Capture bounded directory listings privately before taking the live image
+and verify them again before release, including absence proofs. Never log
+hidden names. On drift discard both sides with STALE_INDEX.
+No guessed parent, index-only mode, checkout, shell Git, hooks, filters,
+fetch or project execution. Verify local root and object containment.
+Reject malformed objects, unsafe paths and duplicates. Skip symlinks and
+submodules with aggregate reasons. Evaluate each tree's own rules even for
+tracked blobs. Use private external scratch images, never replace the live
+cache and clean up on every exit.
+
+Missing or unsupported history yields `HISTORY_UNAVAILABLE` without HEAD
+fallback. Policy mismatch yields `INCOMPATIBLE_SCOPE`, decode overflow
+`PREPARATION_LIMIT`, live drift `STALE_INDEX`. Require loose/packed parity,
+malformed input rejection, hidden tracked file suppression and a dirty
+untracked caller present only in the live comparison.
+
+## Review trace and remaining gates
+
+| [Review finding](CONTEXT_IMPACT_REVIEW.md) | Resolution and falsifying control |
+|---|---|
+| Shared 1, Impact witness order and scheduling | Ordered bounded walk, reversed insertion, interrupted layer, diamond and self-call flood |
+| Shared 2, declaration proof | Shared prerequisites, multiline and bodyless cases, Unicode and expression arrow |
+| Shared 3, compatible observations | Read sequence and supplied images, subroot mismatch and late drift |
+| Shared 4, parity | Selection and transport, choices and both byte boundaries |
+| Astra deletion and site identity | Deletion oracle in both directions and per-site alias swap |
+| Both reviewers on seeds and tests | Pair admission at 31/32/33 and separate test profile controls |
+| Neon history and shared contracts | Deferred acquisition, independent decode limits and disclosure checks |
+| Quality concerns about evidence, repeated work and gaps | Tagged failed steps, one queue, reproducible charges and unrelated module control |
+
+Before each approved slice hand-label original fixtures, then compare
+normalized paths, spans, reasons and omissions after reversed enumeration,
+reopen and clean rebuild. Check tokens separately. Record expected, returned,
+missed and unsupported direct and indirect consumers and tests. Reject any
+invented hop. Apply [testing gates](TESTING.md) including M1–M6. Measure
+cursor work and peak RSS per process with retained buffers and retained
+prefixes. Input limits alone cannot establish memory safety. Freeze actual
+wire fields and error reservations before exposure. The current graph lacks ordered cursors, independent signature evidence,
+verified size counters and a supported Go test profile. No runtime, resource,
+Git reader or independent quality verdict is claimed. Give Astra and Neon
+the same frozen revision and evidence independently for correctness and
+maintainability review. Close and recheck every finding, including minor
+ones. Require four unconditional PASS verdicts on the same final revision
+under the [acceptance gate](../AGENTS.md#acceptance-gate) before integration.
+
+## Revised estimates
+
+Sequential person-days including fixture work, one owner per file set.
+Count shared prerequisites only once across projects. Each row exits on
+the corresponding controls above.
+
+| Owner and slice | Days |
+|---|---:|
+| Graph owner, shared GRAPH_READ_CONTRACT.md prerequisites | 6–10 |
+| Query owner, strict pre-edit walk and bounded layer evidence | 3–5 |
+| Evidence owner, exposure and test candidate classification | 2–3 |
+| Comparison owner, supplied images, disclosure, rebinding and seed admission | 4–7 |
+| Membership owner, immutable absence checks and privacy controls | 2–4 |
+| Transport owner, encoding and parity after separate approval | 2–3 |
+| Hardening owner, M6, RSS, replay and integration fixes | 2–4 |
+| History owner, separately gated reader validation and acquisition | 5–9 |
+
+Internal pre-edit evidence totals 11–18 days including graph prerequisites,
+17–29 through supplied pairs, 19–32 with transport and 21–36 after hardening. Optional Git brings
+the total to 26–45 assuming a usable reader. Exclude shared Search reader implementation, new semantic or Go
+test resolution providers, external review turnaround and comparative
+benchmarks. Re-estimate after cursor and memory validation and reader review.
