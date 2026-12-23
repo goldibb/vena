@@ -132,6 +132,12 @@ priv fn well_formed(decl: Declaration) -> bool {
         (decl.stop <= decl.body && decl.body < decl.body_end && decl.body_end <= decl.end))
 }
 
+// Ignore the sites array instead of allocating every call and import.
+@derive(std.Json)
+priv struct FileDeclarations {
+    pkg: str, conditional: bool, declarations: Vec<Declaration>,
+}
+
 // Keep only declaration evidence for each selected file. Multiple hits
 // in the same file share one decode and constant-time lookups by start.
 priv struct DeclarationIndex {
@@ -139,8 +145,9 @@ priv struct DeclarationIndex {
 }
 
 priv fn declaration_index(mut db: bsqlite.Database, path: str) -> DeclarationIndex needs { std.sys.Fs } fails { bsqlite.Error } {
-    let facts = reuse_facts(mut db, path)?
-    facts.sites = []
+    let rows = db.query_params("SELECT facts FROM graph_files WHERE path = ?", [sql_text(path)])?
+    let data = std.json.decode<FileDeclarations>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
+    let facts = FileFacts { pkg: move data.pkg, conditional: data.conditional, declarations: move data.declarations }
     let positions: Map<u32, u64> = Map.new()
     for i in 0..facts.declarations.len() {
         let start = facts.declarations[i].start
@@ -160,7 +167,6 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         let path = text_cell(rows, i, 1)?
         let name = text_cell(rows, i, 2)?
         let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
-        if id.len() > MAX_KEY_BYTES { return Page { code: "RESULT_TOO_LARGE" } }
         if !info.digests.contains(path) || !valid_key(id) || name.is_empty() || name != decl.name || !well_formed(decl) { fail .Corrupt }
         if opts.strict && !valid_decl(sources.get_view(path) ?? fail .Corrupt, decl) { fail .Corrupt }
         if !files.contains(path) { files.insert(path.clone(), declaration_index(mut db, path)?) }
@@ -169,6 +175,14 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         let facts = index.facts
         if facts.declarations[position] != decl || declaration_key(path, facts, index.duplicate, decl) != id { fail .Corrupt }
         let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
+        if lang == "go" {
+            if decl.visibility != "go" { fail .Corrupt }
+        } else if decl.visibility != "local" && decl.visibility != "export" { fail .Corrupt }
+        if id.len() > MAX_KEY_BYTES {
+            if page.hits.is_empty() { return Page { code: "RESULT_TOO_LARGE" } }
+            page.remaining += rows.len() - i
+            break
+        }
         page.hits.push(SearchHit {
             id: "id:$id", name: move name, path: move path, language: move lang, pkg: facts.pkg.clone(),
             conditional: facts.conditional, visibility: decl.visibility.clone(), line: decl.line,

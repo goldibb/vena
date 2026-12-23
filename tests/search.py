@@ -140,6 +140,13 @@ with tempfile.TemporaryDirectory() as tmp:
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
+    # Change both stored copies, leaving strict source bytes as the independent oracle.
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',24,'$.stop',29) where name='café'")
+        con.execute("update graph_files set facts=json_set(facts,'$.declarations[0].start',24,'$.declarations[0].stop',29) where path='f.ts'")
+    con.close()
+    query("symbol", "café", error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     stamp = (root/"a.ts").stat().st_mtime_ns
     write({"a.ts": files["a.ts"].replace("save", "Save")})
     os.utime(root/"a.ts", ns=(stamp, stamp))
@@ -213,7 +220,17 @@ with tempfile.TemporaryDirectory() as tmp:
     write({"huge.ts": "function oversized"+"x"*17000+"() {}"})
     index()
     query("search", "oversized", error="RESULT_TOO_LARGE")
+    write({"small.ts": "function oversized() {}"})
+    index()
+    short = query("search", "oversized")
+    assert paths(short["results"]) == ["small.ts"] and short["nextOffset"] == short["omitted"] == 1
+    query("search", "oversized", "--offset", "1", "--snapshot", short["snapshot"], error="RESULT_TOO_LARGE")
     image = db.read_bytes()
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_symbols set id=? where name='oversized'", ("z"*33000,))
+    con.close()
+    query("search", "oversized", error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
                 "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",
                 "update graph_files set extractor='old'", "update graph_symbols set declaration='{' where name='x'"):
