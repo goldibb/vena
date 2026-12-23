@@ -298,6 +298,32 @@ def corrupt_page_boundary():
         query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
 
 
+def corrupt_facts_outside_page():
+    write({"a.ts": "function f() {}", "b.ts": "function g() {}", "c.ts": "function f() {}", "d.ts": "function f() {}"})
+    index()
+    db = next(cache.glob("*.db"))
+    first = query("search", "f", "--limit", "1")
+    page = ("--limit", "1", "--snapshot", first["snapshot"], "--offset")
+    last, = query("search", "f", *page, "2")["results"]
+    assert last["path"] == "d.ts"
+    image = db.read_bytes()
+    # A repeated fact and a forged row balance the totals and boundary ranks.
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_files set facts=json_insert(facts,'$.declarations[#]',json_extract(facts,'$.declarations[0]')) where path='a.ts'")
+        assert con.execute("update graph_symbols set name='f' where path='b.ts' and name='g'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, *page, "2", error="INDEX_UNAVAILABLE")
+    for field, value in (("line", 0), ("visibility", "bogus"), ("stop", 0), ("name", "")):
+        db.write_bytes(image)
+        with sqlite3.connect(db) as con:
+            con.execute("update graph_files set facts=json_set(facts,?,?) where path='b.ts'", (f"$.declarations[0].{field}", value))
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("search", "f", mode, *page, "2", error="INDEX_UNAVAILABLE")
+            query("symbol", "missing", mode, error="INDEX_UNAVAILABLE")
+
+
 def numeric_order():
     write({"x.ts": "function f() {}"+" "*85+"function f() {}", "z.ts": "function saveA() {}",
            "a.ts": "function saveZ() {}", "zz.ts": "function save() {}"})
@@ -316,12 +342,14 @@ def numeric_order():
     assert query("search", "f")["results"][1]["id"].endswith("@109")
     image = db.read_bytes()
     survivor, removed = query("search", "f")["results"]
-    for mutation in ("delete from graph_symbols", "update graph_symbols set kind='module'"):
+    for mutation in ("delete from graph_symbols", "update graph_symbols set kind='module'",
+                     "update graph_symbols set id=id||'0'"):
         with sqlite3.connect(db) as con:
             assert con.execute(mutation+" where id like '%@109'").rowcount == 1
         con.close()
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+            query("symbol", removed["id"], mode, error="INDEX_UNAVAILABLE")
             assert query("symbol", survivor["id"], mode)["results"] == [survivor]
         db.write_bytes(image)
 
@@ -489,7 +517,7 @@ def bidi_display():
             assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
 
 
-for scenario in (corrupt_page_boundary, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+for scenario in (corrupt_page_boundary, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:

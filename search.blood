@@ -90,13 +90,143 @@ priv struct Page {
     hits: Vec<SearchHit> = [], remaining: u64 = 0, token: str = "", code: str = "", freshness: str = "unchecked",
 }
 
-priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page, mut total: u64) -> Option<bsqlite.RowSet> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if opts.by_id {
-        let rows = db.query_params("SELECT id, path, name, declaration FROM graph_symbols WHERE kind = 'function' AND id = ? LIMIT 2", [sql_text(opts.target)])?
-        if rows.len() > 1 { fail .Corrupt }
-        if rows.is_empty() { page.code = "TARGET_NOT_FOUND"; return .None }
-        return .Some(move rows)
+@derive(std.Json)
+priv struct SearchHit {
+    id: str, name: str, kind: str = "function", language: str, path: str,
+    @std.Json(rename: "package") pkg: str,
+    conditional: bool, visibility: str, line: u32,
+    @std.Json(rename: "nameSpan") name_span: Vec<u32>,
+    @std.Json(rename: "declarationSpan") declaration_span: Vec<u32>,
+    @std.Json(rename: "bodySpan") body_span: Option<Vec<u32>>,
+}
+
+// Ignore the sites array instead of allocating every call and import.
+@derive(std.Json)
+priv struct FileDeclarations {
+    pkg: str, conditional: bool, declarations: Vec<Declaration>,
+}
+
+// One file's validated facts, addressable by the unique identifier start.
+priv struct DeclarationIndex {
+    facts: FileFacts, positions: Map<u32, u64>,
+}
+
+priv fn well_formed(path: str, decl: Declaration) -> bool {
+    let visible = if path.ends_with(".go") { decl.visibility == "go" } else { decl.visibility == "local" || decl.visibility == "export" }
+    visible && !decl.name.is_empty() && decl.line > 0 && decl.extent <= decl.start && decl.start < decl.stop && decl.stop <= decl.end &&
+        (decl.stop - decl.start).to_u64() == decl.name.len() &&
+        ((decl.body == 0 && decl.body_end == 0) ||
+        (decl.stop <= decl.body && decl.body < decl.body_end && decl.body_end <= decl.end))
+}
+
+// Validate every file the same way, also when it contributes no hit.
+// Totals and ranks are only evidence if these facts are sound.
+priv fn file_declarations(mut db: bsqlite.Database, path: str) -> DeclarationIndex needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT facts FROM graph_files WHERE path = ?", [sql_text(path)])?
+    if rows.len() != 1 { fail .Corrupt }
+    let data = std.json.decode<FileDeclarations>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
+    if path.ends_with(".go") {
+        if data.pkg.is_empty() || (conditional_go(path) && !data.conditional) { fail .Corrupt }
+    } else if !data.pkg.is_empty() || data.conditional { fail .Corrupt }
+    let facts = FileFacts { pkg: move data.pkg, conditional: data.conditional, declarations: move data.declarations }
+    let positions: Map<u32, u64> = Map.new()
+    for i in 0..facts.declarations.len() {
+        let start = facts.declarations[i].start
+        if positions.contains(start) || !well_formed(path, facts.declarations[i]) { fail .Corrupt }
+        positions.insert(start, i)
     }
+    DeclarationIndex { facts: move facts, positions: move positions }
+}
+
+priv struct SymbolRow { id: str, path: str, name: str, decl: Declaration }
+
+priv fn symbol_rows(rows: bsqlite.RowSet, info: PublicationInfo) -> Vec<SymbolRow> fails { bsqlite.Error } {
+    let out: Vec<SymbolRow> = []
+    for i in 0..rows.len() {
+        let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
+        let row = SymbolRow { id: text_cell(rows, i, 0)?, path: text_cell(rows, i, 1)?, name: text_cell(rows, i, 2)?, decl: move decl }
+        if !info.digests.contains(row.path) { fail .Corrupt }
+        out.push(move row)
+    }
+    move out
+}
+
+// Equality with the validated facts covers every field of the row.
+priv fn checked_hit(row: SymbolRow, index: DeclarationIndex, duplicate: Set<str>) -> SearchHit fails { bsqlite.Error } {
+    let decl = row.decl
+    let facts = index.facts
+    let position = index.positions.lookup(decl.start) ?? fail .Corrupt
+    if row.name != decl.name || facts.declarations[position] != decl || declaration_key(row.path, facts, duplicate, decl) != row.id { fail .Corrupt }
+    SearchHit {
+        id: "id:${row.id}", name: row.name.clone(), path: row.path.clone(), language: symbol_language(row.path), pkg: facts.pkg.clone(),
+        conditional: facts.conditional, visibility: decl.visibility.clone(), line: decl.line,
+        name_span: [decl.start, decl.stop], declaration_span: [decl.extent, decl.end],
+        body_span: if decl.body == 0 { .None } else { .Some([decl.body, decl.body_end]) },
+    }
+}
+
+// Starts are unique per file, so no two declarations tie on all three fields.
+priv fn precedes(path: str, decl: Declaration, row: SymbolRow) -> bool {
+    if decl.name != row.decl.name { return decl.name < row.decl.name }
+    if path != row.path { return path < row.path }
+    decl.start < row.decl.start
+}
+
+priv fn in_order(rows: Vec<SymbolRow>) -> bool {
+    for i in 1..rows.len() { if !precedes(rows[i - 1].path, rows[i - 1].decl, rows[i]) { return false } }
+    true
+}
+
+// Published declarations matching the query, and how many of them sort
+// before the first and last row of the page.
+@derive(Copy)
+priv struct Ranks { first: u64 = 0, last: u64 = 0, total: u64 = 0 }
+
+priv fn count_matches(mut ranks: Ranks, opts: SearchOptions, path: str, facts: FileFacts, rows: Vec<SymbolRow>) {
+    for decl in facts.declarations {
+        if opts.symbol {
+            if decl.name != opts.target { continue }
+        } else if !decl.name.starts_with(opts.target) { continue }
+        ranks.total += 1
+        if rows.is_empty() { continue }
+        if precedes(path, decl, rows[0]) { ranks.first += 1 }
+        if precedes(path, decl, rows[rows.len() - 1]) { ranks.last += 1 }
+    }
+}
+
+priv fn result_page(opts: SearchOptions, info: PublicationInfo) -> Page {
+    Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
+}
+
+// A hit needs only its own file. Before reporting a miss, make sure that no
+// published declaration owns the ID: its row may be lost or altered.
+priv fn id_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = result_page(opts, info)
+    let selected = db.query_params("SELECT id, path, name, declaration FROM graph_symbols WHERE kind = 'function' AND id = ? LIMIT 2", [sql_text(opts.target)])?
+    let rows = symbol_rows(selected, info)?
+    if rows.is_empty() {
+        for path in info.digests.keys_view() {
+            let index = file_declarations(mut db, path)?
+            let duplicate = duplicate_names(index.facts)
+            for decl in index.facts.declarations {
+                if declaration_key(path, index.facts, duplicate, decl) == opts.target { fail .Corrupt }
+            }
+        }
+        page.code = "TARGET_NOT_FOUND"
+        return move page
+    }
+    if rows.len() > 1 { fail .Corrupt }
+    let index = file_declarations(mut db, rows[0].path)?
+    page.hits.push(checked_hit(rows[0], index, duplicate_names(index.facts))?)
+    if opts.strict { checks.insert(rows[0].path.clone(), [rows[0].decl.clone()]) }
+    move page
+}
+
+// The page is exact if its rows are published declarations in strict order,
+// its first and last rows hold the requested ranks, and the totals agree.
+// This detects a corrupt sort key outside LIMIT that displaces a valid hit.
+priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = result_page(opts, info)
     let params: Vec<bsqlite.OwnedVal> = [sql_text(opts.target)]
     let predicate = if opts.symbol { "name = ?" } else {
         let upper = prefix_end(opts.target)
@@ -110,169 +240,42 @@ priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page,
     let cell = counts.cell(0, 0) ?? fail .Corrupt
     let count = cell.as_i64() ?? fail .Corrupt
     if count < 0 { fail .Corrupt }
-    total = count.to_u64()
-    if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
-    if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
-    if opts.offset >= total { return .None }
+    let total = count.to_u64()
     // Binary ordering places an exact match before its proper extensions.
     // Ask the engine to order numeric JSON starts before applying the page.
     let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
-    let rows = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
-    let available = total - opts.offset
-    if rows.len() != std.num.min(available, opts.limit) { fail .Corrupt }
+    let selected = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
+    let rows = symbol_rows(selected, info)?
+    let available = if opts.offset < total { total - opts.offset } else { 0 }
+    if rows.len() != std.num.min(available, opts.limit) || !in_order(rows) { fail .Corrupt }
     page.remaining = available - rows.len()
-    .Some(move rows)
-}
+    if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
+    if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
 
-@derive(std.Json)
-priv struct SearchHit {
-    id: str, name: str, kind: str = "function", language: str, path: str,
-    @std.Json(rename: "package") pkg: str,
-    conditional: bool, visibility: str, line: u32,
-    @std.Json(rename: "nameSpan") name_span: Vec<u32>,
-    @std.Json(rename: "declarationSpan") declaration_span: Vec<u32>,
-    @std.Json(rename: "bodySpan") body_span: Option<Vec<u32>>,
-}
-
-priv fn well_formed(decl: Declaration) -> bool {
-    decl.line > 0 && decl.extent <= decl.start && decl.start < decl.stop && decl.stop <= decl.end &&
-        (decl.stop - decl.start).to_u64() == decl.name.len() &&
-        ((decl.body == 0 && decl.body_end == 0) ||
-        (decl.stop <= decl.body && decl.body < decl.body_end && decl.body_end <= decl.end))
-}
-
-// Ignore the sites array instead of allocating every call and import.
-@derive(std.Json)
-priv struct FileDeclarations {
-    pkg: str, conditional: bool, declarations: Vec<Declaration>,
-}
-
-// Keep only declaration evidence for each selected file. Multiple hits
-// in the same file share one decode and constant-time lookups by start.
-priv struct DeclarationIndex {
-    facts: FileFacts, duplicate: Set<str>, positions: Map<u32, u64>,
-}
-
-priv fn file_declarations(mut db: bsqlite.Database, path: str) -> FileDeclarations needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query_params("SELECT facts FROM graph_files WHERE path = ?", [sql_text(path)])?
-    if rows.len() != 1 { fail .Corrupt }
-    let data = std.json.decode<FileDeclarations>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
-    if path.ends_with(".go") {
-        if data.pkg.is_empty() || (conditional_go(path) && !data.conditional) { fail .Corrupt }
-    } else if !data.pkg.is_empty() || data.conditional { fail .Corrupt }
-    move data
-}
-
-priv fn declaration_index(move data: FileDeclarations) -> DeclarationIndex fails { bsqlite.Error } {
-    let facts = FileFacts { pkg: move data.pkg, conditional: data.conditional, declarations: move data.declarations }
-    let positions: Map<u32, u64> = Map.new()
-    for i in 0..facts.declarations.len() {
-        let start = facts.declarations[i].start
-        if positions.contains(start) { fail .Corrupt }
-        positions.insert(start, i)
-    }
-    let duplicate = duplicate_names(facts)
-    DeclarationIndex { facts: move facts, duplicate: move duplicate, positions: move positions }
-}
-
-priv fn checked_hit(rows: bsqlite.RowSet, i: u64, path: str, index: DeclarationIndex, mut pending: Vec<Declaration>) -> SearchHit fails { bsqlite.Error } {
-    let id = text_cell(rows, i, 0)?
-    let name = text_cell(rows, i, 2)?
-    let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
-    if !valid_key(id) || name.is_empty() || name != decl.name || !well_formed(decl) { fail .Corrupt }
-    let position = index.positions.lookup(decl.start) ?? fail .Corrupt
-    let facts = index.facts
-    if facts.declarations[position] != decl || declaration_key(path, facts, index.duplicate, decl) != id { fail .Corrupt }
-    let lang = symbol_language(path)
-    if lang == "go" {
-        if decl.visibility != "go" { fail .Corrupt }
-    } else if decl.visibility != "local" && decl.visibility != "export" { fail .Corrupt }
-    let hit = SearchHit {
-        id: "id:$id", name: move name, path: path.clone(), language: move lang, pkg: facts.pkg.clone(),
-        conditional: facts.conditional, visibility: decl.visibility.clone(), line: decl.line,
-        name_span: [decl.start, decl.stop], declaration_span: [decl.extent, decl.end],
-        body_span: if decl.body == 0 { .None } else { .Some([decl.body, decl.body_end]) },
-    }
-    pending.push(move decl)
-    move hit
-}
-
-// A corrupt sort key outside LIMIT can displace an otherwise valid hit.
-// Check both boundary ranks and the total against the publisher's file facts.
-// Starts are unique per file, so no two valid hits tie on all three fields.
-priv struct Boundary { name: str, path: str, start: u32 }
-
-priv fn boundary(rows: bsqlite.RowSet, i: u64) -> Boundary fails { bsqlite.Error } {
-    let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
-    Boundary { name: decl.name.clone(), path: text_cell(rows, i, 1)?, start: decl.start }
-}
-
-priv fn precedes(path: str, decl: Declaration, key: Boundary) -> bool {
-    if decl.name != key.name { return decl.name < key.name }
-    if path != key.path { return path < key.path }
-    decl.start < key.start
-}
-
-priv struct Ranks { first: u64 = 0, last: u64 = 0, total: u64 = 0 }
-
-priv struct Bounds { first: Boundary, last: Boundary }
-
-priv fn count_matches(mut ranks: Ranks, opts: SearchOptions, path: str, data: FileDeclarations, bounds: Option<Bounds>) {
-    for decl in data.declarations {
-        if opts.symbol {
-            if decl.name != opts.target { continue }
-        } else if !decl.name.starts_with(opts.target) { continue }
-        ranks.total += 1
-        if bounds is .Some(keys) {
-            if precedes(path, decl, keys.first) { ranks.first += 1 }
-            if precedes(path, decl, keys.last) { ranks.last += 1 }
-        }
-    }
-}
-
-priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
-    let page = Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
-    let total: u64 = 0
-    let ranks = Ranks {}
-    let rows = page_rows(mut db, opts, mut page, mut total)? ?? {
-        if !opts.by_id {
-            for path in info.digests.keys_view() {
-                let data = file_declarations(mut db, path)?
-                count_matches(mut ranks, opts, path, data, .None)
-            }
-            if ranks.total != total { fail .Corrupt }
-        }
-        return move page
-    }
-    let bounds: Option<Bounds> = if opts.by_id { .None } else {
-        .Some(Bounds { first: boundary(rows, 0)?, last: boundary(rows, rows.len() - 1)? })
-    }
-    // Group only the bounded page. Drop each file's declaration index
-    // before decoding the next, then emit hits in their original SQL order.
+    // Group only the bounded page. Drop each file's facts before decoding
+    // the next, then emit hits in their original SQL order.
     let groups: Map<str, Vec<u64>> = Map.new()
     for i in 0..rows.len() {
-        let path = text_cell(rows, i, 1)?
-        if !info.digests.contains(path) { fail .Corrupt }
-        let indices = groups.remove(path) ?? []
+        let indices = groups.remove(rows[i].path) ?? []
         indices.push(i)
-        groups.insert(move path, move indices)
+        groups.insert(rows[i].path.clone(), move indices)
     }
+    let ranks = Ranks {}
     let hits: Map<u64, SearchHit> = Map.new()
     for path in info.digests.keys_view() {
-        if opts.by_id && !groups.contains(path) { continue }
-        let data = file_declarations(mut db, path)?
-        if !opts.by_id { count_matches(mut ranks, opts, path, data, bounds) }
-        if !groups.contains(path) { continue }
-        let index = declaration_index(move data)?
+        let index = file_declarations(mut db, path)?
+        count_matches(mut ranks, opts, path, index.facts, rows)
+        let indices = groups.get_view(path) ?? continue
+        let duplicate = duplicate_names(index.facts)
         let pending: Vec<Declaration> = []
-        let indices = groups.get_view(path) ?? fail .Corrupt
         for i in indices.view_of() {
-            hits.insert(i, checked_hit(rows, i, path, index, mut pending)?)
+            hits.insert(i, checked_hit(rows[i], index, duplicate)?)
+            pending.push(rows[i].decl.clone())
         }
         if opts.strict { checks.insert(path.clone(), move pending) }
     }
-    if !opts.by_id && (ranks.first != opts.offset || ranks.last + 1 != opts.offset + rows.len() ||
-        ranks.total != total) { fail .Corrupt }
+    if ranks.total != total { fail .Corrupt }
+    if !rows.is_empty() && (ranks.first != opts.offset || ranks.last + 1 != opts.offset + rows.len()) { fail .Corrupt }
     for i in 0..rows.len() {
         let hit = hits.remove(i) ?? fail .Corrupt
         if hit.id.len() > MAX_KEY_BYTES + 3 {
@@ -299,7 +302,8 @@ priv fn query_publication(mut db: bsqlite.Database, opts: SearchOptions, info: P
     if opts.strict && !fresh(checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
     let page = if !opts.expected.is_empty() && opts.expected != info.token {
         Page { code: "STALE_CONTEXT", token: info.token.clone() }
-    } else { collect_page(mut db, opts, info, mut checks)? }
+    } else if opts.by_id { id_page(mut db, opts, info, mut checks)? }
+    else { name_page(mut db, opts, info, mut checks)? }
     if opts.strict && !fresh(checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
     move page
 }

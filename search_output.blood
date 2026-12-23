@@ -47,10 +47,7 @@ priv fn terminal_control(c: u32) -> bool {
 }
 
 priv fn safe_text(value: str) -> str {
-    let needs_quotes = false
-    for c in value.chars() {
-        if terminal_control(c) { needs_quotes = true; break }
-    }
+    let needs_quotes = for c in value.chars() { if terminal_control(c) { break true } } else { false }
     if !needs_quotes { return value.clone() }
     // JSON handles quotes, backslashes and C0. Escape remaining controls
     // individually so adjacent ordinary Unicode stays readable.

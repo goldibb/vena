@@ -80,3 +80,19 @@ test "search discards strict misses and ambiguity on the second observation" {
         }
     }
 }
+
+priv fn order_row(name: str, path: str, start: u32) -> SymbolRow {
+    SymbolRow {
+        id: "00", path: path.clone(), name: name.clone(),
+        decl: Declaration { name: name.clone(), visibility: "local", line: 1, start: start, stop: start + 1, extent: 0, end: 200, body: 0, body_end: 0 },
+    }
+}
+
+test "search rejects repeated and reversed rows inside a page" {
+    assert in_order([]) && in_order([order_row("f", "a.ts", 9)])
+    assert in_order([order_row("f", "a.ts", 9), order_row("f", "a.ts", 109), order_row("f", "b.ts", 9), order_row("fa", "a.ts", 9)])
+    assert !in_order([order_row("f", "a.ts", 9), order_row("f", "a.ts", 9)])
+    assert !in_order([order_row("f", "a.ts", 109), order_row("f", "a.ts", 9)])
+    assert !in_order([order_row("f", "b.ts", 9), order_row("f", "a.ts", 9)])
+    assert !in_order([order_row("fa", "a.ts", 9), order_row("f", "a.ts", 9)])
+}

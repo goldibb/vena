@@ -89,7 +89,7 @@ For a follow-up, copy the graph `snapshot` and the selected ID or `nextOffset` f
 
 Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
 
-To verify result counts and page boundaries, search and exact name lookup read the declaration list of every indexed file, even in snapshot-only mode. Lookup by ID checks just the selected file’s declarations.
+To verify result counts and page boundaries, search and exact name lookup read the stored facts of every indexed file, even in snapshot-only mode. These records include call sites, so the cost grows with calls as well as declarations. Lookup by ID reads one file’s facts for a hit and every file’s before reporting a miss.
 
 Both commands check indexed content twice by default (`--strict`). Discovery also checks membership. Strict reads require regular files with one hard link on the root device. They reject symlinks and paths below a nested `.git` marker, even when explicit indexing accepted those paths. Use `--snapshot-only` for an unchecked read of the current publication. Refresh after `STALE_INDEX`, and restart without the old token after `STALE_CONTEXT`. JSON errors go to stdout except for invalid usage (exit 2). Text errors go to stderr. See the [complete contract](docs/SEARCH_SYMBOL_PLAN.md) for identity, coverage, ordering and exit codes.
 
