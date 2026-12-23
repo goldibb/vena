@@ -1,0 +1,203 @@
+namespace vena
+
+test "basename pattern matches at any level" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\n")
+    assert ignored(rules, "app.log", false)
+    assert ignored(rules, "logs/app.log", false)
+    assert ignored(rules, "a/b/c/app.log", false)
+    assert !ignored(rules, "app.txt", false)
+}
+
+test "anchored pattern matches only at base level" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "/build\n")
+    assert ignored(rules, "build", false)
+    assert !ignored(rules, "build/output.bin", false)
+    assert !ignored(rules, "src/build", false)
+    assert !ignored(rules, "a/build", false)
+}
+
+test "dir-only pattern matches directories but not files" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "temp/\n")
+    assert ignored(rules, "temp", true)
+    assert !ignored(rules, "temp", false)
+    assert !ignored(rules, "temp/file.txt", true)
+}
+
+test "last wins: later rule overrides earlier" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\n!important.log\n")
+    assert ignored(rules, "app.log", false)
+    assert !ignored(rules, "important.log", false)
+}
+
+test "nested negation re-includes after exclude" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\n!keep.log\n")
+    add_rules(mut rules, "sub", "!keep.log\n")
+    assert ignored(rules, "app.log", false)
+    assert !ignored(rules, "sub/keep.log", false)
+}
+
+test "escaped hash is not a comment" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "\\#notcomment\n")
+    assert ignored(rules, "#notcomment", false)
+}
+
+test "comment lines are ignored" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "# comment\n*.log\n")
+    assert ignored(rules, "app.log", false)
+    assert !ignored(rules, "# comment", false)
+}
+
+test "empty lines are ignored" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "\n*.log\n\n")
+    assert ignored(rules, "app.log", false)
+}
+
+test "CRLF line endings are handled" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\r\n*.tmp\r\n")
+    assert ignored(rules, "app.log", false)
+    assert ignored(rules, "app.tmp", false)
+}
+
+test "trailing spaces are trimmed unless escaped" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log   \nfile\\ \n")
+    assert ignored(rules, "app.log", false)
+    assert ignored(rules, "file ", false)
+}
+
+test "star matches any chars except slash" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "a*c\n")
+    assert ignored(rules, "abc", false)
+    assert ignored(rules, "aXYZc", false)
+    assert !ignored(rules, "a/c", false)
+}
+
+test "question mark matches exactly one char" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "a?c\n")
+    assert ignored(rules, "abc", false)
+    assert !ignored(rules, "ac", false)
+    assert !ignored(rules, "abbc", false)
+}
+
+test "character classes match ranges" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "file[0-9].txt\n")
+    assert ignored(rules, "file1.txt", false)
+    assert ignored(rules, "file5.txt", false)
+    assert !ignored(rules, "filea.txt", false)
+}
+
+test "double star matches across directories" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "**/temp\n")
+    assert ignored(rules, "temp", false)
+    assert ignored(rules, "a/temp", false)
+    assert ignored(rules, "a/b/temp", false)
+}
+
+test "double star at end matches everything inside" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "build/**\n")
+    assert !ignored(rules, "build", false)
+    assert ignored(rules, "build/file.txt", false)
+    assert ignored(rules, "build/a/b/c.txt", false)
+}
+
+test "double star in middle matches zero or more dirs" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "a/**/b\n")
+    assert ignored(rules, "a/b", false)
+    assert ignored(rules, "a/x/b", false)
+    assert ignored(rules, "a/x/y/b", false)
+}
+
+test "base directory scoping" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "sub", "*.log\n")
+    assert !ignored(rules, "app.log", false)
+    assert ignored(rules, "sub/app.log", false)
+    assert ignored(rules, "sub/deep/app.log", false)
+}
+
+test "negation within base directory" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\n")
+    add_rules(mut rules, "sub", "!keep.log\n")
+    assert ignored(rules, "app.log", false)
+    assert !ignored(rules, "sub/keep.log", false)
+    assert ignored(rules, "sub/other.log", false)
+}
+
+test "no match returns false" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\n")
+    assert !ignored(rules, "file.txt", false)
+    assert !ignored(rules, "file", false)
+}
+
+test "empty rules list returns false" {
+    let rules: Vec<IgnoreRule> = []
+    assert !ignored(rules, "anything", false)
+}
+
+test "pattern with slash in middle is anchored" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "src/generated\n")
+    assert ignored(rules, "src/generated", false)
+    assert !ignored(rules, "src/generated/file.go", false)
+    assert !ignored(rules, "other/src/generated", false)
+}
+
+test "escaped star is literal" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "file\\*.txt\n")
+    assert ignored(rules, "file*.txt", false)
+    assert !ignored(rules, "filea.txt", false)
+}
+
+test "escaped question mark is literal" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "file\\?.txt\n")
+    assert ignored(rules, "file?.txt", false)
+    assert !ignored(rules, "filea.txt", false)
+}
+
+test "negation only pattern does not ignore" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "!important.log\n")
+    assert !ignored(rules, "important.log", false)
+    assert !ignored(rules, "other.log", false)
+}
+
+test "complex gitignore combination" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "*.log\n!important.log\nbuild/\n**/temp\n")
+    assert ignored(rules, "app.log", false)
+    assert !ignored(rules, "important.log", false)
+    assert ignored(rules, "build", true)
+    assert !ignored(rules, "build/output.bin", false)
+    assert ignored(rules, "temp", false)
+    assert ignored(rules, "a/b/temp", false)
+    assert !ignored(rules, "file.txt", false)
+}
+
+test "ignore descendants but allow direct negation" {
+    let rules: Vec<IgnoreRule> = []
+    add_rules(mut rules, "", "build/**\n!build/ok.go\n")
+    assert !ignored(rules, "build", true)
+    assert !ignored(rules, "build/ok.go", false)
+    assert ignored(rules, "build/no.go", false)
+    assert match_segment("*.go", "*x.go")
+    assert !match_segment("[abc]", "[")
+}

@@ -1,0 +1,214 @@
+namespace vena
+
+priv struct IgnoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    base: str,
+    pattern: str,
+}
+
+/// Match a single path segment (no '/') against a glob pattern.
+/// Supports: * ? [abc] [a-z] and backslash escapes.
+/// Greedy algorithm with backtracking for '*', no exponential recursion.
+priv fn match_segment(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: i64 = -1
+    let star_t: i64 = -1
+    let plen = pattern.len()
+    let tlen = text.len()
+    while t < tlen {
+        if p < plen {
+            let pc = pattern.byte(p)
+            let tc = text.byte(t)
+            if pc == '?' || (pc == tc && pc != '*' && pc != '[' && pc != '\\') {
+                p += 1
+                t += 1
+                continue
+            }
+            if pc == '*' {
+                star_p = p.to_i64()
+                star_t = t.to_i64()
+                p += 1
+                continue
+            }
+            if pc == '[' {
+                let q = p + 1
+                let negate = q < plen && (pattern.byte(q) == '!' || pattern.byte(q) == '^')
+                let class_start = if negate { q + 1 } else { q }
+                let q2 = class_start
+                while q2 < plen && pattern.byte(q2) != ']' {
+                    q2 += 1
+                }
+                if q2 < plen {
+                    let matched = false
+                    let i = class_start
+                    while i < q2 {
+                        let c = pattern.byte(i)
+                        if i + 2 < q2 && pattern.byte(i + 1) == '-' {
+                            let lo = c
+                            let hi = pattern.byte(i + 2)
+                            if tc >= lo && tc <= hi {
+                                matched = true
+                            }
+                            i += 3
+                        } else {
+                            if tc == c {
+                                matched = true
+                            }
+                            i += 1
+                        }
+                    }
+                    if negate { matched = !matched }
+                    if matched {
+                        p = q2 + 1
+                        t += 1
+                        continue
+                    }
+                }
+            }
+            if pc == '\\' && p + 1 < plen && pattern.byte(p + 1) == tc {
+                p += 2
+                t += 1
+                continue
+            }
+        }
+        if star_p >= 0 {
+            p = (star_p + 1).to_u64()
+            star_t += 1
+            t = star_t.to_u64()
+            continue
+        }
+        return false
+    }
+    while p < plen && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == plen
+}
+
+/// Match a full relative path against a glob pattern.
+/// Supports '**' as a full path component matching zero or more directories.
+priv fn match_path(pattern: str, path: str) -> bool {
+    let pat_segs = pattern.split("/")
+    let path_segs = path.split("/")
+    let p: u64 = 0
+    let t: u64 = 0
+    let retry: u64 = 0
+    let consumed: u64 = 0
+    while t < path_segs.len() {
+        if p < pat_segs.len() && pat_segs[p] == "**" {
+            // A trailing /** matches descendants, never the directory itself.
+            if p + 1 == pat_segs.len() { return true }
+            p += 1
+            retry = p
+            consumed = t
+        } else if p < pat_segs.len() && match_segment(pat_segs[p], path_segs[t]) {
+            p += 1
+            t += 1
+        } else if retry > 0 {
+            consumed += 1
+            t = consumed
+            p = retry
+        } else {
+            return false
+        }
+    }
+    p == pat_segs.len()
+}
+
+/// Parse gitignore content and append rules to the list.
+/// base is the directory of the .gitignore file relative to root (empty at root).
+priv fn add_rules(mut rules: Vec<IgnoreRule>, base: str, content: str) {
+    let lines = if content.starts_with("﻿") { content[3..].lines() } else { content.lines() }
+    for line in lines {
+        let l = line
+        let l2 = if l.ends_with("\r") { l[0..l.len() - 1].clone() } else { l }
+        let l3 = trim_trailing_unescaped(l2)
+        if l3.is_empty() {
+            continue
+        }
+        if l3.starts_with("#") {
+            continue
+        }
+        let negated = l3.starts_with("!")
+        let p1 = if negated { l3[1..].clone() } else { l3 }
+        if p1.is_empty() {
+            continue
+        }
+        let dir_only = p1.ends_with("/")
+        let p2 = if dir_only { p1[0..p1.len() - 1].clone() } else { p1 }
+        if p2.is_empty() {
+            continue
+        }
+        let anchored = p2.starts_with("/") || p2.contains("/")
+        let p3 = if p2.starts_with("/") { p2[1..].clone() } else { p2 }
+        if p3.is_empty() {
+            continue
+        }
+        rules.push(IgnoreRule {
+            negated,
+            dir_only,
+            anchored,
+            base: base.clone(),
+            pattern: p3,
+        })
+    }
+}
+
+/// Trim trailing whitespace, but keep escaped spaces (backslash before space).
+priv fn trim_trailing_unescaped(s: str) -> str {
+    let end = s.len()
+    let e = end
+    while e > 0 {
+        let c = s.byte(e - 1)
+        if c == ' ' {
+            if e >= 2 && s.byte(e - 2) == '\\' {
+                break
+            }
+            e -= 1
+        } else {
+            break
+        }
+    }
+    if e == end {
+        return s.clone()
+    }
+    s[0..e].clone()
+}
+
+/// Check if a path is ignored by the given rules.
+/// Last matching rule wins. Parents are already skipped by the walker.
+priv fn ignored(rules: Vec<IgnoreRule>, path: str, directory: bool) -> bool {
+    let result = false
+    for rule in rules {
+        if rule.dir_only && !directory {
+            continue
+        }
+        let rel = if rule.base.is_empty() {
+            path
+        } else {
+            let prefix = rule.base.clone()
+            prefix.push("/")
+            if !path.starts_with(prefix) {
+                continue
+            }
+            path[prefix.len()..].clone()
+        }
+        let matched = if rule.anchored {
+            match_path(rule.pattern, rel)
+        } else {
+            let segs = rel.split("/")
+            if segs.len() > 0 {
+                match_segment(rule.pattern, segs[segs.len() - 1])
+            } else {
+                false
+            }
+        }
+        if matched {
+            result = !rule.negated
+        }
+    }
+    result
+}
