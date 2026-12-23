@@ -1,0 +1,34 @@
+# Proposed delivery plan
+
+No phase has shipped. Estimates are planning ranges in calendar weeks after approval with two active implementers, one integration owner drawn from that pair and timely independent review. They assume macOS arm64 first, prepositioned dependencies and no upstream compiler repair.
+
+| Sequential milestone | Range | Exit |
+|---|---|---|
+| Feasibility | 48 hours | [P0–P3 decision](docs/PROOF_OF_CONCEPT.md) |
+| Durable local index | 1–2 weeks | Repeatable discovery, Go facts, transactional refresh, M2/M3/M5 |
+| First useful preview | 1–2 weeks | Go search, symbol, callers and context from CLI and MCP, M1/M4 on Go |
+| Language expansion | 2–3 weeks | JS, TS, TSX imports and direct calls within documented subsets. Blood declaration and local call support. Fixture matrix per language |
+| MVP hardening | 1–2 weeks | Bounded impact, packaging, diagnostics, installation on a second clean host, all M gates |
+| Integration contingency | 1–2 weeks | Review fixes and clean rerun |
+
+These slices total 6–11 weeks before toolchain setbacks and extra acceptance work. Reserve another 4–6 weeks for native integration, correctness gaps, resource limits and review. Plan 10–17 weeks after feasibility, roughly 12–18 weeks overall with setup and handoffs. Target a Go preview in 3–5 weeks. Re-estimate after P0–P3 and the first end-to-end Go edit. A compiler blocker breaks this estimate. C# is a parser probe only. No production reliability, Windows, cross-layer detection or performance guarantee in this range.
+
+## Ownership after stable interfaces
+
+Start with two owners as in the experiment. The seven lanes are responsibilities, not concurrent staffing commitments. Expand only when serialized facts and fixtures are stable. Suggested lanes below are independent file sets. Each owns matching tests under its own subtree.
+
+| Owner | Proposed scope | Acceptance |
+|---|---|---|
+| Integration | root manifests, workspace, pipeline | P0, M5 and reproducible release |
+| Grammar | native/parser, adapters/go, adapters/blood | P1 and span parity |
+| Web | adapters/web | M1 JS/TS/TSX |
+| Resolution | resolver, graph | M1 and invalidation closure |
+| Data | native/db, storage | P2, M2/M3 |
+| Agent interface | query, cli, mcp | P3, M4 |
+| Independent QA | acceptance fixtures, replay | Rebuild oracle and failure minimization |
+
+## Beyond MVP
+
+Run separately approved task comparisons against GitNexus where licensed, Graphify, bctx and an unaided agent. Include CodeGraph if feasible. Measure index time and size, RAM, latency, impact recall and precision, tokens, elapsed task time and verified outcomes on matching revisions. Keep commercial corpora local and read-only.
+
+Prioritize the largest measured gap. Candidates include SCIP import, Git changes, Echo/OpenAPI to React/Vite, ASP.NET and Dart/Flutter clients, PostgreSQL/sqlc/Goose, Python and Rust. Later compare base and edited test results in isolated trusted environments, check generated artifacts and explicit project policies, then coordinate overlapping symbols and contracts across worktrees. Defer continuous watchers, daemon, dashboard, embeddings and broad dead-code claims until justified.
