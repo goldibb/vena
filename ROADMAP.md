@@ -23,8 +23,11 @@ Astra and Neon approved the written [Context](docs/CONTEXT_ENGINE_PLAN.md) and [
 | Context prototype | In-memory Blood selector, stages 1–2 | Preserve both reasons for repeated calls, deterministic output and exact byte limits |
 | Graph extensions | Publisher evidence and ordered cursors | Reconcile with accepted Search code, then check rebuild parity, paging and existing readers |
 | CLI and MCP design | Agent-facing requests, compact responses, errors and disclosure controls | Design review only. Preserve the current single-tool server |
+| Real repository trial | Current `main` run on public Go and React checkouts, with answers checked by hand | Reproduce each defect as a synthetic failing case. No comparison with other tools |
 
 Apply the [acceptance gate](AGENTS.md#acceptance-gate) to each final revision. Connecting the prototype to live files, exposing excerpts and implementing Impact require separate approval.
+
+Vena indexes Go, TypeScript and TSX. It cannot index its own Blood source, so using Vena to develop Vena depends on [Blood extraction](docs/BLOOD_EXTRACTION_PLAN.md), which is still a proposal.
 
 ## Original planning estimates
 
