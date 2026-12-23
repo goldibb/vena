@@ -179,8 +179,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         identity.push(std.json.encode(entry))
         let reusable = root.is_empty() || state.digests.lookup(display) == .Some(hash.clone())
         if !root.is_empty() {
-            let item: Vec<str> = [display.clone(), hash.clone(), extraction_version(display)]
-            graph_entries.push(std.json.encode(item))
+            graph_entries.push(graph_entry(display, hash))
             state.digests.insert(display.clone(), hash.clone())
         }
         if !full && reusable && previous.lookup(path) == .Some(digest.clone()) {
@@ -226,9 +225,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let _ = db.exec("DELETE FROM vena_snapshot")?
     let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
     if !root.is_empty() {
-        graph_entries.push(format.clone())
-        graph_entries.sort()
-        let manifest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(graph_entries))))
+        let manifest = graph_manifest(mut graph_entries, format)
         publish_graph(mut db, root, state, manifest)?
         let dangling = db.query("SELECT e.site FROM graph_edges e LEFT JOIN graph_symbols s ON s.id = e.source LEFT JOIN graph_symbols t ON t.id = e.target LEFT JOIN graph_sites u ON u.id = e.site WHERE s.id IS NULL OR t.id IS NULL OR u.id IS NULL LIMIT 1")?
         if !dangling.is_empty() { fail .Corrupt }

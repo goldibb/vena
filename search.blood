@@ -1,0 +1,186 @@
+namespace vena
+
+priv const MAX_KEY_BYTES: u64 = 32768
+priv const PAGE_BYTES: u64 = 60000
+
+priv struct SearchOptions {
+    target: str, symbol: bool, by_id: bool, strict: bool = true, json: bool = false,
+    expected: str = "", limit: u64 = 20, offset: u64 = 0,
+}
+
+priv fn lower_hex(s: str) -> bool {
+    for c in s.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn valid_digest(s: str) -> bool { s.len() == 64 && lower_hex(s) }
+
+priv fn decimal(s: str, maximum: u64) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for c in s.chars() { if c < 48 || c > 57 { return .None } }
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > maximum { return .None }
+    .Some(n)
+}
+
+priv fn valid_key(key: str) -> bool {
+    let parts = key.split("@")
+    if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() || parts[0].len() % 2 != 0 || !lower_hex(parts[0]) { return false }
+    if parts.len() == 1 { return true }
+    let suffix = parts[1]
+    !(suffix.len() > 1 && suffix.starts_with("0")) && decimal(suffix, 4294967295).is_some()
+}
+
+priv fn search_options(args: Vec<str>) -> Option<SearchOptions> {
+    if args.len() < 4 || args[2] != "--cache" || args[3].starts_with("--") { return .None }
+    let symbol = args[0] == "symbol"
+    let by_id = symbol && args[1].starts_with("id:")
+    let target = if by_id { args[1][3..args[1].len()].clone() } else { args[1].clone() }
+    if by_id {
+        if target.len() > MAX_KEY_BYTES || !valid_key(target) { return .None }
+    } else {
+        if target.is_empty() || target.len() > 256 || target.starts_with("--") { return .None }
+        for c in target.chars() { if c <= 32 || c == 127 { return .None } }
+    }
+    let opts = SearchOptions { target: move target, symbol: symbol, by_id: by_id }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 4
+    while i < args.len() {
+        let flag = args[i]
+        if !seen.insert(flag.clone()) { return .None }
+        i += 1
+        if flag == "--json" { opts.json = true; continue }
+        if flag == "--strict" || flag == "--snapshot-only" {
+            if !seen.insert("mode") { return .None }
+            opts.strict = flag == "--strict"
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i]
+        i += 1
+        if flag == "--snapshot" && valid_digest(value) { opts.expected = value.clone() }
+        else if !symbol && flag == "--limit" { opts.limit = decimal(value, 100) ?? return .None }
+        else if !symbol && flag == "--offset" { opts.offset = decimal(value, 2147483647) ?? return .None }
+        else { return .None }
+    }
+    if opts.limit == 0 || (opts.offset > 0 && opts.expected.is_empty()) { return .None }
+    .Some(move opts)
+}
+
+// The exclusive upper bound skips surrogate code points. A prefix made
+// entirely of maximal scalars has no finite upper bound.
+priv fn prefix_end(prefix: str) -> str {
+    let end = ""
+    let current = ""
+    for c in prefix.chars() {
+        if c < 1114111 {
+            end = current.clone()
+            end.push_scalar(if c == 55295 { 57344 } else { c + 1 })
+        }
+        current.push_scalar(c)
+    }
+    move end
+}
+
+priv struct Page {
+    hits: Vec<SearchHit> = [], remaining: u64 = 0, token: str = "", code: str = "", freshness: str = "unchecked",
+}
+
+priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page) -> bsqlite.RowSet needs { std.sys.Fs } fails { bsqlite.Error } {
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(opts.target)]
+    let predicate = if opts.by_id { "id = ?" } else if opts.symbol { "name = ?" } else {
+        let upper = prefix_end(opts.target)
+        if upper.is_empty() { "name >= ?" } else {
+            params.push(sql_text(upper))
+            "name >= ? AND name < ?"
+        }
+    }
+    let source = "FROM graph_symbols WHERE kind = 'function' AND $predicate"
+    let counts = db.query_params("SELECT count(*) $source", params.view_of())?
+    let cell = counts.cell(0, 0) ?? fail .Corrupt
+    let count = cell.as_i64() ?? fail .Corrupt
+    if count < 0 { fail .Corrupt }
+    let total = count.to_u64()
+    if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
+    if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
+    // Binary ordering places an exact match before its proper extensions.
+    // Ask the engine to order numeric JSON starts before applying the page.
+    let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
+    let rows = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
+    let available = total - std.num.min(total, opts.offset)
+    if rows.len() != std.num.min(available, opts.limit) { fail .Corrupt }
+    page.remaining = available - rows.len()
+    move rows
+}
+
+@derive(std.Json)
+priv struct SearchHit {
+    id: str, name: str, kind: str = "function", language: str, path: str,
+    @std.Json(rename: "package") pkg: str,
+    conditional: bool, visibility: str, line: u32,
+    @std.Json(rename: "nameSpan") name_span: Vec<u32>,
+    @std.Json(rename: "declarationSpan") declaration_span: Vec<u32>,
+    @std.Json(rename: "bodySpan") body_span: Option<Vec<u32>>,
+}
+
+priv fn well_formed(decl: Declaration) -> bool {
+    decl.line > 0 && decl.extent <= decl.start && decl.start < decl.stop && decl.stop <= decl.end &&
+        decl.stop - decl.start == decl.name.len().to_u32() &&
+        ((decl.body == 0 && decl.body_end == 0) ||
+        (decl.stop <= decl.body && decl.body < decl.body_end && decl.body_end <= decl.end))
+}
+
+priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, sources: Map<str, str>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
+    let rows = page_rows(mut db, opts, mut page)?
+    let files: Map<str, FileFacts> = Map.new()
+    for i in 0..rows.len() {
+        let id = text_cell(rows, i, 0)?
+        let path = text_cell(rows, i, 1)?
+        let name = text_cell(rows, i, 2)?
+        let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
+        if id.len() > MAX_KEY_BYTES { return Page { code: "RESULT_TOO_LARGE" } }
+        if !info.digests.contains(path) || !valid_key(id) || name.is_empty() || name != decl.name || !well_formed(decl) { fail .Corrupt }
+        if opts.strict && !valid_decl(sources.get_view(path) ?? fail .Corrupt, decl) { fail .Corrupt }
+        if !files.contains(path) { files.insert(path.clone(), reuse_facts(mut db, path)?) }
+        let facts = files.get_view(path) ?? fail .Corrupt
+        let key = symbol_key(path, facts, name)
+        if id != key && id != "$key@${decl.start}" { fail .Corrupt }
+        let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
+        page.hits.push(SearchHit {
+            id: "id:$id", name: move name, path: move path, language: move lang, pkg: facts.pkg.clone(),
+            conditional: facts.conditional, visibility: decl.visibility.clone(), line: decl.line,
+            name_span: [decl.start, decl.stop], declaration_span: [decl.extent, decl.end],
+            body_span: if decl.body == 0 { .None } else { .Some([decl.body, decl.body_end]) },
+        })
+    }
+    move page
+}
+
+priv fn search_once(scope: IndexScope, opts: SearchOptions) -> Page needs { std.sys.Fs, Checkout } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(scope.path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let info = read_publication(mut db, scope.root)?
+    let sources: Map<str, str> = Map.new()
+    if opts.strict { sources = observe(scope.root, info) ?? return Page { code: "STALE_INDEX" } }
+    let page = if !opts.expected.is_empty() && opts.expected != info.token {
+        Page { code: "STALE_CONTEXT", token: info.token.clone() }
+    } else { collect_page(mut db, opts, info, sources)? }
+    sources.clear()
+    if opts.strict && observe(scope.root, info).is_none() { return Page { code: "STALE_INDEX" } }
+    move page
+}
+
+priv fn search_page(scope: IndexScope, opts: SearchOptions) -> Page needs { std.sys.Fs, Checkout } {
+    for _ in 0..4 {
+        let attempt = try { search_once(scope, opts)? }
+        match attempt {
+            .Ok(page) => return move page,
+            .Err(e) => { if !(e is .Busy) { return Page { code: "INDEX_UNAVAILABLE" } } },
+        }
+    }
+    Page { code: "INDEX_BUSY" }
+}

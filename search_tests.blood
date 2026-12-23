@@ -1,0 +1,28 @@
+namespace vena
+
+priv fn budget_hit(size: u64) -> SearchHit {
+    SearchHit { id: "id:00", name: "f", language: "ts", path: std.text.repeat("a", size),
+        pkg: "", conditional: false, visibility: "local", line: 1,
+        name_span: [9, 10], declaration_span: [0, 15], body_span: .Some([13, 15]) }
+}
+
+test "search charges exact bytes including framing and never splits a hit" {
+    let probe = Page { hits: [budget_hit(0)] }
+    let room = PAGE_BYTES - fit_page(mut probe, 0).len()
+    let exact = Page { hits: [budget_hit(room)] }
+    assert fit_page(mut exact, 0).len() == PAGE_BYTES
+    let over = Page { hits: [budget_hit(room + 1)] }
+    let result = fit_page(mut over, 0)
+    assert over.code == "RESULT_TOO_LARGE" && over.hits.is_empty() && result.len() < PAGE_BYTES
+    let choices = Page { code: "AMBIGUOUS_TARGET", hits: [budget_hit(20), budget_hit(room)] }
+    let json = fit_page(mut choices, 0)
+    assert json.len() <= PAGE_BYTES && choices.hits.len() == 1 && choices.remaining == 1
+    assert choices.code == "AMBIGUOUS_TARGET" && next_offset(choices, 0) == "null"
+}
+
+test "scoped search key and literal prefix boundaries" {
+    assert valid_key("00@4294967295") && valid_key("ff@0")
+    assert !valid_key("ff@") && !valid_key("ff@0@1") && !valid_key("AB")
+    assert prefix_end("café") == "cafê"
+    assert safe_text("a\nxyz") == "\"a\\nxyz\""
+}

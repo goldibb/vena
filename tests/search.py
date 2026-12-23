@@ -1,4 +1,5 @@
 """Independent scoped graph CLI oracle. Run with python3 tests/search.py ./vena."""
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import sqlite3
@@ -65,6 +66,10 @@ with tempfile.TemporaryDirectory() as tmp:
         legacy, = con.execute("select token from vena_snapshot").fetchone()
         assert resolver == "syntax-v2" and token != legacy
         assert con.execute("select count(*) from graph_symbols where kind='function'").fetchone() == (2,)
+    con.execute("begin exclusive")
+    query("search", "save", error="INDEX_BUSY")
+    con.rollback()
+    con.close()
     page = query("search", "save", "--limit", "1")
     assert page["snapshot"] == token and paths(page["results"]) == ["a.ts"]
     assert page["omitted"] == page["nextOffset"] == 1
@@ -105,11 +110,12 @@ with tempfile.TemporaryDirectory() as tmp:
     for name in ("ave", "%", "s_", "'", "cafe\u0301", "put", "inner", "Box", "é"*128):
         assert not query("search", name)["results"]
     assert paths(query("search", "Save")["results"]) == ["g.ts"]
+    con = sqlite3.connect(db)
     module, = con.execute("select id from graph_symbols where kind='module' limit 1").fetchone()
     con.close()
     for name in ("sav", "id:00", "id:"+module):
         query("symbol", name, error="TARGET_NOT_FOUND")
-    for name in ("", "--x", "a b", "a\x7f", "é"*129, "id:", "id:aa@01", "id:ff@-1", "id:aa@4294967296", "id:AAA", "id:ab"*9000):
+    for name in (b"\xff", "", "--x", "a b", "a\x7f", "é"*129, "id:", "id:aa@01", "id:ff@-1", "id:aa@4294967296", "id:AAA", "id:"+"ab"*16385):
         run("symbol", name, "--cache", cache, "--json", status=2)
     for flags in [("--limit", x) for x in ("0", "101", "1.5")] + [
             ("--offset", "1"), ("--offset", "2147483648", *pin), ("--snapshot", "A"*64),
@@ -131,6 +137,9 @@ with tempfile.TemporaryDirectory() as tmp:
     changed = query("search", "save")["results"]
     assert changed[0]["id"] == rows[0]["id"] and changed[0]["line"] == 2
     assert changed[2]["id"].endswith("@10") and changed[3]["id"].endswith("@44")
+    write({"a.ts": "function ("})
+    index(status=1)
+    assert query("search", "save", "--snapshot-only")["results"] == changed
     write(files)
     index()
     assert query("search", "save")["snapshot"] != token
@@ -153,6 +162,20 @@ with tempfile.TemporaryDirectory() as tmp:
     assert paths(query("search", "save")["results"]) == ["zz.ts", "z.ts", "a.ts"]
     assert query("search", "f", "--limit", "1")["results"][0]["id"].endswith("@9")
     assert query("search", "f")["results"][1]["id"].endswith("@109")
+    write({"x.ts": "function f() {}"})
+    index("x.ts", "a.ts")
+    old = query("search", "f")
+    assert "@" not in old["results"][0]["id"]
+    write({"x.ts": "\nfunction f() {}"})
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refresh = pool.submit(index, "a.ts", "x.ts")
+        reads = [run("search", "f", "--cache", cache, "--snapshot-only", "--json") for _ in range(6)]
+        refresh.result()
+    new = query("search", "f")
+    assert new["snapshot"] != old["snapshot"] and new["results"][0]["line"] == 2
+    for read in reads:
+        answer = json.loads(read.stdout)
+        assert answer in [dict(p, freshness="unchecked") for p in (old, new)]
     write({f"{i:03}.ts": "function x() {}" for i in range(101)})
     index()
     page = query("search", "x")
@@ -165,6 +188,9 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     page = query("search", "large", "--limit", "100")
     assert 0 < len(page["results"]) == page["nextOffset"] == 90-page["omitted"] < 90
+    write({"huge.ts": "function oversized"+"x"*17000+"() {}"})
+    index()
+    query("search", "oversized", error="RESULT_TOO_LARGE")
     image = db.read_bytes()
     for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
                 "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",

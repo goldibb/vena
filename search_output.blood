@@ -1,0 +1,89 @@
+namespace vena
+
+priv fn next_offset(page: Page, offset: u64) -> str {
+    if !page.code.is_empty() || page.remaining == 0 { return "null" }
+    "${offset + page.hits.len()}"
+}
+
+priv fn envelope(page: Page, offset: u64, items: str) -> str {
+    let code = page.code
+    let token = if page.token.is_empty() || code == "STALE_CONTEXT" { "null" } else { std.json.encode(page.token) }
+    let error = if code.is_empty() { "null" }
+        else if code == "AMBIGUOUS_TARGET" { "{\"code\":\"$code\",\"choices\":$items}" }
+        else if code == "STALE_CONTEXT" { "{\"code\":\"$code\",\"currentSnapshot\":\"${page.token}\"}" }
+        else { "{\"code\":\"$code\"}" }
+    let results = if code.is_empty() { items.clone() } else { "[]" }
+    let freshness = if code == "STALE_INDEX" { "stale" } else { page.freshness.clone() }
+    "{\"schema\":1,\"snapshot\":$token,\"freshness\":\"$freshness\",\"coverage\":\"partial\",\"results\":$results,\"omitted\":${page.remaining},\"warnings\":[\"FUNCTIONS_ONLY\"],\"nextOffset\":${next_offset(page, offset)},\"error\":$error}"
+}
+
+// Encode each row once. Charge the exact envelope (including changing
+// decimal widths) before assembling the retained prefix for either renderer.
+priv fn fit_page(mut page: Page, offset: u64) -> str {
+    let items: Vec<str> = []
+    let size: u64 = 0
+    for hit in page.hits {
+        let item = std.json.encode(hit)
+        size += item.len()
+        items.push(move item)
+    }
+    while !items.is_empty() && envelope(page, offset, "[]").len() + size + items.len() - 1 > PAGE_BYTES {
+        if items.len() == 1 {
+            page = Page { code: "RESULT_TOO_LARGE" }
+            return envelope(page, offset, "[]")
+        }
+        let last = items.pop() ?? break
+        size -= last.len()
+        let _ = page.hits.pop() ?? break
+        page.remaining += 1
+    }
+    let joined = std.text.join(items, ",")
+    envelope(page, offset, "[$joined]")
+}
+
+priv fn safe_text(value: str) -> str {
+    for c in value.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 8232 || c == 8233 {
+            let bytes = std.bytes.Bytes.new()
+            std.json.push_str_with(mut bytes, value, std.json.PutStrOptions { escape_del: true, escape_non_ascii: true })
+            return bytes.to_str() ?? ""
+        }
+    }
+    value.clone()
+}
+
+priv fn search_text(page: Page, offset: u64) -> str {
+    let out = ""
+    if !page.code.is_empty() { out.push("${page.code}\n") }
+    if !page.token.is_empty() { out.push("snapshot=${page.token} ") }
+    let freshness = if page.code == "STALE_INDEX" { "stale" } else { page.freshness.clone() }
+    out.push("freshness=$freshness coverage=partial omitted=${page.remaining} nextOffset=${next_offset(page, offset)}\n")
+    for hit in page.hits {
+        out.push("${safe_text(hit.path)}:${hit.line} ${safe_text(hit.name)} function ${hit.id} ${std.json.encode(hit.name_span)} ${std.json.encode(hit.declaration_span)} ${std.json.encode(hit.body_span)}\n")
+    }
+    move out
+}
+
+priv fn run_search(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Checkout } {
+    // std.os.args replaces malformed sequences. Reject lossy operands before lookup.
+    for i in 1..args.len() {
+        let raw = std.os.arg_bytes(i) ?? return usage()
+        std.bytes.validate_utf8(raw.view_of()) ?? return usage()
+    }
+    let opts = search_options(args) ?? return usage()
+    let scope = index_scope(args[2], args[3]) ?? return usage()
+    let cache = std.path.parent(scope.path) ?? return usage()
+    if Checkout.external_cache(std.bytes.of_str(cache)) != 1 { return usage() }
+    let page = search_page(scope, opts)
+    let json = fit_page(mut page, opts.offset)
+    let output = if opts.json { "$json\n" } else { search_text(page, opts.offset) }
+    if opts.json || page.code.is_empty() {
+        std.sys.Stdio.write_out(std.bytes.of_str(output)) ?? return 1
+    } else {
+        std.sys.Stdio.write_err_bytes(std.bytes.of_str(output)) ?? return 1
+    }
+    if page.code.is_empty() { return 0 }
+    if page.code == "TARGET_NOT_FOUND" || page.code == "AMBIGUOUS_TARGET" { return 3 }
+    if page.code == "RESULT_TOO_LARGE" { return 1 }
+    4
+}

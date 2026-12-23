@@ -208,7 +208,7 @@ priv fn report(answer: Answer, target: str, mut data: Metrics) -> u8 needs { std
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] (FILE ... | --discover with --cache) [--explain] | vena callers NAME (--db DB | --cache DIR | FILE ...) [--explain]")
+    std.sys.Stdio.eprintln("usage: vena search QUERY --cache DIR [--limit N] [--offset N] | vena symbol TARGET --cache DIR (both accept [--json] [--strict | --snapshot-only] [--snapshot TOKEN]) | vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] (FILE ... | --discover with --cache) [--explain] | vena callers NAME (--db DB | --cache DIR | FILE ...) [--explain]")
     2
 }
 
@@ -216,6 +216,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, GoParser, WebParser, Publication, Checkout, TraceSink } {
         let args = std.os.args()
         if args.is_empty() { return usage() }
+        if args[0] == "search" || args[0] == "symbol" { return run_search(args) }
         if args[0] == "mcp" {
             if args.len() != 3 { return usage() }
             let scope = index_scope(args[1], args[2]) ?? return usage()

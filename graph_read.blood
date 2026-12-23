@@ -1,0 +1,65 @@
+namespace vena
+
+priv struct PublicationInfo {
+    token: str, automatic: bool, digests: Map<str, str> = Map.new(),
+}
+
+priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
+    let format = check_format(mut db)?
+    if !format.starts_with("vena-graph-") { fail .Unsupported }
+    let snapshot = db.query("SELECT root FROM vena_snapshot")?
+    if snapshot.len() != 1 || text_cell(snapshot, 0, 0)? != root { fail .Corrupt }
+    let meta = db.query("SELECT format, root, resolver, instance, generation, manifest, token FROM graph_meta")?
+    if meta.len() != 1 || text_cell(meta, 0, 0)? != GRAPH_FORMAT || text_cell(meta, 0, 1)? != root ||
+        text_cell(meta, 0, 2)? != GRAPH_RESOLVER { fail .Unsupported }
+    let instance = text_cell(meta, 0, 3)?
+    let cell = meta.cell(0, 4) ?? fail .Corrupt
+    let generation = cell.as_i64() ?? fail .Corrupt
+    if generation < 1 || !valid_digest(instance) { fail .Corrupt }
+    let info = PublicationInfo { token: text_cell(meta, 0, 6)?, automatic: format == "vena-graph-discovery-v1" }
+    let rows = db.query("SELECT path, digest, extractor FROM graph_files")?
+    let entries: Vec<str> = []
+    for i in 0..rows.len() {
+        let path = text_cell(rows, i, 0)?
+        let digest = text_cell(rows, i, 1)?
+        if !supported(path) || path.starts_with("/") || path.starts_with("../") || std.path.normalize(path) != path ||
+            !valid_digest(digest) || text_cell(rows, i, 2)? != extraction_version(path) { fail .Corrupt }
+        entries.push(graph_entry(path, digest))
+        info.digests.insert(move path, move digest)
+    }
+    let manifest = graph_manifest(mut entries, format)
+    if manifest != text_cell(meta, 0, 5)? || info.token != graph_token(instance, generation.to_u64(), manifest) { fail .Corrupt }
+    move info
+}
+
+// Explicit scopes need the same descriptor-relative no-follow checks as
+// discovery, but have no discovery size cutoff.
+priv fn listed_source(path: str) -> Option<str> needs { Checkout } {
+    let size: u64 = 4096
+    loop {
+        let bytes = Vec.filled(size, 0u8)
+        let n = Checkout.scan(std.bytes.of_str(path), 0, mut bytes)
+        if n == -2 && size < 1073741824 { size *= 2; continue }
+        if n < 0 { return .None }
+        bytes.truncate(n.to_u64())
+        return .Some(std.text.from_utf8(bytes) ?? return .None)
+    }
+}
+
+priv fn observe(root: str, info: PublicationInfo) -> Option<Map<str, str>> needs { std.sys.Fs, Checkout } {
+    if (std.path.resolve(".") ?? "") != root { return .None }
+    let sources: Map<str, str> = Map.new()
+    if info.automatic {
+        let scratch = Metrics {}
+        let scan = discover(mut scratch) ?? return .None
+        sources = move scan.sources
+        if sources.len() != info.digests.len() { return .None }
+    }
+    for path in info.digests.keys_view() {
+        if !info.automatic { sources.insert(path.clone(), listed_source(path) ?? return .None) }
+        let src = sources.get_view(path) ?? return .None
+        if info.digests.lookup(path) != .Some(std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))) { return .None }
+    }
+    if (std.path.resolve(".") ?? "") != root { return .None }
+    .Some(move sources)
+}
