@@ -1,11 +1,21 @@
 #include <stdlib.h>
 
-// Body is the grammar's executable node, never the variable initializer.
-static uint32_t header_end(TSNode declaration, TSNode body) {
-    if (ts_node_is_null(body)) return ts_node_end_byte(declaration);
-    TSNode last = ts_node_prev_sibling(body);
-    while (!ts_node_is_null(last) && ts_node_is_extra(last)) last = ts_node_prev_sibling(last);
-    return ts_node_is_null(last) ? 0 : ts_node_end_byte(last);
+// Body is the grammar's executable node and a direct child of callable, never
+// the variable initializer. One forward pass keeps the last non-comment child
+// before it. Sibling lookups restart at the parent, so walking back is quadratic.
+static uint32_t header_end(TSNode callable, TSNode body) {
+    if (ts_node_is_null(body)) return ts_node_end_byte(callable);
+    uint32_t end = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(callable);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (ts_node_eq(child, body)) break;
+            if (!ts_node_is_extra(child)) end = ts_node_end_byte(child);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    return end;
 }
 
 // Include skipped subtrees: even an unindexed neighbor can cross a line.

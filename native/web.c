@@ -140,8 +140,9 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
     r[WEB_BODY_START] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
     r[10] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
     r[WEB_FLAGS] = 0;
-    TSNode executable = is(n, "variable_declarator") ? field(body, "body") : body;
-    r[12] = header_end(n, executable);
+    TSNode callable = is(n, "variable_declarator") ? body : n;
+    TSNode executable = field(callable, "body");
+    r[12] = header_end(callable, executable);
     r[13] = ts_node_is_null(executable) ? 0 : ts_node_start_byte(executable);
     r[14] = exposure;
     r[15] = r[16] = 0;

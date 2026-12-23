@@ -9,9 +9,9 @@ from pathlib import Path
 binary = Path(sys.argv[1]).resolve()
 
 
-def refresh(folder, *flags, status=0):
+def refresh(folder, *flags, status=0, timeout=30):
     proc = subprocess.run([binary, "index", "--cache", folder, *flags, "--discover"],
-                          cwd=root, capture_output=True, text=True, timeout=30)
+                          cwd=root, capture_output=True, text=True, timeout=timeout)
     assert proc.returncode == status, proc
     return proc.stdout
 
@@ -92,4 +92,18 @@ with tempfile.TemporaryDirectory() as tmp:
     changed = check(1)
     assert all(json.loads(row)["tag"] != "incoming" for _, row in changed["streams"])
     assert any(json.loads(row)["tag"] == "probe" for _, row in changed["streams"])
+
+# A header scan that restarts per comment needs close to a minute here.
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp).resolve()
+    root, cache = base / "src", base / "cache"
+    root.mkdir()
+    cache.mkdir()
+    comments = "/**/" * 64000
+    (root / "f.go").write_text("package p\nfunc F()" + comments + "{}")
+    (root / "web.ts").write_text("function f()" + comments + "{}\nconst g = () =>" + comments + "1")
+    refresh(cache, timeout=10)
+    ends = {(path, d["name"]): d["signature_end"] - d["extent"]
+            for path, _, _, raw in image(cache)["files"] for d in json.loads(raw)["declarations"]}
+    assert ends == {("f.go", "F"): 8, ("web.ts", "f"): 12, ("web.ts", "g"): 9}
 print("Graph extension checks passed")
