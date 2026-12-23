@@ -127,7 +127,11 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
                 next_scope += 1
             }
             let shadow = (lexical_end.lookup(name) ?? 0) > buf[j+1]
-            let gap = if shadow { "parameter" } else if !nested || uncertain || name.contains("\\") || escaped_end > buf[j+1] { "scope" } else { "" }
+            // Ordinary functions implicitly bind arguments. Arrow functions
+            // inherit it from an enclosing scope we may not have captured.
+            let unknown = !nested || uncertain || name == "arguments" ||
+                name.contains("\\") || escaped_end > buf[j+1]
+            let gap = if shadow { "parameter" } else if unknown { "scope" } else { "" }
             graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
                 start: buf[j+1], stop: buf[j+2], line: buf[j+3], owner: if nested { owner.clone() } else { "" },
                 owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })

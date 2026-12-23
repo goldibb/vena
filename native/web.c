@@ -32,7 +32,14 @@ static bool runtime_function(TSNode n) {
 }
 
 // A skipped declaration can still shadow a value in the enclosing function.
-static bool uncertain_scope(TSNode n, bool recorded) {
+static bool uncertain_scope(TSNode n, bool recorded, const uint8_t *src) {
+    // Direct eval can introduce bindings into a non-strict function.
+    // Check identifiers so parentheses around eval cannot hide it.
+    if (is(n, "identifier")) {
+        const uint8_t *name = src + ts_node_start_byte(n);
+        size_t length = ts_node_end_byte(n) - ts_node_start_byte(n);
+        return (length == 4 && !memcmp(name, "eval", 4)) || memchr(name, '\\', length);
+    }
     if (is(n, "required_parameter") || is(n, "optional_parameter"))
         return !recorded && runtime_function(ts_node_parent(ts_node_parent(n)));
     return is(n, "with_statement") || skipped_binding(n) || is(n, "variable_declarator") || is(n, "catch_clause") ||
@@ -169,7 +176,7 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
         if (before != used && out[before] <= 2) {
             owner = out + before;
         } else if (owner) {
-            if (uncertain_scope(current, before != used)) owner[WEB_FLAGS] = WEB_UNCERTAIN;
+            if (uncertain_scope(current, before != used, src)) owner[WEB_FLAGS] = WEB_UNCERTAIN;
             if ((is(current, "arrow_function") || is(current, "function_expression")) &&
                 start != owner[WEB_BODY_START] && start >= callback_end)
                 callback_end = ts_node_end_byte(current);

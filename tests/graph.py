@@ -251,6 +251,17 @@ with tempfile.TemporaryDirectory() as tmp:
             edges = [e for e in state["edges"] if e["site"] == decision["site"]]
             assert len(edges) == (0 if shadow else 1), (shadow, path, edges)
     view.write_text(render)
+    overload.write_text("function arguments() {} function G() { arguments() }")
+    state = check()
+    decision, = calls(state, "overload.ts")
+    assert (decision["outcome"], decision["reason"]) == ("unsupported", "scope"), decision
+    assert not any(e["site"] == decision["site"] for e in state["edges"])
+    legacy = subprocess.run([binary, "callers", "arguments", "overload.ts"], cwd=root,
+                            text=True, capture_output=True, check=True)
+    assert legacy.stdout == "overload.ts:1 G\n", legacy
+    overload.write_text('function F() {} function G() { eval("var F = 1"); F() }')
+    state = check()
+    assert [d["reason"] for d in calls(state, "overload.ts")] == ["scope", "scope"]
     overload.unlink()
     for filename, expected in [("f_linux.generated.go", "unsupported"), ("f.generated.go", "bound")]:
         generated = root / "a" / filename
