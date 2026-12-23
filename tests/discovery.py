@@ -73,6 +73,9 @@ with tempfile.TemporaryDirectory() as tmp:
     for reason in ("ignored", "dependency", "repository", "secret", "unsafe", "binary", "oversized"):
         assert diag["skip_" + reason] > 0, diag
     assert run("callers", "Target", "--cache", cache).stdout == "a/use.go:2 Use\n"
+    query = run("callers", "Target", "--cache", cache, "--explain")
+    counters = json.loads(query.stderr.splitlines()[-1])
+    assert counters["candidates"] == 3 and counters["excluded"] == 2, counters
     proc, timer, send, call = start_client(binary, cache, "--cache", root)
     try:
         send("initialize", 1, {"protocolVersion": "2025-11-25"})
@@ -99,6 +102,26 @@ with tempfile.TemporaryDirectory() as tmp:
         names.remove("web/ok.ts")
         compare(names, "parsed=0 reused=5 removed=1")
         previous = facts(cache)
+        # A failed scan must not publish a partial replacement.
+        unreadable = root / "a/api.go"
+        if os.getuid() != 0:
+            unreadable.chmod(0)
+            try:
+                failure = run("index", "--cache", cache, "--discover", "--explain", status=1)
+                assert json.loads(failure.stderr.splitlines()[-1])["outcome"] == "DISCOVERY_FAILED"
+                assert call("Target")["error"] == "STALE_INDEX"
+                assert facts(cache) == previous
+            finally:
+                unreadable.chmod(0o600)
+        (root / "a").rename(root / "vendor/saved")
+        (root / "a").symlink_to(base)
+        assert call("Target")["error"] == "STALE_INDEX"
+        (root / "a").unlink()
+        (root / "vendor/saved").rename(root / "a")
+        (root / "a/.gitignore").symlink_to(base / "outside.go")
+        run("index", "--cache", cache, "--discover", status=1)
+        assert facts(cache) == previous
+        (root / "a/.gitignore").unlink()
         put("broken.go", "invalid")
         run("index", "--cache", cache, "--discover", status=1)
         assert facts(cache) == previous
@@ -111,6 +134,9 @@ with tempfile.TemporaryDirectory() as tmp:
         close_client(proc, timer)
     run("index", "--db", "bad.db", "--discover", status=2)
     assert not (root / "bad.db").exists()
+    run("index", "--cache", root, "--discover", status=2)
+    run("index", "--cache", cache, "--discover", "a/api.go", status=2)
+    assert list(trace.glob("*.jsonl"))
     for path in trace.glob("*.jsonl"):
         for word in ("Target", "secrets.tsx", "api.go", str(root)):
             assert word not in path.read_text()

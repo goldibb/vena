@@ -11,7 +11,7 @@
 Vena is a local code intelligence tool for developers and AI agents, written in [Blood](https://blood-lang.org/). It parses Go, TypeScript and TSX with Tree-sitter and returns file paths, line numbers and enclosing functions. Once built, it runs offline without an LLM, API key or background service.
 
 > [!NOTE]
-> **Experimental · macOS on Apple Silicon.** You supply the files to analyze. Results are syntax-based candidates. An empty result doesn't prove a function is unused.
+> **Experimental · macOS on Apple Silicon.** Choose a checkout or supply individual files. Results are syntax-based candidates. An empty result doesn't prove a function is unused.
 
 ## Quick start
 
@@ -63,7 +63,9 @@ cache="$(mktemp -d)"
 ./vena callers CreateProject --cache "$cache"
 ```
 
-Refresh with the **complete file list**. Vena reuses unchanged parser results and removes omitted files. Readers can use the previous index while a writer prepares the next one. Each refresh currently copies the database. See [concurrent reads and recovery](docs/CONCURRENCY_PROBE.md).
+To discover Go, TypeScript and TSX files from the current directory, run `./vena index --cache "$cache" --discover --explain`. Repeat it to refresh. Read the [discovery policy and limits](docs/DISCOVERY.md) before scanning a checkout.
+
+In explicit mode, refresh with the **complete file list**. Vena reuses unchanged parser results and removes omitted files. Readers can use the previous index while a writer prepares the next one. Each refresh currently copies the database. See [concurrent reads and recovery](docs/CONCURRENCY_PROBE.md).
 
 ## Connect an agent
 
@@ -77,11 +79,11 @@ An MCP client can now call the read-only tool **`vena_callers`** with `{"target"
 
 | Response | What to do |
 | --- | --- |
-| `STALE_INDEX` | Check the worktree and refresh the index with the full file list. |
+| `STALE_INDEX` | Check the worktree and repeat the indexing command. |
 | `STALE_CONTEXT` | The index changed. Query again without the old token and review the new results. |
 | `INDEX_BUSY` | Retry after the competing operation finishes. |
 
-MCP checks the contents of indexed files on every call. Cached CLI queries skip that check. Neither discovers new files automatically. See the [MCP protocol and limits](docs/MCP.md).
+MCP checks the contents of indexed files on every call. Cached CLI queries skip that check. For a discovery snapshot, MCP also checks for new eligible files. See the [MCP protocol and limits](docs/MCP.md).
 
 ## Development
 
@@ -110,6 +112,7 @@ python3 tests/regressions.py ./vena
 python3 tests/publish.py
 python3 tests/worktree.py ./vena
 python3 tests/concurrency.py ./vena
+python3 tests/discovery.py ./vena
 ```
 
 </details>

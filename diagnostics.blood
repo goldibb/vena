@@ -25,6 +25,14 @@ priv struct Metrics {
     unresolved_import: u64 = 0,
     unsupported_import: u64 = 0,
     excluded: u64 = 0,
+    skip_repository: u64 = 0,
+    skip_secret: u64 = 0,
+    skip_unsafe: u64 = 0,
+    skip_dependency: u64 = 0,
+    skip_ignored: u64 = 0,
+    skip_oversized: u64 = 0,
+    skip_binary: u64 = 0,
+    skip_unsupported: u64 = 0,
 }
 
 priv struct Diagnostic {

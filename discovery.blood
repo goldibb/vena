@@ -1,0 +1,103 @@
+namespace vena
+
+priv extern service Checkout {
+    fn external_cache(path: [u8]) -> i32 = "vena_external_cache"
+    fn scan(path: [u8], listing: i32, mut out: [u8]) -> i32 = "vena_scan"
+}
+
+priv struct Manifest {
+    sources: Map<str, str>,
+    bytes: u64 = 0,
+}
+
+priv fn scan_bytes(path: str, listing: i32, mut bytes: Vec<u8>) -> i32 needs { Checkout } {
+    let size: u64 = 4096
+    loop {
+        bytes = Vec.filled(size, 0u8)
+        let n = Checkout.scan(std.bytes.of_str(path), listing, mut bytes)
+        if n >= 0 { bytes.truncate(n.to_u64()) }
+        if n != -2 || size == 1048576 { return n }
+        size *= 2
+    }
+}
+
+priv fn sensitive(name: str) -> bool {
+    name.starts_with(".env") || name == ".ssh" || name == ".aws" || name == ".gnupg" ||
+        name.contains("secret") || name.contains("credential") || name.starts_with("id_rsa") ||
+        name.starts_with("id_ed25519") || name.starts_with("id_ecdsa") ||
+        name.starts_with("password.") || name.starts_with("token.") || name.starts_with("apikey.") ||
+        name.contains("privatekey") || name.contains("private_key") || name.contains("private-key")
+}
+
+priv fn walk(base: str, depth: u64, mut rules: Vec<IgnoreRule>, mut manifest: Manifest, mut data: Metrics) -> bool needs { Checkout } {
+    if depth > 128 { return false }
+    let bytes: Vec<u8> = []
+    let n = scan_bytes(base, 1, mut bytes)
+    if n == -3 {
+        data.skip_repository += 1
+        return true
+    }
+    if n < 0 { return false }
+    let zero = std.text.from_utf8([0u8]) ?? return false
+    let listing = std.text.from_utf8(bytes) ?? return false
+    let entries = listing.split(zero)
+    entries.sort()
+    let prefix = if base.is_empty() { "" } else { "$base/" }
+    let inherited = rules.len()
+    if entries.contains("x.gitignore") || entries.contains("d.gitignore") { return false }
+    if entries.contains("f.gitignore") {
+        if scan_bytes("${prefix}.gitignore", 0, mut bytes) < 0 { return false }
+        let content = std.text.from_utf8(bytes) ?? return false
+        if content.contains(zero) { return false }
+        add_rules(mut rules, base, content)
+    }
+    for entry in entries {
+        if entry.is_empty() { continue }
+        let name = entry[1..entry.len()].clone()
+        let lower = std.text.lower(name)
+        let path = "$prefix$name"
+        let directory = entry.starts_with("d")
+        if lower == ".git" {
+            data.skip_repository += 1
+        } else if sensitive(lower) {
+            data.skip_secret += 1
+        } else if entry.starts_with("x") {
+            data.skip_unsafe += 1
+        } else if directory && (lower == "vendor" || lower == "node_modules" || lower == ".pnpm" || lower == ".yarn") {
+            data.skip_dependency += 1
+        } else if ignored(rules, path, directory) {
+            data.skip_ignored += 1
+        } else if directory {
+            if !walk(path, depth + 1, mut rules, mut manifest, mut data) { return false }
+        } else if supported(name) {
+            let count = scan_bytes(path, 0, mut bytes)
+            if count == -2 {
+                data.skip_oversized += 1
+                continue
+            }
+            if count < 0 { return false }
+            let source = std.text.from_utf8(bytes) ?? {
+                data.skip_binary += 1
+                continue
+            }
+            if source.contains(zero) {
+                data.skip_binary += 1
+                continue
+            }
+            manifest.bytes += source.len()
+            if manifest.bytes > 67108864 { return false }
+            manifest.sources.insert(move path, move source)
+        } else {
+            data.skip_unsupported += 1
+        }
+    }
+    rules.truncate(inherited)
+    true
+}
+
+priv fn discover(mut data: Metrics) -> Option<Manifest> needs { Checkout } {
+    let rules: Vec<IgnoreRule> = []
+    let manifest = Manifest { sources: Map.new() }
+    if !walk("", 0, mut rules, mut manifest, mut data) { return .None }
+    .Some(move manifest)
+}

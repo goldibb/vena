@@ -254,3 +254,20 @@ done:
     }
     return (int32_t)result;
 }
+
+// Apply the same physical ancestor check to the trusted external cache.
+// No ownership or trace-specific permission requirements apply here.
+int32_t vena_external_cache(const uint8_t *dir, size_t len) {
+    if (!dir || !len || len == SIZE_MAX || dir[0] != '/' || memchr(dir, 0, len)) return 0;
+    char *path = malloc(len + 1);
+    if (!path) return 0;
+    memcpy(path, dir, len);
+    path[len] = 0;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    free(path);
+    if (fd < 0) return 0;
+    struct stat st;
+    int result = !fstat(fd, &st) && outside_checkout(fd, st);
+    close(fd);
+    return result;
+}

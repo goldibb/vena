@@ -5,10 +5,10 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Clock]
     deps: [Dep { name: "jsonrpc", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
     ffi: .Some { value: Ffi {
-        symbols: ["vena_go_nodes", "vena_web_nodes", "vena_trace", "vena_begin", "vena_finish"]
+        symbols: ["vena_scan", "vena_external_cache", "vena_go_nodes", "vena_web_nodes", "vena_trace", "vena_begin", "vena_finish"]
         common: Link {
             c_sources: [
-                "native/trace.c", "native/go.c", "native/web.c", "native/publish.c",
+                "native/discovery.c", "native/trace.c", "native/go.c", "native/web.c", "native/publish.c",
                 ".native/tree-sitter/lib/src/lib.c", ".native/tree-sitter-go/src/parser.c",
                 ".native/tree-sitter-typescript/typescript/src/parser.c",
                 ".native/tree-sitter-typescript/typescript/src/scanner.c",
