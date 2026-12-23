@@ -203,6 +203,11 @@ with tempfile.TemporaryDirectory() as tmp:
     decision, = calls(check(), "view.tsx")
     assert (decision["outcome"], decision["reason"]) == ("unsupported", "prototype")
     view.write_text(render)
+    for later, expected in [("", "bound"), (", F = () => {}", "unsupported")]:
+        overload.write_text("function F() {} function G(cb = () => F()" + later + ") { cb() }")
+        state = check()
+        callback, = [s for s in state["sites"] if s["path"] == "overload.ts" and json.loads(s["evidence"])["callback"]]
+        assert [d["outcome"] for d in calls(state, "overload.ts") if d["site"] == callback["id"]] == [expected]
     overload.unlink()
     (root / "a/f_linux.go").write_text("package p\nfunc F() {}")
     assert [d["reason"] for d in calls(check(), "a/g.go")] == ["build", "build"]
@@ -212,6 +217,9 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "a/f_linux.go").unlink()
     (root / "a/f.go").write_text('package p\nimport "C"\nfunc F() {}')
     assert [d["reason"] for d in calls(check(), "a/g.go")] == ["build", "build"]
+    for header, expected in [("//+build linux", "unsupported"), ("//go:build linux", "unsupported"), ("", "bound")]:
+        (root / "a/f.go").write_text(header + "\n\npackage p\n" + ("" if header else 'const label = "//go:build"\n') + "func F() {}")
+        assert [d["outcome"] for d in calls(check(), "a/g.go")] == [expected, expected]
     previous = check()["meta"][0]
     with sqlite3.connect(db_path) as db:
         db.execute("update graph_meta set resolver='old'")

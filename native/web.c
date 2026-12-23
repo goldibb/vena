@@ -101,7 +101,7 @@ static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
     r[6] = ts_node_is_null(source) ? 0 : ts_node_start_byte(source) + 1;
     r[7] = ts_node_is_null(source) ? 0 : ts_node_end_byte(source) - 1;
     TSNode body = is(n, "variable_declarator") ? field(n, "value") : field(n, "body");
-    r[8] = ts_node_start_byte(n);
+    r[8] = ts_node_start_byte(scope);
     r[9] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
     r[10] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
     r[11] = 0;

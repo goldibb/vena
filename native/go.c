@@ -3,6 +3,12 @@
 
 extern const TSLanguage *tree_sitter_go(void);
 
+static bool directive(const uint8_t *p, const uint8_t *end, const char *word) {
+    size_t n = strlen(word);
+    return (size_t)(end - p) >= n && !memcmp(p, word, n) &&
+           (p + n == end || p[n] == ' ' || p[n] == '\t' || p[n] == '\r');
+}
+
 // Graph extension after the five probe fields: node start, body range, scope flags.
 // A declaration anywhere in the function can make lexical lookup uncertain.
 // Mark the owner even if the use appears first.
@@ -23,6 +29,7 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     size_t pos = 0;
     uint32_t *owner = NULL;
+    bool build_constraint = false;
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *type = ts_node_type(node);
@@ -35,6 +42,16 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
             owner[8] = 1;
         TSNode name = {0};
         uint32_t kind = 0;
+        if (!pos && !strcmp(type, "comment")) {
+            const uint8_t *p = src + ts_node_start_byte(node);
+            const uint8_t *end = src + ts_node_end_byte(node);
+            if (end - p >= 2 && !memcmp(p, "//", 2)) {
+                p += 2;
+                if (directive(p, end, "go:build")) build_constraint = true;
+                while (p < end && (*p == ' ' || *p == '\t')) ++p;
+                if (directive(p, end, "+build")) build_constraint = true;
+            }
+        }
         if (pos && !strcmp(type, "import_spec")) {
             // An unprofiled cgo import conditions declarations as well as uses.
             TSNode path = ts_node_child_by_field_name(node, "path", 4);
@@ -95,7 +112,7 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
             out[pos++] = ts_node_start_byte(node);
             out[pos++] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
             out[pos++] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
-            out[pos++] = 0;
+            out[pos++] = kind == 1 && build_constraint ? 2 : 0;
         }
         if (!strcmp(type, "func_literal") || !strcmp(type, "method_declaration")) {
             // Skip nested owners outside this probe's scope.

@@ -73,7 +73,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                     return false
                 }
                 graph.facts.pkg = name.clone()
-                graph.facts.conditional = buf[8] >= 2 || conditional_go(path, src)
+                graph.facts.conditional = buf[8] >= 2 || conditional_go(path)
                 graph.package_name = move name
             },
             2 => {

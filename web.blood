@@ -41,6 +41,11 @@ priv fn resolve_module(path: str, spec: str, files: Set<str>) -> Option<str> {
     if files.contains(ts) { .Some(move ts) } else { .Some(move tsx) }
 }
 
+@derive(std.Eq, std.Ord)
+priv struct ParameterScope {
+    start: u32, stop: u32, spelling: str,
+}
+
 /// Collect bindings before uses so imports may follow their call sites.
 priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { WebParser } {
     let path = file.key
@@ -52,9 +57,15 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     }
     let size = count.to_u64() / WEB_WIDTH
     let imports: Map<str, Binding> = Map.new()
+    let scopes: Vec<ParameterScope> = []
     for i in 0..size {
         let j = i * WEB_WIDTH
-        if buf[j] >= 4 && buf[j] <= 6 { continue }
+        if buf[j] == 6 {
+            scopes.push(ParameterScope { start: buf[j+8], stop: buf[j+4],
+                spelling: web_span(src, buf[j+1], buf[j+2]) ?? return false })
+            continue
+        }
+        if buf[j] == 4 || buf[j] == 5 { continue }
         let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
         if buf[j] == 3 || buf[j] == 7 {
             let spec = web_span(src, buf[j+6], buf[j+7]) ?? continue
@@ -76,6 +87,11 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })
         }
     }
+    // Graph lookup sees the entire parameter scope, including later
+    // parameters in default expressions. Keep legacy probe order separate.
+    scopes.sort()
+    let next_scope: u64 = 0
+    let lexical_end: Map<str, u32> = Map.new()
     let shadow_end: Map<str, u32> = Map.new()
     let owner = ""
     let end: u64 = 0
@@ -98,12 +114,19 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
         } else if kind == 4 || kind == 5 {
             if kind == 5 && name.byte(0) >= 97 && name.byte(0) <= 122 { continue }
             let nested = buf[j+1].to_u64() < end
-            let shadow = (shadow_end.lookup(name) ?? 0) > buf[j+1]
+            while next_scope < scopes.len() && scopes[next_scope].start <= buf[j+1] {
+                let scope = scopes[next_scope]
+                if (lexical_end.lookup(scope.spelling) ?? 0) < scope.stop {
+                    lexical_end.insert(scope.spelling.clone(), scope.stop)
+                }
+                next_scope += 1
+            }
+            let shadow = (lexical_end.lookup(name) ?? 0) > buf[j+1]
             let gap = if shadow { "parameter" } else if !nested || uncertain { "scope" } else { "" }
             graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
                 start: buf[j+1], stop: buf[j+2], line: buf[j+3], owner: if nested { owner.clone() } else { "" },
                 owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })
-            if !nested || shadow { continue }
+            if !nested || (shadow_end.lookup(name) ?? 0) > buf[j+1] { continue }
             let line = buf[j+3]
             let hit = Location { display: file.display.clone(), line, owner: owner.clone() }
             if imports.get_view(name) is .Some(binding) {

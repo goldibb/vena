@@ -42,8 +42,7 @@ priv fn declare(mut facts: FileFacts, src: str, move decl: Declaration) -> bool 
     true
 }
 
-priv fn conditional_go(path: str, src: str) -> bool {
-    if src.contains("//go:build") || src.contains("// +build") { return true }
+priv fn conditional_go(path: str) -> bool {
     let parts = path.split("/")
     let name = parts[parts.len()-1]
     if name.starts_with("_") || name.starts_with(".") { return true }
