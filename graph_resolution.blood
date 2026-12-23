@@ -95,7 +95,7 @@ priv fn resolve_use(symbols: Symbols, imports: Map<str, Decision>, path: str, fa
             if binding.reason == "type" { return choose_symbol(symbols, key, false) }
             return Decision { outcome: "unsupported", reason: "scope", probes: [move key] }
         }
-        binding.probes.push(move key)
+        if !binding.probes.contains(key) { binding.probes.push(move key) }
         return move binding
     }
     choose_symbol(symbols, key, false)

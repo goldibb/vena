@@ -1,6 +1,9 @@
 namespace vena
 
 priv const GO_WIDTH: u64 = 9
+priv const GO_FLAGS: u64 = 8
+priv const GO_DOT_IMPORT: u32 = 1
+priv const GO_CONDITIONAL: u32 = 2
 priv const GO_RECORDS: u64 = 13107
 
 priv extern service GoParser {
@@ -50,7 +53,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
     let path = file.key
     let buf = Vec.filled(GO_RECORDS * GO_WIDTH, 0u32)
     let count = GoParser.nodes(std.bytes.of_str(src), mut buf)
-    if count < 9 || count % 9 != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
+    if count < 0 || count.to_u64() < GO_WIDTH || count.to_u64() % GO_WIDTH != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
         return false
     }
     let imported: Set<str> = Set.new()
@@ -73,7 +76,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                     return false
                 }
                 graph.facts.pkg = name.clone()
-                graph.facts.conditional = buf[8] >= 2 || conditional_go(path)
+                graph.facts.conditional = (buf[GO_FLAGS] & GO_CONDITIONAL) != 0 || conditional_go(path)
                 graph.package_name = move name
             },
             2 => {
@@ -83,7 +86,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                     extent: buf[offset+5], end: buf[offset+4], body: buf[offset+6], body_end: buf[offset+7]
                 }) { return false }
                 owner_start = buf[offset+1]
-                uncertain = buf[offset+8] != 0 || buf[8] != 0
+                uncertain = buf[offset+GO_FLAGS] != 0 || (buf[GO_FLAGS] & GO_DOT_IMPORT) != 0
                 parameters = Set.new()
                 owner = move name
                 end = buf[offset + 4].to_u64()

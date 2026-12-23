@@ -52,7 +52,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     let buf = Vec.filled(WEB_RECORDS * WEB_WIDTH, 0u32)
     let tsx: u32 = if path.ends_with(".tsx") { 1 } else { 0 }
     let count = WebParser.nodes(tsx, std.bytes.of_str(src), mut buf)
-    if count < 0 || count % 12 != 0 || count.to_u64() > buf.len() {
+    if count < 0 || count.to_u64() % WEB_WIDTH != 0 || count.to_u64() > buf.len() {
         return false
     }
     let size = count.to_u64() / WEB_WIDTH
@@ -60,6 +60,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     let scopes: Vec<ParameterScope> = []
     for i in 0..size {
         let j = i * WEB_WIDTH
+        if buf[j] == 0 || buf[j] > 9 { return false }
         if buf[j] == 6 {
             scopes.push(ParameterScope { start: buf[j+8], stop: buf[j+4],
                 spelling: web_span(src, buf[j+1], buf[j+2]) ?? return false })

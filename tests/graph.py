@@ -158,6 +158,10 @@ with tempfile.TemporaryDirectory() as tmp:
     for spec, outcome in [('"fmt"', "bound"), ('F "fmt"', "unsupported"), ('. "fmt"', "unsupported")]:
         g.write_text(f'package p\nimport {spec}\nfunc G() {{ F() }}')
         assert [d["outcome"] for d in calls(check(), "a/g.go")] == [outcome]
+    for spec, reason in [('"C"', "build"), ('"example.com/F"', "scope"), ('. "fmt"', "scope")]:
+        g.write_text(f'package p\nimport {spec}\nfunc G() {{ F() }}')
+        decision, = calls(check(), "a/g.go")
+        assert (decision["outcome"], decision["reason"]) == ("unsupported", reason)
     g.write_text("\n" + plain)
     after = check(parsed=1)
     assert sorted(s["start_byte"] for s in after["sites"]) == [22, 27]
@@ -189,8 +193,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls(check(), "view.tsx")[0]["outcome"] == "bound"
     view.write_text(type_binding + render)
     assert sorted(e["relation"] for e in check()["edges"]) == ["import", "jsx", "module", "module"]
+    view.write_text(render + "; " + type_binding)
+    assert sorted(e["relation"] for e in check()["edges"]) == ["import", "jsx", "module", "module"]
     view.write_text('import { Card as C } from "./card"; ' + render)
-    assert [e["relation"] for e in check()["edges"]] == ["module", "module"]
+    duplicate = check()
+    assert [e["relation"] for e in duplicate["edges"]] == ["module", "module"]
+    assert [(d["outcome"], d["reason"]) for d in duplicate["decisions"] if d["path"] == "view.tsx" and d["relation"] != "module"] == [
+        ("unsupported", "duplicate-import")] * 3
     overload = root / "overload.ts"
     overload.write_text("function F(x: number): void; function F(x: any) {} function G(){F(1)}")
     decision, = calls(check(), "overload.ts")

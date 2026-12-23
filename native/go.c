@@ -9,6 +9,8 @@ static bool directive(const uint8_t *p, const uint8_t *end, const char *word) {
            (p + n == end || p[n] == ' ' || p[n] == '\t' || p[n] == '\r');
 }
 
+enum { GO_DOT_IMPORT = 1, GO_CONDITIONAL = 2 };
+
 // Graph extension after the five probe fields: node start, body range, scope flags.
 // A declaration anywhere in the function can make lexical lookup uncertain.
 // Mark the owner even if the use appears first.
@@ -60,14 +62,14 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
                 name = path;
                 kind = 6;
             } else if (!strcmp(ts_node_type(name), "dot")) {
-                out[8] |= 1;
+                out[8] |= GO_DOT_IMPORT;
             } else {
                 kind = 5;
             }
             if (!ts_node_is_null(path)) {
                 const uint8_t *lit = src + ts_node_start_byte(path);
                 size_t n = ts_node_end_byte(path) - ts_node_start_byte(path);
-                if ((n == 3 && lit[1] == 'C') || memchr(lit, 92, n)) out[8] |= 2;
+                if ((n == 3 && lit[1] == 'C') || memchr(lit, 92, n)) out[8] |= GO_CONDITIONAL;
             }
         } else if (!strcmp(type, "package_clause")) {
             uint32_t child_count = ts_node_named_child_count(node);
@@ -112,7 +114,7 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
             out[pos++] = ts_node_start_byte(node);
             out[pos++] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
             out[pos++] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
-            out[pos++] = kind == 1 && build_constraint ? 2 : 0;
+            out[pos++] = kind == 1 && build_constraint ? GO_CONDITIONAL : 0;
         }
         if (!strcmp(type, "func_literal") || !strcmp(type, "method_declaration")) {
             // Skip nested owners outside this probe's scope.
