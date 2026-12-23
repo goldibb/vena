@@ -19,8 +19,8 @@ in path order. Set `id` to the second choice’s ID and `token` to the returned 
 At `1e944441435498dc9deda26e50fda7d799ffdae3`, [dispatch](../main.blood)
 rejects both commands with usage (2) by inspection. No execution is claimed.
 
-Design only. The graph is under review. Recheck the assumptions below against
-its accepted revision before implementation and obtain scope approval.
+Approved for scoped CLI implementation against graph revision `86d990c`.
+Verify each assumption with executable acceptance cases before relying on it.
 This slice adds no MCP tools, indexing mode, parser, dependency or graph traversal.
 
 ## Inputs available at the pinned revision
@@ -28,7 +28,7 @@ This slice adds no MCP tools, indexing mode, parser, dependency or graph travers
 | Source | Contract and consequence |
 |---|---|
 | [Scope](../scopes.blood) and [refresh](../storage.blood) | Canonical cwd selects the database under an external cache. Only scoped explicit and discovery indexes publish a graph. Manual databases and direct file scans cannot supply these results. |
-| [Graph storage](../graph_storage.blood) | Require one graph_meta row with format `vena-graph-v1`, resolver `syntax-v1`, matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format (`vena-graph-explicit-v1` or `vena-graph-discovery-v1`). graph_files holds relative path, digest, extractor and JSON facts. |
+| [Graph storage](../graph_storage.blood) | Require one graph_meta row with format `vena-graph-v1`, resolver `syntax-v2` at integrated graph revision `86d990c` per the [read contract](GRAPH_READ_CONTRACT.md), matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format (`vena-graph-explicit-v1` or `vena-graph-discovery-v1`). graph_files holds relative path, digest, extractor and JSON facts. |
 | [Symbols](../graph_storage.blood) and [declarations](../graph.blood) | graph_symbols has primary key id, path, name, kind and JSON declaration. Exclude synthetic module rows with empty names and empty payloads before decoding. Use function rows directly. Joining edges would lose unreferenced declarations and multiply popular ones. |
 | [Go extraction](../main.blood), [web extraction](../web.blood) and [web scanner](../native/web.c) | Syntax evidence includes Go functions, TS/TSX top-level functions, signatures and supported variable declarators with arrow or function values. Visibility is the stored label (`go`, `local`, `export`). It does not establish accessibility. Read Go package and conditional flag from FileFacts. |
 | [Existing reader](../storage.blood) and [MCP](MCP.md) | Callers reads vena_snapshot.token and legacy tables. Its content token can recur on reversion. Graph publication hashes instance, generation, manifest and resolver into graph_meta.token. Use only this graph token for these two commands. Never accept a callers token as an alternative. |

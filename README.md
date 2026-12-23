@@ -13,6 +13,8 @@ Vena is a local code intelligence tool for developers and AI agents, written in 
 > [!NOTE]
 > **Experimental · macOS on Apple Silicon.** Choose a checkout or supply individual files. Results are syntax-based candidates. An empty result doesn't prove a function is unused.
 
+Scoped indexes now persist an internal syntax graph. Search and symbol lookup are [planned](docs/SEARCH_SYMBOL_PLAN.md). The [Blood parser experiment](experiments/blood-parser/README.md) runs separately.
+
 ## Quick start
 
 From the checkout root, with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Git and Clang installed, fetch the [pinned dependencies](native/README.md) and build the CLI.
@@ -113,6 +115,7 @@ python3 tests/publish.py
 python3 tests/worktree.py ./vena
 python3 tests/concurrency.py ./vena
 python3 tests/discovery.py ./vena
+python3 tests/graph.py ./vena
 ```
 
 </details>
