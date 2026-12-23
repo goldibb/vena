@@ -175,7 +175,7 @@ Conflicts fail as unavailable. Seek strictly after the last tuple within
 the pinned image. Fetch at most 100 unique reasons per direction plus
 one existence probe, joining evidence only for inspected reasons.
 Never sort a limited page. Without bounded ordered access fail closed
-with `RESULT_TOO_LARGE`. Retaining excerpt ranking would require a
+with `INDEX_UNAVAILABLE`. Retaining excerpt ranking would require a
 different global index including module line keys.
 
 Drain tiers in order. A deterministic reader work stop between complete
@@ -353,10 +353,8 @@ acceptance cases. Letters identify independent synthetic oracles.
 
 | Finding and case | Stimulus and required outcome |
 |---|---|
-| N · preparation | At the shared limits allow traversal. At 64 MiB plus one encoded fact byte require PREPARATION_LIMIT, CLI exit 1 or MCP tool error, zero cursor advances and no excerpts. |
-| M · lexical boundaries | Place a call before a multiline comment opening or across a TS template or Go raw string boundary. If the full owner cannot fit, omit the unsafe line. Repeat with a sibling declaration on the same line and a safe isolated line as positive control. |
 | A · opening and provenance | At 4000, understand returns full F then G then H. Callers returns F signature then G then H, dependencies F signature then H then G. G has both sites in numeric order. H is justified by [21,22). Reverse insertion, duplicate provider facts and reopen without changing bytes. Add H → F and F → F. Expect one hop, two directional reasons for the self-site and no repeated source. |
-| B · shared 1, global cursor | Insert 102 outgoing synthetic sites in reverse, one path, starts 9, 10, …, 110, with earliest callee declaration at the 102nd site (start 110). Expect inspected starts 9 through 108, witness 109, no site 110 or lower tier. Repeat incoming with module lines, ties and fallback. Require identical prefixes at different batch sizes. Missing bounded access fails closed. |
+| B · shared 1, global cursor | Insert 102 outgoing synthetic sites in reverse, one path, starts 9, 10, …, 110, with earliest callee declaration at the 102nd site (start 110). Expect inspected starts 9 through 108, witness 109, no site 110 or lower tier. Repeat incoming with module lines, ties and fallback. Require identical prefixes at different batch sizes. Missing bounded access returns INDEX_UNAVAILABLE (CLI exit 4) without a raw scan. |
 | C · Astra tail | Test each direction first. At 100 rows plus EOF expect complete. At 101 expect observed_more and 100 inspected. Stop just after row 100 of exactly 100 without probing and require unknown. Stop before row one and require zero inspected neighbors with unknown remainder. Both work stops truncate. A completed empty direction permits the next tier. |
 | D · shared 2, checked signatures | With LF, `func Ż(\n x int,\n) int { return x }` has signature [0,22) and exported name. Lowercase ż is local. `function f(x: number): void;` gives [0,28) without body. `export const f = (x: number) => x + 1;` gives [13,31), including parameters and arrow. Use standalone declaration buffers. Reject a split Ż, a range ending inside the name, a missing schema and a signature consuming the expression. Explicit unsupported signature gives no_span when required. |
 | E · shared 3, freshness | Same-size edit with restored mtime, new eligible file, ignore removal, symlink swap or unreadable subtree with an old token gives STALE_INDEX. After refresh the old token gives STALE_CONTEXT. Persist a write after hashing through release, including a miss and ambiguity. Require STALE_INDEX and zero released evidence. Corrupt metadata or wrong root gives INDEX_UNAVAILABLE. |
@@ -367,24 +365,26 @@ acceptance cases. Letters identify independent synthetic oracles.
 | J · codec and quality | Quote and backslash each cost two bytes, ESC six, CRLF four, literal emoji four. Check JSON round trip and inert terminal display including C1 and bidi. Stub T of 0, 118 and 140 gives undefined relative error, 9.32% and 7.86%. Force body fallback and skip an oversized caller before a fitting caller. Many reasons sharing one range must preserve exact size without rescanning unchanged text. |
 | K · shared 4, selection and errors | 21 small matches yield 20 choices and one omitted. Force only one to fit and require ambiguity with 20 omitted. Test oversized first choice and mandatory metadata. At 60,000 data bytes accept, at 60,001 shorten optional choices or fail for mandatory data. Independently test framed sizes 262,144 and 262,145 with escaped copies and string IDs. Use injected framing overhead if needed. Expect success then bounded error, never a smaller MCP selection. |
 | L · gaps and parity | Shadowed Go calls add no neighbors. TS named alias binds once, extensionless sibling causes ambiguity on refresh. JSX, imports and type uses yield no direct call. Unrelated same-name gaps in another module leave target counts unchanged. Distinguish an indexed leaf from a miss. For every success require included plus omitted equals inspected, and identical CLI and decoded MCP data when authorized. Preserve single-tool regressions. |
+| M · lexical boundaries | Place a call before a multiline comment opening or across a TS template or Go raw string boundary. If the full owner cannot fit, omit the unsafe line. Repeat with a sibling declaration on the same line and a safe isolated line as positive control. |
+| N · preparation | At the shared limits allow traversal. At 64 MiB plus one encoded fact byte require PREPARATION_LIMIT, CLI exit 1 or MCP tool error, zero cursor advances and no excerpts. |
 
 Apply [testing gates](TESTING.md) M1–M3 to graph prerequisites, M4–M5 to
 the selector and transports and M6 separately after approval. Compare
 incremental refresh with a clean rebuild, normalizing only instance-specific
 handles and tokens. Test token expiry separately. Supply the same frozen
 revision and evidence independently to Astra and Neon for correctness and
-code quality before integration.
+code quality. Close and recheck every finding under the [acceptance gate](../AGENTS.md#acceptance-gate) before integration.
 
 ## Estimates and unresolved decisions
 
 | Stage after approval | Owner and dependency | Person-days |
 |---|---|---|
-| 1 · contract | Graph adapter owner labels A–F and freezes cursor, spans and lifetime with synthetic records | 2–3 |
-| 2 · prototype | Blood selector owner implements in-memory selection, G–J and omission invariants against stage 1 | 3–5 |
+| 1 · contract | Graph adapter owner labels A–F and M, then freezes cursor, spans and lifetime with synthetic records | 2–3 |
+| 2 · prototype | Blood selector owner implements in-memory selection, G–J, M and omission invariants against stage 1 | 3–5 |
 | 3 · graph prerequisites | Publisher owner adds the shared GRAPH_READ_CONTRACT.md prerequisites after stage 1 | 6–10 |
-| 4 · strict local preview | Workspace and CLI owner connects stages 2 and 3 to the shared reader and exercises E–F, K–L | 3–5 |
-| 5 · opt-in transport | MCP owner adds separately authorized schema, launch controls and K–L parity after stage 4 | 2–3 |
-| 6 · hardening | Test owner exercises resource limits, isolation, replay and review fixes | 2–4 |
+| 4 · strict local preview | Workspace and CLI owner connects stages 2 and 3 to the shared reader and exercises E–F and K–N | 3–5 |
+| 5 · opt-in transport | MCP owner adds separately authorized schema, launch controls and K–L and N parity after stage 4 | 2–3 |
+| 6 · hardening | Test owner exercises N, resource limits, isolation, replay and review fixes | 2–4 |
 
 Allow 5–8 person-days for the synthetic prototype, 12–20 through
 hardening with ready graph primitives or 18–30 including stage 3 once.

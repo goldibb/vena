@@ -155,7 +155,8 @@ limited page cannot repair it.
    whether it yields a row or EOF. Count rows and EOF steps separately.
    Debit before advancing. Never charge a buffered head twice. No advance
    after a work or group stop. Short pages, physical EOF flags, cache
-   contents and incidental prefetch prove nothing. A charged final EOF
+   contents and incidental prefetch prove nothing. Physical batch size
+   cannot change witnesses, charges, omissions or tail status. A charged final EOF
    on step 10,000 can prove exhaustion only if all required streams are
    closed, all pending heads consumed and no eligible frontier remains.
 5. On interruption keep the ordered prefix, discard any incomplete row and mark cycle counts partial.
@@ -180,12 +181,12 @@ path hops and omission reasons. Never traverse a gap or join sides.
 | Add B → C to the acyclic diamond without D's outgoing edges | B remains direct. No cycle proof from the cross edge. |
 | Reverse insert 102 incoming sites including starts 9, 100 and 109 in one path | Numeric order 9 before 100 before 109 across page boundaries. Identical first group after reopen. |
 | Reference stored before higher-priority call, limit one | Call first, unknown tail. Interrupt before first call and require no reference. |
-| One final group in the last required stream at limit one, physical pages 1, 17 and 10,000 | Byte-identical responses including counters, partial cycle status and unknown remainder. No EOF advance after admission. With limit two, require a charged final EOF for completion. At 9,999 prior steps the last row exhausts work with unknown tail. At 9,998 the row and EOF fit exactly. |
+| One gap in the last probe stream, all other streams at EOF, depth one, limit one, physical pages 1, 17 and 10,000 | Byte-identical responses including counters, partial cycle status and unknown remainder. No EOF advance after admission. With limit two, require a charged final EOF for completion. At 9,999 prior steps the last row exhausts work with unknown tail. At 9,998 the row and EOF fit exactly. |
 | 10,000 direct callers, limit 20 | First 20 callers in witness order with incomplete counts, including under reversed insertion. |
 | Ambiguous A via B and C to D, B first in outward order | One gap via B retaining both alternatives under either insertion order. Fold 25 identical JSX uses of one endpoint into one reference group with 25 sites and two samples after exhaustion. |
-| First seed has 10,000 distinct self-call sites without EOF evidence, second seed has a caller | No consumer groups. First seed records 10,000 distinct self-edges with partial cycle count and first two proofs. Second seed unvisited. Repeat with 10,001 sites, reversed insertion and pages 1, 17 and 10,000. Same prefix and charges. |
+| First seed has 10,000 distinct self-call sites in the first call stream without EOF evidence, second seed has a caller | No consumer groups. First seed records 10,000 distinct self-edges with partial cycle count and first two proofs. Second seed unvisited. Repeat with 10,001 sites, reversed insertion and pages 1, 17 and 10,000. Same prefix and charges. |
 | Identical provider facts versus corrupt duplicate key | One published row and one traversal charge after folding. Corrupt stream fails INDEX_UNAVAILABLE. |
-| Same gap via both lookup heads | Two charges, one site. With one row of budget left on entry and no proof about the other head, emit no gap and report unknown tail. |
+| Same gap via both lookup heads | Two head reads before first emission at limit one, one site. With one advance left on entry and no proof about the other head, emit no gap and report unknown tail. |
 | Injected state cap of 20 with proven end versus a required 21st at limit 100, duplicate provider inputs and cached replay | First fits, next state interrupts the layer. Same logical charges on replay. |
 | Import and JSX alone, unsupported dispatch, same spelling in another module | Zero calls. Supported terminal evidence or explicit coverage gaps only. No unrelated gap. |
 
@@ -378,7 +379,9 @@ wire fields and error reservations before exposure. The current graph lacks orde
 verified size counters and a supported Go test profile. No runtime, resource,
 Git reader or independent quality verdict is claimed. Give Astra and Neon
 the same frozen revision and evidence independently for correctness and
-maintainability review and recheck blockers before integration.
+maintainability review. Close and recheck every finding, including minor
+ones. Require four unconditional PASS verdicts on the same final revision
+under the [acceptance gate](../AGENTS.md#acceptance-gate) before integration.
 
 ## Revised estimates
 
