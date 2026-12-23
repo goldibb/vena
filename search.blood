@@ -204,19 +204,13 @@ priv fn exact_count(declarations: Vec<Declaration>, name: str) -> u64 {
     count
 }
 
-// The v1 publisher writes compact JSON. Only declarations have a "name"
-// field. Use the encoded key/value to find candidate files, then count
-// decoded declarations, including signatures omitted from vena_defs.
-// Also decode files without the expected array marker so a missing/null
-// inventory cannot look like zero matches. This scans stored bytes once
-// per name query. An indexed independent count needs a new graph format.
-priv fn verify_name(mut db: bsqlite.Database, name: str, total: u64, selected: Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let needle = "\"name\":${std.json.encode(name)}"
-    let paths = db.query_params("SELECT path FROM graph_files WHERE facts IS NULL OR instr(facts, ?) = 0 OR instr(facts, ?) > 0",
-        [sql_text("\"declarations\":["), sql_text(needle)])?
+// v1 has no independent name index covering signatures. Validate each
+// file's declaration array once, skipping sites and retaining only counts
+// for files already decoded on the page. A textual filter could hide
+// truncated JSON or a differently escaped name.
+priv fn verify_name(mut db: bsqlite.Database, info: PublicationInfo, name: str, total: u64, selected: Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
     let count: u64 = 0
-    for i in 0..paths.len() {
-        let path = text_cell(paths, i, 0)?
+    for path in info.digests.keys_view() {
         if selected.lookup(path) is .Some(n) { count += n }
         else {
             let data = file_declarations(mut db, path)?
@@ -232,7 +226,7 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
     let by_name = opts.symbol && !opts.by_id
     let selected: Map<str, u64> = Map.new()
     let rows = page_rows(mut db, opts, mut page)? ?? {
-        if by_name { verify_name(mut db, opts.target, 0, selected)? }
+        if by_name { verify_name(mut db, info, opts.target, 0, selected)? }
         return move page
     }
     // Group only the bounded page. Drop each file's declaration index
@@ -256,7 +250,7 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         }
         if opts.strict { checks.insert(path.clone(), move pending) }
     }
-    if by_name { verify_name(mut db, opts.target, rows.len() + page.remaining, selected)? }
+    if by_name { verify_name(mut db, info, opts.target, rows.len() + page.remaining, selected)? }
     for i in 0..rows.len() {
         let hit = hits.remove(i) ?? fail .Corrupt
         if hit.id.len() > MAX_KEY_BYTES + 3 {
@@ -274,12 +268,17 @@ priv fn search_once(scope: IndexScope, opts: SearchOptions) -> Page needs { std.
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
     let info = read_publication(mut db, scope.root)?
+    query_publication(mut db, opts, info) { checks => observe(scope.root, info, checks)? }?
+}
+
+priv fn query_publication(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo,
+    fresh: |Map<str, Vec<Declaration>>| -> bool fails E) -> Page needs { std.sys.Fs } fails { bsqlite.Error, E } {
     let checks: Map<str, Vec<Declaration>> = Map.new()
-    if opts.strict && !observe(scope.root, info, checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
+    if opts.strict && !fresh(checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
     let page = if !opts.expected.is_empty() && opts.expected != info.token {
         Page { code: "STALE_CONTEXT", token: info.token.clone() }
     } else { collect_page(mut db, opts, info, mut checks)? }
-    if opts.strict && !observe(scope.root, info, checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
+    if opts.strict && !fresh(checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
     move page
 }
 

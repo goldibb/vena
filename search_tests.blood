@@ -42,3 +42,41 @@ test "search distinguishes engine limits from corruption and internal errors" {
     assert prefix_end(max) == ""
     assert prefix_end("a$max") == "b"
 }
+
+test "search discards strict misses and ambiguity on the second observation" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        graph_schema(mut db)?
+        let info = PublicationInfo { token: "test", automatic: false }
+        let symbols = Symbols {}
+        let original = "function f() {}"
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(original)))
+        for path in ["a.ts", "b.ts"] {
+            let facts = FileFacts { declarations: [Declaration {
+                name: "f", visibility: "local", line: 1, start: 9, stop: 10,
+                extent: 0, end: 15, body: 13, body_end: 15,
+            }] }
+            info.digests.insert(path.clone(), digest.clone())
+            let _ = db.exec_params("INSERT INTO graph_files VALUES (?, ?, ?, ?)", [
+                sql_text(path), sql_text(digest), sql_text(extraction_version(path)), sql_text(std.json.encode(facts))])?
+            add_symbols(mut db, mut symbols, path, facts)?
+        }
+        for name in ["missing", "f"] {
+            let opts = SearchOptions { target: name.clone(), symbol: true, by_id: false }
+            let stable = query_publication(mut db, opts, info) { _checks => true }?
+            assert stable.code == (if name == "f" { "AMBIGUOUS_TARGET" } else { "TARGET_NOT_FOUND" })
+            let source = original.clone()
+            let observations: u64 = 0
+            let page = query_publication(mut db, opts, info) { checks =>
+                observations += 1
+                if observations == 2 && name == "f" { assert checks.len() == 2 }
+                let current = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source)))
+                source = "function g() {}"
+                current == digest
+            }?
+            assert observations == 2 && page.code == "STALE_INDEX"
+            assert page.token.is_empty() && page.hits.is_empty() && page.freshness == "stale"
+        }
+    }
+}

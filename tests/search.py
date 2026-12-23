@@ -228,7 +228,7 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     assert paths(query("symbol", "helper")["results"]) == ["helper.ts"]
     image = db.read_bytes()
-    for broken in (None, "{}", '{"pkg":"","conditional":false,"declarations":null}',
+    for broken in ('{"pkg":"","conditional":false,"declarations":[', None, "{}", '{"pkg":"","conditional":false,"declarations":null}',
                    '{"pkg":"","conditional":false,"declarations":{}}'):
         with sqlite3.connect(db) as con:
             assert con.execute("update graph_files set facts=? where path='empty.ts'", (broken,)).rowcount == 1
@@ -237,6 +237,11 @@ with tempfile.TemporaryDirectory() as tmp:
             query("symbol", "helper", mode, error="INDEX_UNAVAILABLE")
             query("symbol", "missing", mode, error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
+    index("helper.ts")
+    with (root/"helper.ts").open("wb") as stream:
+        stream.truncate((1 << 30) + 1)
+    query("symbol", "helper", error="STALE_INDEX")
+    (root/"helper.ts").unlink()
     write({"link.ts": "function linked() {}"})
     os.link(root/"link.ts", root/"alias.ts")
     index("link.ts")

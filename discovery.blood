@@ -19,7 +19,14 @@ priv fn scan_bytes(path: str, listing: i32, limit: u64, mut bytes: Vec<u8>) -> i
         let n = Checkout.scan(std.bytes.of_str(path), listing, mut bytes)
         if n >= 0 { bytes.truncate(n.to_u64()) }
         if n != -2 || size >= limit { return n }
-        size = std.num.min(limit, size * 2)
+        if listing == 0 {
+            // read_regular reports its no-follow stat in the first four bytes.
+            let needed = std.bytes.load_u32_le(bytes.view_of(), 0).to_u64()
+            if needed > limit { return -2 }
+            // A second resize means the file grew during this observation.
+            if size != 4096 || needed <= size { return -1 }
+            size = needed
+        } else { size = std.num.min(limit, size * 2) }
     }
 }
 
