@@ -66,11 +66,7 @@ def paths(rows):
     return [r["path"] for r in rows]
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    base = Path(tmp).resolve()
-    root, cache = base / "root", base / "cache"
-    root.mkdir()
-    cache.mkdir()
+def lookup_and_refresh():
     files = {"a.ts": "export function save() {}", "b.tsx": "function save() {}"}
     write(files)
     index()
@@ -161,33 +157,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert b"b.tsx:1 save function id:" in run("search", "save", "--cache", cache).stdout
     index()
     query("search", "save", *pin)
-    # Valid JSON and syntactically valid IDs can still contradict FileFacts.
-    image = db.read_bytes()
-    for sql in (
-        "update graph_symbols set declaration=json_set(declaration,'$.line',999) where name='save' and path='a.ts'",
-        "update graph_symbols set declaration=json_set(declaration,'$.visibility','invalid') where name='save' and path='a.ts'",
-        "update graph_symbols set id=id||'@16' where path='a.ts' and name='save'",
-        "update graph_symbols set id=substr(id,1,length(id)-2) where path='c.ts' and id like '%@9'",
-    ):
-        with sqlite3.connect(db) as con:
-            assert con.execute(sql).rowcount == 1
-        con.close()
-        for mode in ("--strict", "--snapshot-only"):
-            query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
-        db.write_bytes(image)
-    # Change both stored copies, leaving strict source bytes as the independent oracle.
-    with sqlite3.connect(db) as con:
-        con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',24,'$.stop',29) where name='café'")
-        con.execute("update graph_files set facts=json_set(facts,'$.declarations[0].start',24,'$.declarations[0].stop',29) where path='f.ts'")
-    con.close()
-    query("symbol", "café", error="INDEX_UNAVAILABLE")
-    db.write_bytes(image)
-    with sqlite3.connect(db) as con:
-        con.execute("update graph_files set facts=json_set(facts,'$.conditional',json('false')) where path='e_linux.go'")
-    con.close()
-    for mode in ("--strict", "--snapshot-only"):
-        query("symbol", rows[4]["id"], mode, error="INDEX_UNAVAILABLE")
-    db.write_bytes(image)
+    check_corrupt_declarations(db, rows)
     stamp = (root/"a.ts").stat().st_mtime_ns
     write({"a.ts": files["a.ts"].replace("save", "Save")})
     os.utime(root/"a.ts", ns=(stamp, stamp))
@@ -224,11 +194,47 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     assert not query("search", "save")["results"]
     query("symbol", "save", error="TARGET_NOT_FOUND")
+
+
+def check_corrupt_declarations(db, rows):
+    # Valid JSON and syntactically valid IDs can still contradict FileFacts.
+    image = db.read_bytes()
+    for sql in (
+        "update graph_symbols set declaration=json_set(declaration,'$.line',999) where name='save' and path='a.ts'",
+        "update graph_symbols set declaration=json_set(declaration,'$.visibility','invalid') where name='save' and path='a.ts'",
+        "update graph_symbols set id=id||'@16' where path='a.ts' and name='save'",
+        "update graph_symbols set id=substr(id,1,length(id)-2) where path='c.ts' and id like '%@9'",
+    ):
+        with sqlite3.connect(db) as con:
+            assert con.execute(sql).rowcount == 1
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
+    # Change both stored copies, leaving strict source bytes as the independent oracle.
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',24,'$.stop',29) where name='café'")
+        con.execute("update graph_files set facts=json_set(facts,'$.declarations[0].start',24,'$.declarations[0].stop',29) where path='f.ts'")
+    con.close()
+    query("symbol", "café", error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
+    with sqlite3.connect(db) as con:
+        con.execute("update graph_files set facts=json_set(facts,'$.conditional',json('false')) where path='e_linux.go'")
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("symbol", rows[4]["id"], mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
+
+
+def inventory_and_safe_reads():
     write({"empty.ts": "// no declarations", "helper.ts": "function helper() {}"})
     index()
     assert paths(query("symbol", "helper")["results"]) == ["helper.ts"]
+    db = next(cache.glob("*.db"))
     image = db.read_bytes()
-    for broken in ('{"pkg":"","conditional":false,"declarations":[', None, "{}", '{"pkg":"","conditional":false,"declarations":null}',
+    # Valid JSON bytes stored as a BLOB still violate the TEXT contract.
+    blob = b'{"pkg":"","conditional":false,"declarations":[],"sites":[]}'
+    for broken in (blob, '{"pkg":"","conditional":false,"declarations":[', None, "{}", '{"pkg":"","conditional":false,"declarations":null}',
                    '{"pkg":"","conditional":false,"declarations":{}}'):
         with sqlite3.connect(db) as con:
             assert con.execute("update graph_files set facts=? where path='empty.ts'", (broken,)).rowcount == 1
@@ -254,9 +260,13 @@ with tempfile.TemporaryDirectory() as tmp:
     write({"nested/local.ts": "function nestedLocal() {}"})
     index("nested/local.ts")
     query("symbol", "nestedLocal", error="STALE_INDEX")
+
+
+def numeric_order():
     write({"x.ts": "function f() {}"+" "*85+"function f() {}", "z.ts": "function saveA() {}",
            "a.ts": "function saveZ() {}", "zz.ts": "function save() {}"})
     index()
+    db = next(cache.glob("*.db"))
     assert paths(query("search", "save")["results"]) == ["zz.ts", "z.ts", "a.ts"]
     with sqlite3.connect(db) as con:
         con.executescript("""
@@ -278,6 +288,10 @@ with tempfile.TemporaryDirectory() as tmp:
             query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
             assert query("symbol", survivor["id"], mode)["results"] == [survivor]
         db.write_bytes(image)
+
+
+def concurrent_publication():
+    write({"a.ts": "function saveZ() {}"})
     write({"x.ts": "function f() {}"})
     index("x.ts", "a.ts")
     old = query("search", "f")
@@ -325,8 +339,12 @@ with tempfile.TemporaryDirectory() as tmp:
     index("bad\x1b.ts")
     line = run("symbol", "control", "--cache", cache).stdout
     assert b"\x1b" not in line and b"bad\\u001b.ts" in line
+
+
+def page_limits():
     write({f"{i:03}.ts": "function x() {}" for i in range(101)})
     index()
+    db = next(cache.glob("*.db"))
     page = query("search", "x")
     amb = query("symbol", "x", error="AMBIGUOUS_TARGET")
     assert page["omitted"] == amb["omitted"] == 81 and amb["error"]["choices"] == page["results"]
@@ -344,11 +362,15 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     page = query("search", "large", "--limit", "100")
     assert 0 < len(page["results"]) == page["nextOffset"] == 90-page["omitted"] < 90
+
+
+def grouping_and_signatures():
     write({"left.ts": "function fanA() {} function fanC() {}", "right.ts": "function fanB() {}"})
     index("right.ts", "left.ts")
     assert paths(query("search", "fan")["results"]) == ["left.ts", "right.ts", "left.ts"]
     write({"sig.ts": "function proto(x: string): string;", "impl.ts": "function proto() {}"})
     index("impl.ts", "sig.ts")
+    db = next(cache.glob("*.db"))
     assert len(query("symbol", "proto", error="AMBIGUOUS_TARGET")["error"]["choices"]) == 2
     with sqlite3.connect(db) as con:
         assert con.execute("select count(*) from vena_defs where name='proto'").fetchone() == (1,)
@@ -356,8 +378,13 @@ with tempfile.TemporaryDirectory() as tmp:
     con.close()
     for mode in ("--strict", "--snapshot-only"):
         query("symbol", "proto", mode, error="INDEX_UNAVAILABLE")
+
+
+def oversized_and_invalid_storage():
+    write({"x.ts": "function x() {}"})
     write({"huge.ts": "function oversized"+"x"*17000+"() {}"})
     index()
+    db = next(cache.glob("*.db"))
     query("search", "oversized", error="RESULT_TOO_LARGE")
     write({"small.ts": "function oversized() {}"})
     index()
@@ -399,4 +426,16 @@ with tempfile.TemporaryDirectory() as tmp:
     db.unlink()
     query("search", "x", error="INDEX_UNAVAILABLE")
     assert not db.exists()
+
+
+for scenario in (lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+                 concurrent_publication, page_limits, grouping_and_signatures,
+                 oversized_and_invalid_storage):
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp).resolve()
+        root, cache = base / "root", base / "cache"
+        root.mkdir()
+        cache.mkdir()
+        scenario()
+
 print("Scoped search and symbol checks passed")
