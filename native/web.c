@@ -1,5 +1,6 @@
 #include <tree_sitter/api.h>
 #include <string.h>
+#include "graph_ranges.h"
 
 extern const TSLanguage *tree_sitter_typescript(void);
 extern const TSLanguage *tree_sitter_tsx(void);
@@ -18,7 +19,7 @@ static bool token(TSNode n, const char *key) {
     return false;
 }
 
-enum { WEB_SCOPE_END = 4, WEB_BODY_START = 9, WEB_FLAGS = 11, WEB_WIDTH = 12 };
+enum { WEB_SCOPE_END = 4, WEB_BODY_START = 9, WEB_FLAGS = 11, WEB_WIDTH = 17 };
 enum { WEB_UNCERTAIN = 1, WEB_CALLBACK = 2 };
 
 static bool skipped_binding(TSNode n) {
@@ -71,7 +72,7 @@ static bool skip_subtree(TSNode n) {
 // declaration start, implementation range, scope flags. Tag 7 is type-only, 8/9 local/exported prototypes.
 static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used) {
     TSNode name = {0}, alias = {0}, source = {0};
-    uint32_t tag;
+    uint32_t tag, exposure = 0;
     TSNode scope = n;
     if (is(n, "import_specifier")) {
         TSNode stmt = ts_node_parent(ts_node_parent(ts_node_parent(n)));
@@ -93,6 +94,7 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
         if (!is(exported ? ts_node_parent(parent) : parent, "program")) return true;
         name = field(n, "name");
         tag = exported && !token(parent, "default") ? 2 : 1;
+        exposure = exported ? (tag == 2 ? 1 : 2) : 0;
         if (is(n, "function_signature")) tag += 7;
     } else if (is(n, "required_parameter") || is(n, "optional_parameter")) {
         scope = ts_node_parent(ts_node_parent(n));
@@ -138,6 +140,11 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
     r[WEB_BODY_START] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
     r[10] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
     r[WEB_FLAGS] = 0;
+    TSNode executable = is(n, "variable_declarator") ? field(body, "body") : body;
+    r[12] = header_end(n, executable);
+    r[13] = ts_node_is_null(executable) ? 0 : ts_node_start_byte(executable);
+    r[14] = exposure;
+    r[15] = r[16] = 0;
     *used += WEB_WIDTH;
     return true;
 }
@@ -172,6 +179,10 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
             break;
         }
         if (before != used) {
+            if (owner) {
+                out[before + 15] = owner[8];
+                out[before + 16] = owner[WEB_SCOPE_END];
+            }
             size_t *left = out[before] >= 7 ? &graph_left : &probe_left;
             if (!*left) { result = -3; break; }
             --*left;
@@ -188,7 +199,7 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
         if (!skip_subtree(current) && ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts_tree_cursor_goto_parent(&cursor)) {
-                result = (int32_t)used;
+                result = (!graph_limit || mark_lines(root, src, len, out, used, WEB_WIDTH)) ? (int32_t)used : -1;
                 goto finish;
             }
         }

@@ -1,0 +1,112 @@
+namespace vena
+
+@derive(Copy, std.Json)
+priv struct Gaps {
+    missing: u64 = 0, ambiguous: u64 = 0, excluded: u64 = 0, unsupported: u64 = 0,
+    other_roles: u64 = 0,
+}
+
+@derive(std.Json)
+priv struct Coverage {
+    incoming: Gaps = Gaps {}, outgoing: Gaps = Gaps {}, shared: Gaps = Gaps {},
+    partial: bool = true,
+}
+
+priv struct Extension {
+    p: Preparation = Preparation {}, rows: Vec<StreamRow> = [],
+    coverage: Map<str, Coverage> = Map.new(),
+}
+
+priv fn count_gap(mut gaps: Gaps, relation: str, outcome: str) {
+    if relation != "call" { gaps.other_roles += 1 }
+    else if outcome == "missing" { gaps.missing += 1 }
+    else if outcome == "ambiguous" { gaps.ambiguous += 1 }
+    else if outcome == "excluded" { gaps.excluded += 1 }
+    else if outcome == "unsupported" { gaps.unsupported += 1 }
+}
+
+priv fn stream_entry(mut ext: Extension, tag: str, endpoint: str, site: UseSite, e: Evidence, relation: str, target: str) fails { bsqlite.Error } {
+    let row = StreamRow { tag: tag.clone(), endpoint: endpoint.clone(), path: e.path.clone(),
+        start: site.start, stop: site.stop, role: site.role.clone(), relation: relation.clone(),
+        site: e.id.clone(), source: e.owner.clone(), target: target.clone() }
+    charge_copies(mut ext.p, std.json.encode(row).len(), e.copies)?
+    ext.rows.push(move row)
+}
+
+priv fn extend_decision(mut ext: Extension, site: UseSite, e: Evidence, relation: str, d: Decision) fails { bsqlite.Error } {
+    ext.p.decisions += e.copies
+    ext.p.steps += (d.probes.len() + d.alternatives.len()) * e.copies
+    if !d.binding.is_empty() { ext.p.steps += e.copies }
+    charge_copies(mut ext.p, std.json.encode(d).len(), e.copies)?
+    let owner = ext.coverage.remove(e.owner) ?? Coverage {}
+    count_gap(mut owner.outgoing, relation, d.outcome)
+    ext.coverage.insert(e.owner.clone(), move owner)
+    if d.outcome == "bound" {
+        let calls = relation == "call"
+        stream_entry(mut ext, if calls { "incoming" } else { "reference-in" }, d.target, site, e, relation, d.target)?
+        stream_entry(mut ext, if calls { "outgoing" } else { "reference-out" }, e.owner, site, e, relation, d.target)?
+        if !calls {
+            let item = ext.coverage.remove(d.target) ?? Coverage {}
+            item.incoming.other_roles += 1
+            if d.target == e.owner { item.shared.other_roles += 1 }
+            ext.coverage.insert(d.target.clone(), move item)
+        }
+        return
+    }
+    // A module alternative is a path, not a symbol ID. Keep its namespace
+    // disjoint even if a filename happens to be a hex-encoded symbol.
+    let seen: Set<str> = Set.new()
+    for alt in d.alternatives {
+        let module = d.reason == "module"
+        let key = stream_key(if module { "module" } else { "symbol" }, alt)
+        stream_entry(mut ext, "alternative", key, site, e, relation, key)?
+        if module || !seen.insert(alt.clone()) { continue }
+        let item = ext.coverage.remove(alt) ?? Coverage {}
+        count_gap(mut item.incoming, relation, d.outcome)
+        if alt == e.owner { count_gap(mut item.shared, relation, d.outcome) }
+        ext.coverage.insert(alt.clone(), move item)
+    }
+    for i in 0..d.probes.len() {
+        let module = i >= d.module_start && i - d.module_start < d.module_count
+        let key = stream_key(if module { "module" } else { "value" }, d.probes[i])
+        stream_entry(mut ext, "probe", key, site, e, relation, key)?
+    }
+}
+
+priv fn write_extension(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for id in ext.coverage.keys_view() {
+        let item = ext.coverage.get_view(id) ?? fail .Corrupt
+        let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?)", [sql_text(id), sql_text(std.json.encode(item))])?
+    }
+    publish_streams(mut db, mut ext.rows, ext.p)?
+}
+
+priv fn graph_coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT summary FROM graph_coverage WHERE endpoint = ?", [sql_text(id)])?
+    if rows.len() != 1 { fail .Corrupt }
+    std.json.decode<Coverage>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
+}
+
+priv fn fact_seal(path: str, encoded: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${extraction_version(path)}:${path.len()}:$path$encoded")))
+}
+
+priv fn site_key(site: UseSite) -> str {
+    "${site.start}:${site.stop}:${site.role}"
+}
+
+// One deterministic resolver per site. Compare the entire input before
+// resolving, so a duplicate import cannot manufacture a shadowing gap.
+priv fn site_counts(facts: FileFacts) -> Map<str, u64> fails { bsqlite.Error } {
+    let counts: Map<str, u64> = Map.new()
+    let first: Map<str, u64> = Map.new()
+    for i in 0..facts.sites.len() {
+        let key = site_key(facts.sites[i])
+        if first.lookup(key) is .Some(j) {
+            if facts.sites[i] != facts.sites[j] { fail .Corrupt }
+        } else { first.insert(key.clone(), i) }
+        let n = counts.lookup(key) ?? 0
+        counts.insert(move key, n+1)
+    }
+    move counts
+}

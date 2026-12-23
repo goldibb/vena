@@ -1,6 +1,6 @@
 namespace vena
 
-priv const GO_WIDTH: u64 = 9
+priv const GO_WIDTH: u64 = 13
 priv const GO_FLAGS: u64 = 8
 priv const GO_DOT_IMPORT: u32 = 1
 priv const GO_CONDITIONAL: u32 = 2
@@ -85,7 +85,8 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                 graph.definitions.push(Definition { path: path.clone(), name: name.clone(), visibility: "go" })
                 if !declare(mut graph.facts, src, Declaration {
                     name: name.clone(), visibility: "go", start: buf[offset+1], stop: buf[offset+2], line: buf[offset+3],
-                    extent: buf[offset+5], end: buf[offset+4], body: buf[offset+6], body_end: buf[offset+7]
+                    extent: buf[offset+5], end: buf[offset+4], body: buf[offset+6], body_end: buf[offset+7],
+                    signature_end: buf[offset+9], exposure: if buf[offset+10] == 1 { "export" } else { "local" }
                 }) { return false }
                 owner_start = buf[offset+1]
                 uncertain = buf[offset+GO_FLAGS] != 0 || (buf[GO_FLAGS] & GO_DOT_IMPORT) != 0
@@ -97,7 +98,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                 if start < end {
                     let gap = if parameters.contains(name) { "parameter" } else if uncertain || imported.contains(name) { "scope" } else { "" }
                     graph.facts.sites.push(UseSite { spelling: name.clone(), role: "call", start: buf[offset+1],
-                        stop: buf[offset+2], line: buf[offset+3], owner: owner.clone(), owner_start, gap: move gap })
+                        stop: buf[offset+2], line: buf[offset+3], line_start: buf[offset+11], line_end: buf[offset+12], owner: owner.clone(), owner_start, gap: move gap })
                 }
                 if start < end && !parameters.contains(name) {
                     let line = buf[offset + 3]

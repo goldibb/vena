@@ -1,6 +1,6 @@
 namespace vena
 
-priv const WEB_WIDTH: u64 = 12
+priv const WEB_WIDTH: u64 = 17
 priv const WEB_RECORDS: u64 = 8192
 
 priv extern service WebParser {
@@ -75,7 +75,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             let renamed = buf[j+5] != 0
             graph.facts.sites.push(UseSite { spelling: alias.clone(), role: "import",
                 start: if renamed { buf[j+4] } else { buf[j+1] }, stop: if renamed { buf[j+5] } else { buf[j+2] },
-                line: buf[j+3], spec: spec.clone(), imported: name.clone(), type_only: buf[j] == 7,
+                line: buf[j+3], line_start: buf[j+15], line_end: buf[j+16], spec: spec.clone(), imported: name.clone(), type_only: buf[j] == 7,
                 spec_start: buf[j+6], spec_end: buf[j+7], imported_start: buf[j+1], imported_end: buf[j+2] })
             if buf[j] == 7 { continue }
             imports.insert(move alias, Binding { name: move name, spec: move spec })
@@ -83,7 +83,8 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             let visibility = if buf[j] == 2 || buf[j] == 9 { "export" } else { "local" }
             if !declare(mut graph.facts, src, Declaration {
                 name: name.clone(), visibility: visibility.clone(), start: buf[j+1], stop: buf[j+2], line: buf[j+3],
-                extent: buf[j+8], end: buf[j+4], body: buf[j+9], body_end: buf[j+10]
+                extent: buf[j+8], end: buf[j+4], body: buf[j+13], body_end: buf[j+10],
+                signature_end: buf[j+12], exposure: if buf[j+14] == 2 { "default" } else { visibility.clone() }
             }) { return false }
             if buf[j] >= 8 { continue }
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })
@@ -133,7 +134,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
                 name.contains("\\") || escaped_end > buf[j+1]
             let gap = if shadow { "parameter" } else if unknown { "scope" } else { "" }
             graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
-                start: buf[j+1], stop: buf[j+2], line: buf[j+3], owner: if nested { owner.clone() } else { "" },
+                start: buf[j+1], stop: buf[j+2], line: buf[j+3], line_start: buf[j+15], line_end: buf[j+16], owner: if nested { owner.clone() } else { "" },
                 owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })
             if !nested || (shadow_end.lookup(name) ?? 0) > buf[j+1] { continue }
             let line = buf[j+3]

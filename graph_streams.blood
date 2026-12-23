@@ -1,0 +1,127 @@
+namespace vena
+
+// Field order is the publication order. Keep evidence outside the key.
+@derive(std.Json, std.Eq, std.Ord)
+priv struct StreamRow {
+    tag: str, endpoint: str, path: str, start: u32, stop: u32, role: str,
+    relation: str, site: str, source: str, target: str,
+}
+
+@derive(Copy, std.Json)
+priv struct Preparation {
+    declarations: u64 = 0, decisions: u64 = 0, steps: u64 = 0,
+    largest: u64 = 0, bytes: u64 = 0, entries: u64 = 0,
+}
+
+priv fn check_preparation(p: Preparation) fails { bsqlite.Error } {
+    if p.entries > 1000000 || p.declarations > 100000 || p.decisions > 250000 || p.steps > 500000 ||
+        p.largest > 1048576 || p.bytes > 67108864 { fail .ResourceLimit }
+}
+
+priv fn charge(mut p: Preparation, size: u64) fails { bsqlite.Error } {
+    charge_copies(mut p, size, 1)?
+}
+
+priv fn charge_copies(mut p: Preparation, size: u64, copies: u64) fails { bsqlite.Error } {
+    if size > 1048576 || copies > 250000 { fail .ResourceLimit }
+    p.bytes += size * copies
+    if size > p.largest { p.largest = size }
+    check_preparation(p)?
+}
+
+priv const STREAM_COVERAGE: str = "CREATE TABLE graph_coverage(endpoint TEXT PRIMARY KEY, summary TEXT NOT NULL)"
+priv const STREAM_SEALS: str = "CREATE TABLE graph_seals(path TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+priv const STREAM_TABLE: str = "CREATE TABLE graph_streams(seq INTEGER PRIMARY KEY, entry TEXT NOT NULL)"
+priv const STREAM_INDEX: str = "CREATE UNIQUE INDEX graph_stream_unique ON graph_streams(entry)"
+priv const STREAM_LIMITS: str = "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL)"
+
+priv fn extension_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for sql in [STREAM_TABLE, STREAM_INDEX, STREAM_LIMITS, STREAM_COVERAGE, STREAM_SEALS] {
+        let _ = db.exec(sql)?
+    }
+}
+
+priv fn valid_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    for sql in [STREAM_TABLE, STREAM_INDEX, STREAM_LIMITS, STREAM_COVERAGE, STREAM_SEALS] {
+        let rows = db.query_params("SELECT name FROM sqlite_master WHERE sql = ?", [sql_text(sql)])?
+        if rows.len() != 1 { return false }
+    }
+    true
+}
+
+priv fn stream_key(tag: str, endpoint: str) -> str {
+    let parts: Vec<str> = [tag.clone(), endpoint.clone()]
+    std.json.encode(parts)
+}
+
+priv fn publish_streams(mut db: bsqlite.Database, mut rows: Vec<StreamRow>, p: Preparation) needs { std.sys.Fs } fails { bsqlite.Error } {
+    check_preparation(p)?
+    rows.sort()
+    let seq: i64 = 0
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if i+1 < rows.len() && row == rows[i+1] { continue }
+        seq += 1
+        let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?)", [.Int(seq), sql_text(std.json.encode(row))])?
+    }
+    let counts = p
+    counts.entries = seq.to_u64()
+    let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?)", [sql_text(std.json.encode(counts))])?
+}
+
+priv struct StreamCursor {
+    tag: str, endpoint: str, next: u64, last: u64, previous: Option<StreamRow> = .None,
+}
+
+priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !valid_schema(mut db)? { fail .Corrupt }
+    let counts = db.query("SELECT counters FROM graph_preparation LIMIT 2")?
+    if counts.len() != 1 { fail .Corrupt }
+    let encoded = text_cell(counts, 0, 0)?
+    if encoded.len() > 512 { fail .Corrupt }
+    let p = std.json.decode<Preparation>(encoded) ?? fail .Corrupt
+    check_preparation(p)?
+    if std.json.encode(p) != encoded { fail .Corrupt }
+    let extra = db.query_params("SELECT seq FROM graph_streams WHERE seq = ?", [.Int(p.entries.to_i64()+1)])?
+    if !extra.is_empty() { fail .Corrupt }
+    move p
+}
+
+priv fn stream_at(mut db: bsqlite.Database, seq: u64) -> StreamRow needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT entry FROM graph_streams WHERE seq = ?", [.Int(seq.to_i64())])?
+    let encoded = text_cell(rows, 0, 0)?
+    if encoded.len() > 1048576 { fail .ResourceLimit }
+    let row = std.json.decode<StreamRow>(encoded) ?? fail .Corrupt
+    if row.start >= row.stop || std.json.encode(row) != encoded { fail .Corrupt }
+    move row
+}
+
+// Internal cursors belong to one pinned transaction. Binary search over
+// dense integer primary keys takes at most 20 point reads. No OFFSET,
+// secondary planner choice, or missing directory entry can hide a stream.
+priv fn open_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> StreamCursor needs { std.sys.Fs } fails { bsqlite.Error } {
+    if endpoint.is_empty() || (tag != "incoming" && tag != "outgoing" && tag != "reference-in" &&
+        tag != "reference-out" && tag != "probe" && tag != "alternative") { fail .Corrupt }
+    let p = preparation(mut db)?
+    let lo: u64 = 1
+    let hi = p.entries + 1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = stream_at(mut db, mid)?
+        if row.tag < tag || (row.tag == tag && row.endpoint < endpoint) { lo = mid + 1 } else { hi = mid }
+    }
+    StreamCursor { tag: tag.clone(), endpoint: endpoint.clone(), next: lo, last: p.entries }
+}
+
+priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Option<StreamRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cursor.next > cursor.last { return .None }
+    let row = stream_at(mut db, cursor.next)?
+    if row.tag < cursor.tag || (row.tag == cursor.tag && row.endpoint < cursor.endpoint) { fail .Corrupt }
+    if row.tag != cursor.tag || row.endpoint != cursor.endpoint { return .None }
+    if cursor.previous is .Some(prev) {
+        if row <= prev { fail .Corrupt }
+    }
+    cursor.previous = .Some(row.clone())
+    cursor.next += 1
+    .Some(move row)
+}

@@ -17,7 +17,9 @@ priv fn name_key(path: str, pkg: str, name: str) -> str {
     std.json.encode(parts)
 }
 
+@derive(std.Json)
 priv struct Decision {
+    module_start: u64 = 0, module_count: u64 = 0,
     outcome: str, reason: str, target: str = "", alternatives: Vec<str> = [],
     module_path: str = "", probes: Vec<str> = [], binding: str = "",
 }
@@ -66,6 +68,7 @@ priv fn module_decision(symbols: Symbols, path: str, spec: str) -> Decision {
             if symbols.modules.contains(probe) { result.alternatives.push(probe.clone()) }
         }
     }
+    result.module_count = result.probes.len()
     if result.alternatives.len() == 1 {
         result.outcome = "bound"
         result.module_path = result.alternatives[0].clone()
@@ -85,6 +88,8 @@ priv fn import_decision(symbols: Symbols, path: str, site: UseSite, module_resul
     let binding = if !gap.is_empty() || site.imported.contains("\\") {
         Decision { outcome: "unsupported", reason: if gap.is_empty() { "scope" } else { gap.clone() }, probes: [move key] }
     } else { choose_symbol(symbols, key, true) }
+    binding.module_start = binding.probes.len()
+    binding.module_count = module_result.probes.len()
     for probe in module_result.probes { binding.probes.push(probe.clone()) }
     move binding
 }

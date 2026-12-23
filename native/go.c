@@ -1,5 +1,29 @@
 #include <tree_sitter/api.h>
 #include <string.h>
+#include "graph_ranges.h"
+
+enum { GO_WIDTH = 13 };
+
+// Tree-sitter identifiers arrive in a UTF-8 checked Blood string.
+static bool exported(const uint8_t *p, size_t len) {
+    static const uint32_t ranges[][2] = {
+#include "uppercase.inc"
+    };
+    uint32_t c = p[0];
+    if (c < 128) return c >= 'A' && c <= 'Z';
+    size_t n = c < 224 ? 2 : c < 240 ? 3 : 4;
+    if (n > len) return false;
+    c &= 127u >> n;
+    for (size_t i = 1; i < n; ++i) c = (c << 6) | (p[i] & 63);
+    size_t lo = 0, hi = sizeof ranges / sizeof ranges[0];
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        if (c < ranges[mid][0]) hi = mid;
+        else if (c > ranges[mid][1]) lo = mid + 1;
+        else return true;
+    }
+    return false;
+}
 
 extern const TSLanguage *tree_sitter_go(void);
 
@@ -30,8 +54,8 @@ int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint
     }
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     size_t pos = 0;
-    if (graph_limit > cap / 9) goto finish;
-    size_t probe_left = cap / 9 - graph_limit;
+    if (graph_limit > cap / GO_WIDTH) goto finish;
+    size_t probe_left = cap / GO_WIDTH - graph_limit;
     size_t graph_left = graph_limit;
     uint32_t *owner = NULL;
     bool build_constraint = false;
@@ -104,7 +128,7 @@ int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint
         }
         if (kind && !ts_node_is_null(name)) {
             size_t *left = kind >= 5 ? &graph_left : &probe_left;
-            if (!*left || cap - pos < 9 || pos > INT32_MAX - 9) {
+            if (!*left || cap - pos < GO_WIDTH || pos > INT32_MAX - GO_WIDTH) {
                 result = -3;
                 break;
             }
@@ -120,13 +144,18 @@ int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint
             out[pos++] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
             out[pos++] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
             out[pos++] = kind == 1 && build_constraint ? GO_CONDITIONAL : 0;
+            out[pos++] = kind == 2 ? header_end(node, body) : 0;
+            out[pos++] = kind == 2 && exported(src + ts_node_start_byte(name),
+                                              ts_node_end_byte(name) - ts_node_start_byte(name));
+            out[pos++] = owner ? owner[5] : 0;
+            out[pos++] = owner ? owner[4] : 0;
         }
         if (!strcmp(type, "func_literal") || !strcmp(type, "method_declaration")) {
             // Skip nested owners outside this probe's scope.
         } else if (ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts_tree_cursor_goto_parent(&cursor)) {
-                result = (int32_t)pos;
+                result = (!graph_limit || mark_lines(root, src, len, out, pos, GO_WIDTH)) ? (int32_t)pos : -1;
                 goto finish;
             }
         }

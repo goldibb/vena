@@ -53,3 +53,76 @@ test "extension cursor rejects missing and invalid access and orders numeric sit
         assert invalid is .Err(.Corrupt)
     }
 }
+
+test "extension lexical proofs exclude multiline tokens and siblings" {
+    provide { WebParser, GoParser } {
+        let graph = empty_graph()
+        graph.scoped = true
+        let src = "function f(x: number): void;\nfunction g() {\r\n f();\r\n f(); /* a\nb */\n f(\u{60}a\nb\u{60});\n}\nf(); function h() {}"
+        assert collect(mut graph, PathInput { key: "a.ts", display: "a.ts" }, src)
+        assert graph.facts.declarations[0].signature_end == 28
+        assert graph.facts.declarations[0].body == 0
+        let clean = graph.facts.sites[0]
+        assert web_span(src, clean.line_start, clean.line_end) == .Some(" f();\r\n")
+        for i in 1..4 { assert graph.facts.sites[i].line_end == 0 }
+        let go = empty_graph()
+        go.scoped = true
+        assert collect(mut go, PathInput { key: "a.go", display: "a.go" }, "package p\nfunc G() {\n F(\u{60}a\nb\u{60})\n}")
+        assert go.facts.sites[0].line_end == 0
+    }
+}
+
+test "extension preparation accepts exact caps and rejects each excess" {
+    let p = Preparation { declarations: 100000, decisions: 250000, steps: 500000, largest: 1048576, bytes: 67108864 }
+    check_preparation(p)?
+    assert (try charge(mut p, 1)) is .Err(.ResourceLimit)
+    assert (try check_preparation(Preparation { declarations: 100001 })) is .Err(.ResourceLimit)
+    assert (try check_preparation(Preparation { decisions: 250001 })) is .Err(.ResourceLimit)
+    assert (try check_preparation(Preparation { steps: 500001 })) is .Err(.ResourceLimit)
+    assert (try check_preparation(Preparation { largest: 1048577 })) is .Err(.ResourceLimit)
+}
+
+test "extension folds raw duplicates before coverage but charges every decision" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        graph_schema(mut db)?
+        let symbols = Symbols {}
+        symbols.modules.insert("a", "module")
+        let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
+        let facts = FileFacts { sites: [site.clone(), site.clone()] }
+        let ext = Extension {}
+        add_sites(mut db, mut ext, symbols, "a", "hash", facts)?
+        assert ext.p.decisions == 2 && ext.p.steps == 2
+        write_extension(mut db, mut ext)?
+        assert graph_coverage(mut db, "module")?.outgoing.missing == 1
+        assert preparation(mut db)?.entries == 1
+        let conflict = site.clone()
+        conflict.gap = "parameter"
+        assert (try site_counts(FileFacts { sites: [site.clone(), conflict.clone()] })) is .Err(.Corrupt)
+    }
+}
+
+test "extension ordered global prefix and corrupt stream rows" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        extension_schema(mut db)?
+        let rows: Vec<StreamRow> = []
+        for i in 0..102 {
+            let n = 110u32 - i.to_u32()
+            rows.push(StreamRow { tag: "outgoing", endpoint: "F", path: "a", start: n, stop: n+1,
+                role: "call", relation: "call", site: "a:$n", source: "F", target: "G" })
+        }
+        publish_streams(mut db, mut rows, Preparation {})?
+        let cursor = open_stream(mut db, "outgoing", "F")?
+        for i in 0..101 {
+            let row = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
+            assert row.start == 9+i.to_u32()
+        }
+        let _ = db.exec("DELETE FROM graph_streams WHERE seq = 102")?
+        assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt)
+        let _ = db.exec("UPDATE graph_preparation SET counters = '{\"bytes\":67108865}'")?
+        assert (try open_stream(mut db, "outgoing", "F")) is .Err(.ResourceLimit)
+    }
+}

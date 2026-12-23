@@ -6,12 +6,14 @@ namespace vena
 priv struct Declaration {
     name: str, visibility: str, start: u32, stop: u32, line: u32,
     extent: u32, end: u32, body: u32, body_end: u32,
+    signature_end: u32, exposure: str,
 }
 
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 priv struct UseSite {
     spelling: str, role: str, start: u32, stop: u32, line: u32,
     owner: str = "", owner_start: u32 = 0, gap: str = "", callback: bool = false,
+    line_start: u32 = 0, line_end: u32 = 0,
     spec: str = "", imported: str = "", type_only: bool = false,
     spec_start: u32 = 0, spec_end: u32 = 0, imported_start: u32 = 0, imported_end: u32 = 0,
 }
@@ -30,8 +32,11 @@ priv fn checked_range(src: str, start: u32, stop: u32) -> bool {
 priv fn valid_decl(src: str, decl: Declaration) -> bool {
     if web_span(src, decl.start, decl.stop) != .Some(decl.name.clone()) { return false }
     if !checked_range(src, decl.extent, decl.end) || decl.start < decl.extent || decl.stop > decl.end { return false }
+    if !checked_range(src, decl.extent, decl.signature_end) || decl.signature_end < decl.stop { return false }
+    if decl.exposure != "export" && decl.exposure != "local" && decl.exposure != "default" && decl.exposure != "unknown" { return false }
+    if decl.body == 0 && decl.signature_end != decl.end { return false }
     if decl.body != 0 || decl.body_end != 0 {
-        if !checked_range(src, decl.body, decl.body_end) || decl.body < decl.stop || decl.body_end > decl.end { return false }
+        if !checked_range(src, decl.body, decl.body_end) || decl.body < decl.signature_end || decl.body_end > decl.end { return false }
     }
     true
 }
@@ -87,6 +92,11 @@ priv fn valid_facts(src: str, facts: FileFacts) -> bool {
     }
     for site in facts.sites {
         if web_span(src, site.start, site.stop) != .Some(site.spelling.clone()) { return false }
+        if site.line_start != 0 || site.line_end != 0 {
+            if !checked_range(src, site.line_start, site.line_end) || site.line_start > site.start || site.line_end < site.stop { return false }
+            if site.line_start > 0 && src.byte(site.line_start.to_u64()-1) != 10 { return false }
+            if site.line_end.to_u64() != src.len() && src.byte(site.line_end.to_u64()-1) != 10 { return false }
+        }
         if site.role == "import" {
             if web_span(src, site.imported_start, site.imported_end) != .Some(site.imported.clone()) ||
                 web_span(src, site.spec_start, site.spec_end) != .Some(site.spec.clone()) { return false }
