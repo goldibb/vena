@@ -185,7 +185,9 @@ overtake unseen higher ranks. Continue after ordinary packing omissions.
 Apply the shared preparation limits in GRAPH_READ_CONTRACT.md.
 Allow 204 logical steps across both directions. Charge one before each
 deduplicated cursor advance (including EOF or lookahead) and one per
-direction for its indexed gap summary before traversal. No raw scans.
+direction for its indexed gap summary immediately before that direction's
+first advance. Never precharge the next direction or charge a skipped
+direction. No raw scans.
 Two full directions cost at most 2 × (1 + 100 + 1). Use injected lower
 caps for interruption tests (1 before the first row, 101 after row 100).
 Prefetch and cache hits never change charges.

@@ -103,7 +103,12 @@ a tagged scope, namespace, requested name and module probe key for the
 target field. Match those probes to the dependency, including relevant
 alternatives. A spelling in an unrelated module supplies no evidence.
 Require bounded ordered adjacency and lookup access with continuation
-after the full tuple. The current relation and textual site indexes cannot
+after the full tuple. Publish one row per identical evidence tuple with
+a positive multiplicity. Charge every logical occurrence before advancing
+to the next tuple. A continuation inside a run records the tuple and
+number consumed. At the work cap stop even inside a run, retaining the
+first occurrence as evidence and counting its site only once. Never infer
+exhaustion from a physical page boundary. The current relation and textual site indexes cannot
 supply this order. Fail closed without a proven access path. Sorting a
 limited page cannot repair it.
 
@@ -123,7 +128,8 @@ limited page cannot repair it.
    relation and normalized lookup key for gaps or referenced endpoint
    for references, per seed and side. Preserve all failed-step alternatives.
    Deduplicate provider edges. Count distinct sites and retain the first
-   two in tuple order per group. Only call owners enter the next frontier.
+   two distinct sites in full outward witness order per group, using
+   each site's earliest witness. Only call owners enter the next frontier.
    Commit each complete group representative immediately. Until exhaustion
    label counts as lower bounds and samples as provisional. Stop at the
    requested group limit with unknown tail unless exhaustion is proven.
@@ -157,13 +163,13 @@ path hops and omission reasons. Never traverse a gap or join sides.
 
 | Adversarial fixture | Expected result |
 |---|---|
-| A → C precedes both A → B sites, B → D precedes C → D. Include D → D and D → A. Query D. | Depth one B then C. Two adds A once via B with two A → B sites. Three adds no owner. Record self at one and ancestor at three. Adding A → D makes A direct. |
+| A → C precedes both A → B sites, B → D precedes C → D. Include D → D and D → A. Query D. | Depth one B then C. Two adds A once via B, counts three sites and samples both A → B sites before A → C. Three adds no owner. Record self at one and ancestor at three. Adding A → D makes A direct. |
 | Add B → C to the acyclic diamond without D's outgoing edges | B remains direct. No cycle proof from the cross edge. |
 | Reverse insert 102 incoming sites including starts 9, 100 and 109 in one path | Numeric order 9 before 100 before 109 across page boundaries. Identical first group after reopen. |
 | Reference stored before higher-priority call, limit one | Call first, unknown tail. Interrupt before first call and require no reference. |
 | 10,000 direct callers, limit 20 | First 20 callers in witness order with incomplete counts, including under reversed insertion. |
 | Ambiguous A via B and C to D, B first in outward order | One gap via B retaining both alternatives under either insertion order. Fold 25 identical JSX uses of one endpoint into one reference group with 25 sites and two samples after exhaustion. |
-| First seed consumes 10,000 duplicate adjacency rows for a seed self-edge with no end proof, another seed has a direct call | No first-layer results. Both incomplete, later seed unvisited. At a later interrupted layer preserve all proven prefixes. |
+| First seed consumes 10,000 logical occurrences of one adjacency tuple for a seed self-edge with no end proof, another seed has a direct call | No first-layer results. Both incomplete, later seed unvisited. Repeat with 10,001 occurrences, reversed insertion and page sizes 1, 17 and 10,000. Require identical work charges and one distinct self-edge. At a later interrupted layer preserve all proven prefixes. |
 | Injected state cap of 20 with proven end versus a required 21st at limit 100, duplicate rows and cached replay | First fits, next state interrupts the layer. Same logical charges on replay. |
 | Import and JSX alone, unsupported dispatch, same spelling in another module | Zero calls. Supported terminal evidence or explicit coverage gaps only. No unrelated gap. |
 
@@ -194,8 +200,9 @@ Validate ID size before admission to reserve error space.
 Require identical [CLI](CLI.md) and [MCP](MCP.md) data at 60,000 bytes.
 At 60,001 drop the last whole optional group or choice and update counts,
 or fail for mandatory overflow. Exercise 20 and 21 choices, escaped CRLF,
-emoji and long IDs. Frame size 262,144 fits, 262,145 fails. A complete
-three-group walk with limit one reports two omitted groups.
+emoji and long IDs. Frame size 262,144 fits, 262,145 fails. A walk stopped at one of three groups without lookahead reports an
+unknown remainder. Separately pass three fully enumerated groups to the
+transport selector with limit one and require exactly two omissions.
 
 ## Test evidence
 
@@ -266,10 +273,7 @@ Admit removals on base, additions on head and modifications on both.
 Union all distinct causes by (side, stable seed), then sort and count before
 traversal. Use side-local disambiguation for unpaired duplicates. Reject
 more than 32 with `TOO_MANY_SEEDS`, never trim public warnings. Bound
-preparation separately per side by Discovery limits plus proposed caps of
-100,000 declarations, 250,000 site decisions and 500,000 total probe,
-alternative and binding steps, 1 MiB per encoded fact and 64 MiB total
-encoded facts. Charge duplicates before deduplication. Abort overflow as
+preparation per side by the [shared image limits](GRAPH_READ_CONTRACT.md). Charge duplicates before deduplication. Abort overflow as
 `PREPARATION_LIMIT` without walking a partial image.
 
 ### Deletion oracle
