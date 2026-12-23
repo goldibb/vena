@@ -128,6 +128,29 @@ function rows. Never diagnose a particular unsupported construct from a miss.
    verified buffers. Reject corrupt data as `INDEX_UNAVAILABLE`. Never skip a
    broken row to manufacture uniqueness or return stale source text.
 
+### Accepted read cost
+
+Owner decision of 2026-12-23. This slice keeps the full check and does not
+change the storage format.
+
+- **What is read.** Every search and every symbol lookup by name decodes the
+  stored facts of every indexed file, one at a time, also with
+  `--snapshot-only` and for misses. A found ID reads one file's facts. A
+  missing ID reads all of them before reporting `TARGET_NOT_FOUND`.
+- **Why.** In `vena-graph-v1` the facts are the only independent evidence that
+  no row is missing and that the page boundaries are right. Checking only the
+  files on the page would miss a lost row or a corrupt sort key elsewhere.
+- **Known cost.** Work grows with total facts size, not with the page. Facts
+  include call sites, which a lookup parses and discards. In one synthetic
+  index of 200 files with 50 calls each, facts held 2,465,000 characters,
+  declarations 47,000 of them, for 139,800 bytes of source. Memory follows
+  the largest single record and the number of matches being sorted.
+- **When to revisit.** A separate optimization stage may change the storage
+  format. It follows the merge of this slice and Graph Extensions into `main`
+  and precedes connecting Context. Its target is a search under 100 ms with
+  5,000 files, confirmed by measurement. That stage also decides which checks
+  belong to a query and which to publication. No design is chosen yet.
+
 ## Output contract
 
 Use the proposed [shared envelope](MCP.md) as one compact UTF-8 JSON object
