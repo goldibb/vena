@@ -183,8 +183,11 @@ field layouts before implementation. Share the observation, error codes
 and framing rules above, without treating traversal tails as Search counts.
 For Context and Impact errors use an error object with code only, adding
 currentSnapshot for token mismatch or choices, total and omitted for
-ambiguity (use Search hit choices and carry snapshot and freshness at top level for target
-errors). For example a size refusal is `{"error":{"code":"RESULT_TOO_LARGE"}}`.
+ambiguity. Carry snapshot and freshness at top level for target errors.
+Use Search hits for choices except in unchecked Context. There use a
+span-free projection retaining only id, name, kind, language, path,
+package, conditional, visibility and line. Keep the same internal order
+and fit the projected choices. For example a size refusal is `{"error":{"code":"RESULT_TOO_LARGE"}}`.
 
 - [Context](CONTEXT_ENGINE_PLAN.md) selects the anchor first, then incoming
   and outgoing for understand or callers, reversed neighbors for dependencies.
@@ -195,8 +198,8 @@ errors). For example a size refusal is `{"error":{"code":"RESULT_TOO_LARGE"}}`.
   100 inspected reasons per direction plus one probe each, 204 logical
   steps including summaries. A positive first probe blocks the next tier.
   Distinguish complete, observed_more, unknown and unevaluated. Unchecked
-  returns target metadata only with no adjacency, spans or source on
-  success. Omit the target for reason unchecked and mark gaps unknown.
+  skips adjacency, span rendering and source reads even on errors. On
+  success omit the target for reason unchecked and mark gaps unknown.
 - [Impact](IMPACT_ANALYSIS_PLAN.md) uses one strict image. Return observation,
   scope, seed and exposure even for a leaf, coverage by language and role,
   skips, warnings, cycles, depth boundary, work, truncation and tail.
@@ -238,7 +241,10 @@ errors). For example a size refusal is `{"error":{"code":"RESULT_TOO_LARGE"}}`.
    for Search, choices or optional Impact groups, recomputing counts,
    truncation and decimal widths. Advance by emitted rows only. Never
    skip an oversized first hit or choice. Refuse mandatory overflow or
-   an unaddressable first ID with RESULT_TOO_LARGE. Never trim Context
+   an unaddressable first ID with RESULT_TOO_LARGE. If a later Search hit
+   or ambiguity choice exceeds the key limit, stop before it even with
+   spare bytes. Include it and the entire tail in omitted. Resume Search
+   at that row if all earlier rows fit. Never trim Context
    again to fit a transport. Use checked sizes and bounded staging.
 3. MCP admits 65536 input bytes before LF. Drain excess through LF,
    return -32600 with null ID for the discarded frame and
@@ -257,6 +263,9 @@ result.content is one text item whose decoded text is exactly D, and
 result.isError is true exactly for domain failures. Compare identical
 observations and policies. Human renderers use the same selected records,
 escape terminal controls including bidi and keep errors on stderr.
+Pending Search safe_text at 42dfaeb escapes C0, DEL, C1 and line/paragraph
+separators but misses an isolated bidi override. Close that gap before
+claiming display parity. Machine data must retain the original value.
 No raw source, SQL, absolute paths or echoed inputs in error diagnostics.
 
 | CLI exit | MCP outcome | Agent action |
@@ -316,6 +325,17 @@ facts with fresh rebuilds and both renderers, including errors.
   Test 60000/60001 data bytes and 262144/262145 framed bytes independently
   with injected overhead if needed. Check notification silence, oversized
   input recovery, escaped string IDs and a clean request after each error.
+- Inject two otherwise valid hits with a 32770-byte second key after
+  id: and data under 60000 bytes. Search returns one, omitted 1,
+  nextOffset 1. Pinned offset 1 fails with RESULT_TOO_LARGE. Symbol
+  stays ambiguous with one choice and one omitted.
+- On the original pair run context mint --snapshot-only with source access
+  trapped. Require AMBIGUOUS_TARGET, unchecked, two projected choices in
+  x.ts then y.ts order, total 2, omitted 0, zero source reads, no span
+  keys or excerpts and no adjacency advances in either adapter.
+- Use a path with U+202E between a and b.ts and no other controls.
+  Require visible literal `\u202e` in human hits and error choices,
+  no raw override there and the original scalar in decoded JSON and MCP.
 - Replay Context repeated calls, emoji, CRLF, budget edges and interrupted
   probes. Require both reasons in one excerpt. Impact depth two must reach
   Send through Bill in its opening case. Limit one leaves unknown tail,
