@@ -1,0 +1,5 @@
+Package {
+    name: "context"
+    toolchain: "0.0.19"
+    entry: "context.main"
+}

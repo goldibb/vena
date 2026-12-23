@@ -1,0 +1,147 @@
+namespace context
+
+priv struct Source { path: str = "p.go", text: str, digest: str = "verified" }
+
+@derive(Copy, Eq)
+priv enum Visibility { Exported, Local, Unknown }
+
+priv struct Decl {
+    id: str
+    file: u64 = 0
+    extent: Span
+    name: Span
+    signature: Option<Span> = .None
+    body: Option<u64> = .None
+    visibility: Visibility = .Unknown
+    module: bool = false
+}
+
+@derive(Eq)
+priv struct Call {
+    id: str
+    source: u64
+    target: u64
+    site: Span
+    rule: str = "direct"
+    callback: bool = false
+    binding: Option<str> = .None
+    safeLine: Option<Span> = .None
+}
+
+priv struct Image {
+    sizes: Sizes = Sizes {}
+    extractionGaps: Option<u64> = .None
+    unsupportedRoles: Option<u64> = .None
+    files: Vec<Source>
+    decls: Vec<Decl>
+    calls: Vec<Call> = []
+    token: str = "pinned"
+    provider: str = "syntax-v2"
+    schema: u64 = 1
+    ordered: bool = true
+    incomingGaps: Option<u64> = .None
+    outgoingGaps: Option<u64> = .None
+}
+
+priv fn contains_range(outer: Span, inner: Span) -> bool {
+    outer.start <= inner.start && inner.start < inner.end && inner.end <= outer.end
+}
+
+priv fn valid(text: str, r: Span) -> bool {
+    r.start < r.end && r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
+}
+
+priv fn checked_decl(text: str, d: Decl) -> bool {
+    if !valid(text, d.extent) { return false }
+    if d.module { return d.signature.is_none() }
+    if !valid(text, d.name) || !contains_range(d.extent, d.name) { return false }
+    if d.body is .Some(b) {
+        if b < d.name.end || b >= d.extent.end || !text.is_char_boundary(b) { return false }
+    }
+    if d.signature is .Some(s) {
+        if !valid(text, s) || !contains_range(s, d.name) || s.start != d.extent.start { return false }
+        if d.body is .Some(b) { return s.end <= b }
+        return s == d.extent
+    }
+    true
+}
+
+priv fn checked_line(text: str, owner: Span, site: Span, line: Span) -> bool {
+    if !valid(text, line) || !contains_range(line, site) { return false }
+    if line.start > 0 && text.byte(line.start - 1) != '\n' { return false }
+    if line.end < text.len() && text.byte(line.end - 1) != '\n' { return false }
+    for i in line.start..line.end {
+        let c = text.byte(i)
+        if c == '\n' && i + 1 != line.end { return false }
+        if i < owner.start || i >= owner.end {
+            if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+        }
+    }
+    true
+}
+
+priv struct Streams {
+    incoming: Vec<u64> = []
+    outgoing: Vec<u64> = []
+}
+
+// Role and relation are constant. Site IDs uniquely determine endpoints.
+priv fn compare_calls(image: Image, a: Call, b: Call) -> Ordering {
+    let x = image.files[image.decls[a.source].file].path
+    let y = image.files[image.decls[b.source].file].path
+    if x != y { return x.cmp(y) }
+    if a.site.start != b.site.start { return a.site.start.cmp(b.site.start) }
+    if a.site.end != b.site.end { return a.site.end.cmp(b.site.end) }
+    a.id.cmp(b.id)
+}
+
+priv fn publish(image: Image, focus: u64) -> Option<Streams> {
+    let paths = Set.new<str>()
+    for f in image.files {
+        if f.path.is_empty() || f.digest.is_empty() || !paths.insert(f.path.clone()) { return .None }
+    }
+    let ids = Set.new<str>()
+    for d in image.decls {
+        if d.id.is_empty() || !ids.insert(d.id.clone()) || d.file >= image.files.len() { return .None }
+        if !checked_decl(image.files[d.file].text, d) { return .None }
+    }
+    let seen = Map.new<str, u64>()
+    let rows = Streams {}
+    for i in 0..image.calls.len() {
+        let c = image.calls[i]
+        if c.id.is_empty() || c.rule.is_empty() || c.source >= image.decls.len() || c.target >= image.decls.len() { return .None }
+        if seen.lookup(c.id) is .Some(previous) {
+            if image.calls[previous] != c { return .None }
+            continue
+        }
+        seen.insert(c.id.clone(), i)
+        let src = image.decls[c.source]
+        let text = image.files[src.file].text
+        if image.decls[c.target].module || !contains_range(src.extent, c.site) || !valid(text, c.site) { return .None }
+        if c.safeLine is .Some(line) {
+            if !checked_line(text, src.extent, c.site, line) { return .None }
+        }
+        if c.source == focus { rows.outgoing.push(i) }
+        if c.target == focus { rows.incoming.push(i) }
+    }
+    rows.incoming.sort_by { a, b => compare_calls(image, image.calls[a], image.calls[b]) }
+    rows.outgoing.sort_by { a, b => compare_calls(image, image.calls[a], image.calls[b]) }
+    .Some(rows)
+}
+
+// Supplied by the synthetic publisher before deduplication.
+@derive(Copy)
+priv struct Sizes {
+    steps: u64 = 0
+    largestFact: u64 = 0
+    totalFacts: u64 = 0
+    declarations: u64 = 0
+    decisions: u64 = 0
+}
+
+priv fn within_limits(image: Image) -> bool {
+    let n = image.sizes
+    n.steps <= 500000 && n.largestFact <= 1048576 && n.totalFacts <= 67108864 &&
+        std.num.max(n.declarations, image.decls.len()) <= 100000 &&
+        std.num.max(n.decisions, image.calls.len()) <= 250000
+}

@@ -1,0 +1,204 @@
+namespace context
+
+@derive(Copy, Eq)
+priv enum Task { Understand, Callers, Dependencies }
+
+@derive(Copy)
+priv struct Request {
+    task: Task = .Understand
+    budget: u64 = 4000
+    strict: bool = true
+    work: u64 = 204
+    focus: u64 = 0
+}
+
+priv struct Direction {
+    state: str = "unevaluated"
+    cause: str = "blocked_tier"
+    more: Option<bool> = .None
+    remaining: Option<u64> = .None
+    gaps: Option<u64> = .None
+    inspected: u64 = 0
+}
+
+priv struct Report {
+    error: str = ""
+    schema: str = "context-prototype-v1"
+    policy: str = "site-v1"
+    codec: str = "compact-v1"
+    unit: str = "utf8_bytes"
+    tokenError: str = "unknown"
+    scope: str = "discovery"
+    task: Task = .Understand
+    resolved: str = ""
+    snapshot: str = ""
+    strict: bool = true
+    budget: u64 = 0
+    used: u64 = 0
+    remaining: u64 = 0
+    framing: bool = false
+    truncated: bool = false
+    results: Option<str> = .None
+    incoming: Direction = Direction {}
+    outgoing: Direction = Direction {}
+    extractionGaps: Option<u64> = .None
+    unsupportedRoles: Option<u64> = .None
+    steps: u64 = 0
+    included: u64 = 0
+    unchecked: u64 = 0
+    noSpan: u64 = 0
+    resultLimit: u64 = 0
+    overBudget: u64 = 0
+    signatures: u64 = 0
+    lines: u64 = 0
+}
+
+priv fn reason(image: Image, owner: Decl, role: str, form: str, edge: Option<u64>, limit: u64) -> str {
+    let out = "{\"id\":"
+    if !quote_into(mut out, owner.id, limit) { return "" }
+    out.push(",\"role\":\"$role\",\"form\":\"$form\",\"provider\":")
+    if !quote_into(mut out, image.provider, limit) { return "" }
+    if edge is .Some(i) {
+        let c = image.calls[i]
+        out.push(",\"rule\":")
+        if !quote_into(mut out, c.rule, limit) { return "" }
+        out.push(",\"siteId\":")
+        if !quote_into(mut out, c.id, limit) { return "" }
+        out.push(",\"sitePath\":")
+        if !quote_into(mut out, image.files[image.decls[c.source].file].path, limit) { return "" }
+        out.push(",\"siteStart\":")
+        std.text.push_u64(mut out, c.site.start)
+        out.push(",\"siteEnd\":")
+        std.text.push_u64(mut out, c.site.end)
+        out.push(",\"siteRole\":\"call\",\"relation\":\"call\",\"callback\":")
+        out.push(std.json.encode(c.callback))
+        out.push(",\"binding\":")
+        if c.binding is .Some(id) {
+            if !quote_into(mut out, id, limit) { return "" }
+        } else { out.push("null") }
+    }
+    out.push("}")
+    out
+}
+
+priv fn offer(mut p: Pack, mut report: Report, image: Image, d: Decl, role: str, edge: Option<u64>) -> bool {
+    let budget = p.budget
+    let full = !d.module && (role == "incoming" || (role == "target" && report.task == .Understand && d.body.is_some()))
+    let outcome = Outcome.Missing
+    if full {
+        outcome = trial(mut p, image.files, d.file, d.extent, reason(image, d, role, "declaration", edge, budget))
+        if outcome == .Accepted { return true }
+    }
+    let form = "signature"
+    let range = d.signature
+    if role == "incoming" {
+        form = "line"
+        if edge is .Some(i) { range = image.calls[i].safeLine }
+    }
+    if range is .Some(r) {
+        if !full || r != d.extent {
+            let next = trial(mut p, image.files, d.file, r, reason(image, d, role, form, edge, budget))
+            if next == .Accepted {
+                if full {
+                    if form == "line" { report.lines += 1 } else { report.signatures += 1 }
+                }
+                return true
+            }
+            if outcome != .Budget { outcome = next }
+        }
+    }
+    if outcome == .Missing { report.noSpan += 1 }
+    else if outcome == .Count { report.resultLimit += 1; report.truncated = true }
+    else { report.overBudget += 1; report.truncated = true }
+    false
+}
+
+priv fn drain(mut p: Pack, mut report: Report, image: Image, rows: Vec<u64>, incoming: bool, work: u64) -> Direction {
+    let dir = Direction { state: "unknown", cause: "work" }
+    if report.steps < work {
+        report.steps += 1
+        dir.gaps = if incoming { image.incomingGaps } else { image.outgoingGaps }
+        while report.steps < work {
+            report.steps += 1
+            if dir.inspected == rows.len() {
+                dir.state = "complete"
+                dir.cause = "eof"
+                dir.more = .Some(false)
+                dir.remaining = .Some(0)
+                return dir
+            }
+            if dir.inspected == 100 {
+                dir.state = "observed_more"
+                dir.cause = "cap"
+                dir.more = .Some(true)
+                break
+            }
+            let i = rows[dir.inspected]
+            dir.inspected += 1
+            let call = image.calls[i]
+            if incoming {
+                let _ = offer(mut p, mut report, image, image.decls[call.source], "incoming", .Some(i))
+            } else {
+                let _ = offer(mut p, mut report, image, image.decls[call.target], "outgoing", .Some(i))
+            }
+        }
+    }
+    report.truncated = true
+    dir
+}
+
+priv fn select(image: Image, q: Request) -> Report {
+    if q.budget < 1 || q.budget > 16000 { return Report { error: "INVALID_ARGUMENT" } }
+    if !compatible(image) { return Report { error: "INDEX_UNAVAILABLE" } }
+    if !within_limits(image) { return Report { error: "PREPARATION_LIMIT" } }
+    if q.focus >= image.decls.len() || image.decls[q.focus].module { return Report { error: "TARGET_NOT_FOUND" } }
+    if image.decls[q.focus].id.is_empty() { return Report { error: "INDEX_UNAVAILABLE" } }
+    // Build the synthetic projection once, outside the bounded reader.
+    if !q.strict { return read_pinned(image, q, Streams {}) }
+    let .Some(rows) = publish(image, q.focus) else { return Report { error: "INDEX_UNAVAILABLE" } }
+    read_pinned(image, q, rows)
+}
+
+priv fn read_pinned(image: Image, q: Request, rows: Streams) -> Report {
+    let target = image.decls[q.focus]
+    let report = Report { task: q.task, budget: q.budget, resolved: target.id.clone(), snapshot: image.token.clone(),
+        extractionGaps: image.extractionGaps, unsupportedRoles: image.unsupportedRoles,
+        strict: q.strict, framing: q.budget == 1, truncated: q.budget == 1 }
+    let p = Pack { budget: q.budget }
+    if !q.strict { report.unchecked = 1 }
+    else if !report.framing {
+        if offer(mut p, mut report, image, target, "target", .None) {
+            if !image.ordered { return Report { error: "INDEX_UNAVAILABLE" } }
+            if q.task == .Dependencies {
+                report.outgoing = drain(mut p, mut report, image, rows.outgoing, false, q.work)
+                if report.outgoing.state == "complete" {
+                    report.incoming = drain(mut p, mut report, image, rows.incoming, true, q.work)
+                }
+            } else {
+                report.incoming = drain(mut p, mut report, image, rows.incoming, true, q.work)
+                if report.incoming.state == "complete" {
+                    report.outgoing = drain(mut p, mut report, image, rows.outgoing, false, q.work)
+                }
+            }
+        }
+    }
+    report.included = p.reasons.len()
+    if report.included == 0 {
+        report.incoming.cause = if q.strict { "anchor_missing" } else { "unchecked" }
+        report.outgoing.cause = report.incoming.cause.clone()
+    }
+    if !report.framing {
+        let data = render(p)
+        if data.len() != p.used || p.used > q.budget { return Report { error: "INDEX_UNAVAILABLE" } }
+        report.results = .Some(data)
+        report.used = p.used
+    }
+    report.remaining = q.budget - report.used
+    report
+}
+
+priv fn sample() -> str {
+    select(fixture(), Request { task: .Callers }).results ?? ""
+}
+
+pub fn main() -> u8 { if sample().is_empty() { 1 } else { 0 } }

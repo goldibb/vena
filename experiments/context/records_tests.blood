@@ -1,0 +1,179 @@
+namespace context
+
+// A synthetic numeric stream. The last row points to the earliest declaration.
+priv fn fan(n: u64, incoming: bool) -> Image {
+    let source = Source { text: repeated(150) }
+    let module = Decl { id: "module", extent: span(0, 150), name: Span {}, module: true }
+    let image = Image { files: [source], decls: [go_decl("F", 0, 130), go_decl("H", 130, 142), module],
+        incomingGaps: .Some(1), outgoingGaps: .Some(2) }
+    for i in 0..n {
+        let start = 8 + n - i
+        image.calls.push(Call { id: "s$start", source: if incoming { 2 } else { 0 },
+            target: if incoming || start == 110 { 0 } else { 1 }, site: span(start, start + 1),
+            safeLine: if incoming { .Some(span(0, 150)) } else { .None } })
+    }
+    image
+}
+
+test "B numeric prefix and probe precede declaration order, tied rows use ID" {
+    for incoming in [true, false] {
+        let image = fan(102, incoming)
+        let rows = publish(image, 0) ?? Streams {}
+        let order = if incoming { rows.incoming.clone() } else { rows.outgoing.clone() }
+        assert order.len() == 102
+        for i in 0..102 { assert image.calls[order[i]].site.start == i + 9 }
+        let task = if incoming { Task.Callers } else { Task.Dependencies }
+        let r = select(image, Request { task })
+        assert balanced(r) && r.steps == 102 && r.truncated
+        let first = if incoming { r.incoming.clone() } else { r.outgoing.clone() }
+        let second = if incoming { r.outgoing.clone() } else { r.incoming.clone() }
+        assert first.inspected == 100 && first.state == "observed_more" && first.more == .Some(true)
+        assert second.state == "unevaluated" && second.gaps.is_none()
+        let tied = image.calls[101].clone()
+        tied.id = "a"
+        image.calls.push(tied)
+        let sorted = publish(image, 0) ?? Streams {}
+        let index = if incoming { sorted.incoming[0] } else { sorted.outgoing[0] }
+        assert image.calls[index].id == "a"
+        image.ordered = false
+        assert select(image, Request { task }).error == "INDEX_UNAVAILABLE"
+    }
+}
+
+test "C EOF, positive probe and interrupted tails in either direction" {
+    for incoming in [true, false] {
+        let task = if incoming { Task.Callers } else { Task.Dependencies }
+        let image = fan(100, incoming)
+        let budgets: Vec<u64> = [1, 101, 204]
+        for work in budgets {
+            let r = select(image, Request { task, work })
+            let first = if incoming { r.incoming.clone() } else { r.outgoing.clone() }
+            let second = if incoming { r.outgoing.clone() } else { r.incoming.clone() }
+            assert balanced(r) && first.gaps.is_some()
+            assert first.inspected == (if work == 1 { 0 } else { 100 })
+            if work == 204 {
+                assert first.state == "complete" && first.more == .Some(false) && first.remaining == .Some(0)
+                assert second.state == "complete" && r.steps == 104
+            } else {
+                assert first.state == "unknown" && first.more.is_none() && first.remaining.is_none()
+                assert second.gaps.is_none() && r.truncated && r.steps == work
+            }
+        }
+        let capped = select(fan(101, incoming), Request { task })
+        assert balanced(capped) && capped.steps == 102
+        let first = if incoming { capped.incoming.clone() } else { capped.outgoing.clone() }
+        assert first.state == "observed_more" && first.inspected == 100 && first.remaining.is_none()
+        let empty = select(fan(3, !incoming), Request { task })
+        assert empty.steps == 7 && empty.incoming.inspected + empty.outgoing.inspected == 3
+    }
+}
+
+priv fn standalone(text: str, d: Decl) -> Image {
+    Image { files: [Source { text: text.clone() }], decls: [d.clone()] }
+}
+
+test "D verified Go, arrow and prototype spans, unsupported and corrupt facts" {
+    let go = Decl { id: "Z", extent: span(0, 35), name: span(5, 7), signature: .Some(span(0, 22)),
+        body: .Some(23), visibility: .Exported }
+    let image = standalone("func Ż(\n x int,\n) int { return x }", go)
+    assert (callers(image, 4000).results ?? "").contains("func Ż(\\n x int,\\n) int\"")
+    image.files[0].text = "func ż(\n x int,\n) int { return x }"
+    image.decls[0].visibility = .Local
+    assert (callers(image, 4000).results ?? "").contains("func ż")
+    image.decls[0].name.end = 6
+    assert callers(image, 4000).error == "INDEX_UNAVAILABLE"
+    image.decls[0] = go.clone()
+    image.decls[0].signature = .Some(span(0, 5))
+    assert callers(image, 4000).error == "INDEX_UNAVAILABLE"
+    image.decls[0].signature = .None
+    let r = callers(image, 4000)
+    assert balanced(r) && r.noSpan == 1 && !r.truncated && r.steps == 0
+    image.schema = 0
+    assert callers(image, 4000).error == "INDEX_UNAVAILABLE"
+    let proto = Decl { id: "f", extent: span(0, 28), name: span(9, 10), signature: .Some(span(0, 28)) }
+    assert callers(standalone("function f(x: number): void;", proto), 4000).included == 1
+    let arrow = standalone("export const f = (x: number) => x + 1;", Decl { id: "f", name: span(13, 14),
+        extent: span(13, 37), signature: .Some(span(13, 31)), body: .Some(32) })
+    assert (callers(arrow, 4000).results ?? "").contains("f = (x: number) =>\"")
+    arrow.decls[0].signature = .Some(span(13, 33))
+    assert callers(arrow, 4000).error == "INDEX_UNAVAILABLE"
+}
+
+priv fn large_caller(line: str) -> Image {
+    let image = fixture()
+    let text = "func A() {\n"
+    text.push(line)
+    text.push(repeated(1000))
+    text.push("\n}")
+    let owner = go_decl("A", 0, text.len())
+    owner.file = 1
+    image.files.push(Source { path: "a.go", text })
+    image.decls.push(owner)
+    image.calls = [Call { id: "first", source: 3, target: 0, site: span(11, 12) },
+        Call { id: "later", source: 1, target: 0, site: span(38, 39) }]
+    image
+}
+
+test "M missing lexical proof suppresses only the line, safe fallback preserves CRLF" {
+    for line in ["F() /*\n", "F() + `raw\n", "F() + `template\n", "F() }; func B() {\n"] {
+        let image = large_caller(line)
+        let r = callers(image, 600)
+        assert balanced(r) && r.overBudget == 1 && r.included == 2 && r.lines == 0
+        assert (r.results ?? "").contains("func G")
+        image.decls[3].module = true
+        image.decls[3].signature = .None
+        let module = callers(image, 600)
+        assert module.noSpan == 1 && module.included == 2 && !module.truncated
+    }
+    let image = large_caller("F()\r\n")
+    image.calls[0].safeLine = .Some(span(11, 16))
+    let safe = callers(image, 600)
+    assert balanced(safe) && safe.lines == 1 && safe.included == 2
+    assert (safe.results ?? "").contains("\"text\":\"F()\\r\\n\"")
+    image.calls[0].safeLine = .Some(span(11, 14))
+    assert callers(image, 600).error == "INDEX_UNAVAILABLE"
+    assert !checked_line("F(); G()\n", span(0, 3), span(0, 1), span(0, 9))
+}
+
+test "E final drift suppresses hits, misses, ambiguity and stale token errors" {
+    let a = Attempt { image: fixture() }
+    let q = Request {}
+    assert observe([a.clone()], q, "other", .None).error == "INDEX_UNAVAILABLE"
+    assert observe([a.clone()], q, "checkout", .Some("old")).error == "STALE_CONTEXT"
+    a.verified = false
+    assert observe([a.clone()], q, "checkout", .Some("old")).error == "STALE_INDEX"
+    a.verified = true
+    a.unchanged = false
+    for focus in [q.focus, 99] {
+        let r = observe([a.clone()], Request { focus }, "checkout", .None)
+        assert r.error == "STALE_INDEX" && r.results.is_none()
+    }
+    a.ambiguous = true
+    assert observe([a.clone()], q, "checkout", .None).error == "STALE_INDEX"
+    assert observe([a.clone()], q, "checkout", .Some("old")).error == "STALE_INDEX"
+}
+
+test "F retries discard staged evidence, pin one image and stop at four" {
+    let busy = Attempt { image: fixture(), busyAtRelease: true }
+    let fresh = Attempt { image: leaf() }
+    fresh.image.token = "next"
+    let q = Request {}
+    let pinned = observe([Attempt { image: fixture() }, fresh.clone()], q, "checkout", .None)
+    assert pinned.snapshot == "pinned" && pinned.included == 4
+    let r = observe([busy.clone(), busy.clone(), busy.clone(), fresh.clone()], q, "checkout", .None)
+    assert r.snapshot == "next" && r.included == 1
+    let failed = observe([busy.clone(), busy.clone(), busy.clone(), busy.clone(), fresh.clone()], q, "checkout", .None)
+    assert failed.error == "INDEX_BUSY" && failed.results.is_none() && failed.used == 0
+}
+
+test "N publisher counters are inclusive and precede traversal" {
+    let image = fixture()
+    image.sizes = Sizes { steps: 500000, largestFact: 1048576, totalFacts: 67108864, declarations: 100000, decisions: 250000 }
+    assert callers(image, 4000).included == 4
+    for sizes in [Sizes { steps: 500001 }, Sizes { largestFact: 1048577 }, Sizes { totalFacts: 67108865 },
+                  Sizes { declarations: 100001 }, Sizes { decisions: 250001 }] {
+        image.sizes = sizes
+        let r = callers(image, 4000)
+        assert r.error == "PREPARATION_LIMIT" && r.results.is_none() && r.steps == 0
+    }
+}

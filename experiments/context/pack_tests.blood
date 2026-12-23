@@ -1,0 +1,85 @@
+namespace context
+
+priv fn repeated(n: u64) -> str {
+    let s = ""
+    for _ in 0..n { s.push("x") }
+    s
+}
+
+test "G after the cap containment adds a reason and a bridge frees a slot" {
+    let files: Vec<Source> = [Source { text: repeated(304) }]
+    let limits: Vec<u64> = [2, 100]
+    for limit in limits {
+        let p = Pack { budget: if limit == 2 { 16000 } else { 100000 }, limit }
+        let why = reason(fixture(), go_decl("F", 10, 26), "target", "signature", .None, 4000)
+        for i in 0..limit {
+            assert trial(mut p, files, 0, span(3*i, 3*i+2), why) == .Accepted
+        }
+        let prior = render(p)
+        assert trial(mut p, files, 0, span(301, 302), why) == .Count
+        assert render(p) == prior && p.used == prior.len()
+        let contained = p.clone()
+        assert trial(mut contained, files, 0, span(0, 1), why) == .Accepted
+        assert contained.pieces.len() == limit && contained.reasons.len() == limit + 1
+        assert contained.used == render(contained).len()
+        assert trial(mut p, files, 0, span(1, 4), why) == .Accepted
+        assert p.pieces.len() == limit - 1 && p.reasons.len() == limit + 1
+        assert p.used == render(p).len()
+    }
+}
+
+test "H rollback preserves ranges, cached charges, reasons and fallback accounting" {
+    let image = fixture()
+    image.files[0].text = "abcdefghijkl"
+    image.decls[1].extent = span(4, 9)
+    image.calls[0].binding = .Some(repeated(100))
+    let p = Pack { budget: 4000 }
+    assert trial(mut p, image.files, 0, span(0, 5), "1") == .Accepted
+    assert trial(mut p, image.files, 0, span(8, 12), "2") == .Accepted
+    let before = render(p)
+    let why = reason(image, image.decls[1], "incoming", "declaration", .Some(0), 4000)
+    let expected = "[{\"path\":\"p.go\",\"start\":0,\"end\":12,\"text\":\"abcdefghijkl\",\"why\":[1,2,$why]}]"
+    let exact = p.clone()
+    exact.budget = expected.len()
+    let report = Report {}
+    assert offer(mut exact, mut report, image, image.decls[1], "incoming", .Some(0))
+    assert render(exact) == expected && exact.used == expected.len()
+    p.budget = expected.len() - 1
+    assert !offer(mut p, mut report, image, image.decls[1], "incoming", .Some(0))
+    assert render(p) == before && p.used == before.len() && p.textEncodes == 2
+    assert report.overBudget == 1 && report.lines == 0
+    image.calls[0].safeLine = .Some(span(4, 5))
+    // A longer gap makes the union more expensive than two objects.
+    image.files[0].text = repeated(112)
+    image.decls[1].extent = span(4, 109)
+    p = Pack { budget: 4000 }
+    assert trial(mut p, image.files, 0, span(0, 5), "1") == .Accepted
+    assert trial(mut p, image.files, 0, span(108, 112), "2") == .Accepted
+    let fallback = Report {}
+    p.budget = p.used + why.len()
+    assert offer(mut p, mut fallback, image, image.decls[1], "incoming", .Some(0))
+    assert fallback.lines == 1 && fallback.overBudget == 0
+    assert !render(p).contains("declaration") && p.used == render(p).len()
+}
+
+test "H adjacent and cross-file equal text stay separate, merged ranks interleave" {
+    let files: Vec<Source> = [Source { text: "xxxx" }, Source { text: "xx", path: "b" }]
+    let p = Pack { budget: 4000 }
+    assert trial(mut p, files, 0, span(0, 2), "1") == .Accepted
+    assert trial(mut p, files, 0, span(2, 4), "2") == .Accepted
+    assert trial(mut p, files, 1, span(0, 2), "3") == .Accepted
+    assert trial(mut p, files, 0, span(1, 2), "4") == .Accepted
+    assert p.pieces.len() == 3
+    assert trial(mut p, files, 0, span(1, 3), "5") == .Accepted
+    assert render(p).contains("\"why\":[1,2,4,5]")
+    assert p.used == render(p).len()
+}
+
+test "J repeated containment encodes the shared text once" {
+    let files: Vec<Source> = [Source { text: repeated(10000) }]
+    let p = Pack { budget: 16000 }
+    for i in 0..100 {
+        assert trial(mut p, files, 0, span(i, 10000), "1") == .Accepted
+    }
+    assert p.textEncodes == 1 && p.used == render(p).len()
+}

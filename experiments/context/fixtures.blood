@@ -1,0 +1,22 @@
+namespace context
+
+priv fn opening() -> str {
+    "package p\nfunc F() { H() }\nfunc G() { F(); F() }\nfunc H() {}\n"
+}
+
+priv fn go_decl(id: str, start: u64, end: u64) -> Decl {
+    Decl { id: id.clone(), extent: span(start, end), name: span(start + 5, start + 6),
+        signature: .Some(span(start, start + 8)), body: .Some(start + 9), visibility: .Exported }
+}
+
+priv fn fixture() -> Image {
+    Image {
+        files: [Source { text: opening() }]
+        decls: [go_decl("F", 10, 26), go_decl("G", 27, 48), go_decl("H", 49, 60)]
+        calls: [
+            Call { id: "b", source: 1, target: 0, site: span(43, 44) },
+            Call { id: "h", source: 0, target: 2, site: span(21, 22) },
+            Call { id: "a", source: 1, target: 0, site: span(38, 39) }
+        ]
+    }
+}

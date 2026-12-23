@@ -1,0 +1,133 @@
+namespace context
+
+@derive(Copy, Eq)
+priv struct Span { start: u64 = 0, end: u64 = 0 }
+
+priv fn span(start: u64, end: u64) -> Span { Span { start, end } }
+
+priv struct Piece {
+    file: u64
+    range: Span
+    prefix: str
+    ranks: Vec<u64> = []
+    cost: u64
+}
+
+priv struct Pack {
+    budget: u64
+    limit: u64 = 100
+    used: u64 = 2
+    pieces: Vec<Piece> = []
+    reasons: Vec<str> = []
+    textEncodes: u64 = 0
+}
+
+priv fn render(p: Pack) -> str {
+    let out = "["
+    for i in 0..p.pieces.len() {
+        if i > 0 { out.push(",") }
+        let piece = p.pieces[i]
+        out.push(piece.prefix)
+        for j in 0..piece.ranks.len() {
+            if j > 0 { out.push(",") }
+            out.push(p.reasons[piece.ranks[j]])
+        }
+        out.push("]}")
+    }
+    out.push("]")
+    out
+}
+
+priv fn overlaps(piece: Piece, file: u64, r: Span) -> bool {
+    piece.file == file && piece.range.start < r.end && r.start < piece.range.end
+}
+
+@derive(Copy, Eq)
+priv enum Outcome { Accepted, Count, Budget, Missing }
+
+// Winners are pairwise disjoint, so every member of the union intersects
+// the new range directly. Keep the original pieces until both checks pass.
+priv fn trial(mut p: Pack, files: Vec<Source>, file: u64, r: Span, why: str) -> Outcome {
+    let union = r
+    let hits: u64 = 0
+    let removed: u64 = 0
+    let ranks: Vec<u64> = []
+    let first = p.pieces.len()
+    for i in 0..p.pieces.len() {
+        let piece = p.pieces[i]
+        if overlaps(piece, file, r) {
+            first = std.num.min(first, i)
+            hits += 1
+            removed += piece.cost
+            union.start = std.num.min(union.start, piece.range.start)
+            union.end = std.num.max(union.end, piece.range.end)
+        }
+    }
+    let count = p.pieces.len() + 1 - hits
+    if count > p.limit { return .Count }
+    let base = p.used - removed - std.num.max(p.pieces.len(), 1) + count
+    // Empty reason is the encoder's overflow sentinel. Count has precedence.
+    if why.is_empty() || base + why.len() + (union.end - union.start) > p.budget { return .Budget }
+    if hits == 1 && p.pieces[first].range == union {
+        let cost = removed + 1 + why.len()
+        if base + cost > p.budget { return .Budget }
+        p.pieces[first].ranks.push(p.reasons.len())
+        p.pieces[first].cost = cost
+        p.used = base + cost
+    } else {
+        let extra = why.len() + 2
+        for piece in p.pieces {
+            if overlaps(piece, file, r) {
+                for rank in piece.ranks {
+                    ranks.push(rank)
+                    extra += 1 + p.reasons[rank].len()
+                }
+            }
+        }
+        let src = files[file]
+        if base + extra + src.path.len() + union.end - union.start > p.budget { return .Budget }
+        let prefix = "{\"path\":"
+        let limit = p.budget - base - extra
+        if !quote_into(mut prefix, src.path, limit) { return .Budget }
+        prefix.push(",\"start\":")
+        std.text.push_u64(mut prefix, union.start)
+        prefix.push(",\"end\":")
+        std.text.push_u64(mut prefix, union.end)
+        prefix.push(",\"text\":")
+        if !quote_into(mut prefix, src.text[union.start..union.end], limit) { return .Budget }
+        prefix.push(",\"why\":[")
+        let cost = prefix.len() + extra
+        if base + cost > p.budget { return .Budget }
+        ranks.sort()
+        ranks.push(p.reasons.len())
+        let added = Piece { file, range: union, prefix, ranks, cost }
+        if hits == 0 {
+            p.pieces.push(added)
+        } else {
+            let old = std.mem.take(mut p.pieces)
+            for piece in move old {
+                if !overlaps(piece, file, r) { p.pieces.push(piece) }
+                else if p.pieces.len() == first { p.pieces.push(added.clone()) }
+            }
+        }
+        p.used = base + cost
+        p.textEncodes += 1
+    }
+    p.reasons.push(why.clone())
+    .Accepted
+}
+
+// Never materialize escaped untrusted strings beyond the remaining budget.
+priv fn quote_into(mut out: str, value: str, limit: u64) -> bool {
+    if out.len() + 2 + value.len() > limit { return false }
+    let size = out.len() + 2
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c == 34 || c == 92 || c == 8 || c == 9 || c == 10 || c == 12 || c == 13 { size += 2 }
+        else if c < 32 { size += 6 }
+        else { size += 1 }
+        if size > limit { return false }
+    }
+    out.push(std.json.encode(value))
+    true
+}

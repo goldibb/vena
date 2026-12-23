@@ -1,0 +1,34 @@
+namespace context
+
+// A synthetic reader supplies verification outcomes, never raw filesystem
+// handles. Each attempt owns its pinned image and final verification result.
+priv struct Attempt {
+    image: Image
+    root: str = "checkout"
+    verified: bool = true
+    unchanged: bool = true
+    busyAtRelease: bool = false
+    ambiguous: bool = false
+}
+
+priv fn observe(attempts: Vec<Attempt>, q: Request, root: str, token: Option<str>) -> Report {
+    if q.budget < 1 || q.budget > 16000 { return Report { error: "INVALID_ARGUMENT" } }
+    for i in 0..std.num.min(attempts.len(), 4) {
+        let a = attempts[i]
+        if a.root != root || !compatible(a.image) { return Report { error: "INDEX_UNAVAILABLE" } }
+        if q.strict && !a.verified { return Report { error: "STALE_INDEX" } }
+        let staged = if token.is_some() && token != .Some(a.image.token.clone()) {
+            Report { error: "STALE_CONTEXT" }
+        } else if a.ambiguous {
+            Report { error: "AMBIGUOUS_TARGET" }
+        } else { select(a.image, q) }
+        if a.busyAtRelease { continue }
+        if q.strict && !a.unchanged { return Report { error: "STALE_INDEX" } }
+        return staged
+    }
+    Report { error: "INDEX_BUSY" }
+}
+
+priv fn compatible(image: Image) -> bool {
+    image.schema == 1 && !image.token.is_empty() && (image.provider == "syntax-v2" || image.provider == "syntax")
+}
