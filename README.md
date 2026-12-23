@@ -101,9 +101,6 @@ sh tests/paths.sh
 sh tests/prepare.sh
 sh tests/index.sh
 python3 tests/mcp.py ./vena
-python3 tests/trace.py
-python3 tests/reasons.py ./vena
-python3 tests/diagnostics.py ./vena
 python3 tests/regressions.py ./vena
 python3 tests/publish.py
 python3 tests/worktree.py ./vena
