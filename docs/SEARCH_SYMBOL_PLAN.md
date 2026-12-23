@@ -131,7 +131,8 @@ function rows. Never diagnose a particular unsupported construct from a miss.
 ### Accepted read cost
 
 Owner decision of 2026-12-23. This slice keeps the full check and does not
-change the storage format.
+change the storage format. Gemini Neon raised the cost as finding P2 on
+`6733883`. The owner accepted it for this stage. Neon has not closed it.
 
 - **What is read.** Every search and every symbol lookup by name decodes the
   stored facts of every indexed file, one at a time, also with
