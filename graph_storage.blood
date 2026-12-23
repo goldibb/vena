@@ -1,5 +1,6 @@
 namespace vena
 
+priv const GRAPH_SYMBOL_SCHEMA: str = "CREATE TABLE graph_symbols(id TEXT PRIMARY KEY, path TEXT REFERENCES graph_files(path), name TEXT, kind TEXT, declaration TEXT)"
 priv const GRAPH_FORMAT: str = "vena-graph-v1"
 priv const GRAPH_RESOLVER: str = "syntax-v2"
 priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor11"
@@ -31,7 +32,7 @@ priv struct GraphState {
 priv fn graph_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE graph_meta(format TEXT, root TEXT, instance TEXT, generation INTEGER, manifest TEXT, resolver TEXT, token TEXT)")?
     let _ = db.exec("CREATE TABLE graph_files(path TEXT PRIMARY KEY, digest TEXT, extractor TEXT, facts TEXT)")?
-    let _ = db.exec("CREATE TABLE graph_symbols(id TEXT PRIMARY KEY, path TEXT REFERENCES graph_files(path), name TEXT, kind TEXT, declaration TEXT)")?
+    let _ = db.exec(GRAPH_SYMBOL_SCHEMA)?
     let _ = db.exec("CREATE TABLE graph_sites(id TEXT PRIMARY KEY, path TEXT REFERENCES graph_files(path), role TEXT, start_byte INTEGER, end_byte INTEGER, line_no INTEGER, owner TEXT REFERENCES graph_symbols(id), evidence TEXT)")?
     let _ = db.exec("CREATE TABLE graph_decisions(site TEXT REFERENCES graph_sites(id), path TEXT, relation TEXT, outcome TEXT, reason TEXT, alternatives TEXT, binding TEXT, provider TEXT, digest TEXT)")?
     let _ = db.exec("CREATE TABLE graph_lookups(probe TEXT, site TEXT REFERENCES graph_sites(id), relation TEXT)")?

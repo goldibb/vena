@@ -91,6 +91,13 @@ with tempfile.TemporaryDirectory() as tmp:
     assert page["omitted"] == page["nextOffset"] == 1
     choices = query("symbol", "save", error="AMBIGUOUS_TARGET")["error"]["choices"]
     assert paths(choices) == ["a.ts", "b.tsx"]
+    image = db.read_bytes()
+    with sqlite3.connect(db) as con:
+        assert con.execute("delete from graph_symbols where path='b.tsx' and name='save'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     expected = dict(id="id:0000000973796d626f6c2d76310000000374737800000005622e7473780000000000000005622e747378000000000000000866756e6374696f6e000000047361766500000000",
                     name="save", kind="function", language="tsx", path="b.tsx", package="", conditional=False,
                     visibility="local", line=1, nameSpan=[9, 13], declarationSpan=[0, 18], bodySpan=[16, 18])
@@ -283,6 +290,18 @@ with tempfile.TemporaryDirectory() as tmp:
     index()
     page = query("search", "large", "--limit", "100")
     assert 0 < len(page["results"]) == page["nextOffset"] == 90-page["omitted"] < 90
+    write({"left.ts": "function fanA() {} function fanC() {}", "right.ts": "function fanB() {}"})
+    index("right.ts", "left.ts")
+    assert paths(query("search", "fan")["results"]) == ["left.ts", "right.ts", "left.ts"]
+    write({"sig.ts": "function proto(x: string): string;", "impl.ts": "function proto() {}"})
+    index("impl.ts", "sig.ts")
+    assert len(query("symbol", "proto", error="AMBIGUOUS_TARGET")["error"]["choices"]) == 2
+    with sqlite3.connect(db) as con:
+        assert con.execute("select count(*) from vena_defs where name='proto'").fetchone() == (1,)
+        assert con.execute("delete from graph_symbols where path='sig.ts' and name='proto'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("symbol", "proto", mode, error="INDEX_UNAVAILABLE")
     write({"huge.ts": "function oversized"+"x"*17000+"() {}"})
     index()
     query("search", "oversized", error="RESULT_TOO_LARGE")
@@ -310,6 +329,9 @@ with tempfile.TemporaryDirectory() as tmp:
                 update_manifest(con)
         con.close()
         query("symbol", short["results"][0]["id"], "--snapshot-only", error="INDEX_UNAVAILABLE")
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "oversized", mode, error="INDEX_UNAVAILABLE")
+            query("search", "oversized", "--limit", "1", mode, error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
     for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
                 "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",

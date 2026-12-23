@@ -7,6 +7,10 @@ priv struct PublicationInfo {
 priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
     let format = check_format(mut db)?
     if !format.starts_with("vena-graph-") { fail .Unsupported }
+    // A page boundary can hide repeated keys. Require the publisher's
+    // primary key before relying on ID uniqueness anywhere in this image.
+    let schema = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'graph_symbols'")?
+    if schema.len() != 1 || text_cell(schema, 0, 0)? != GRAPH_SYMBOL_SCHEMA { fail .Corrupt }
     let snapshot = db.query("SELECT root FROM vena_snapshot")?
     if snapshot.len() != 1 || text_cell(snapshot, 0, 0)? != root { fail .Corrupt }
     let meta = db.query("SELECT format, root, resolver, instance, generation, manifest, token FROM graph_meta")?
