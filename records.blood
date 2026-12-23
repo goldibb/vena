@@ -1,0 +1,46 @@
+namespace vena
+
+// Slots of one native record. Keep in step with native/graph_ranges.h, go.c
+// and web.c. All ranges are half-open byte offsets into the parsed buffer.
+priv const NODE_KIND: u64 = 0
+priv const NODE_NAME_START: u64 = 1
+priv const NODE_NAME_END: u64 = 2
+priv const NODE_LINE: u64 = 3
+
+priv const GO_END: u64 = 4
+priv const GO_START: u64 = 5
+priv const GO_BODY_START: u64 = 6
+priv const GO_BODY_END: u64 = 7
+priv const GO_FLAGS: u64 = 8
+priv const GO_SIGNATURE_END: u64 = 9
+priv const GO_EXPOSURE: u64 = 10
+priv const GO_LINE_START: u64 = 11
+priv const GO_LINE_END: u64 = 12
+priv const GO_WIDTH: u64 = 13
+
+// An import stores its alias where other records keep the scope end.
+priv const WEB_SCOPE_END: u64 = 4
+priv const WEB_ALIAS_START: u64 = 4
+priv const WEB_ALIAS_END: u64 = 5
+priv const WEB_SPEC_START: u64 = 6
+priv const WEB_SPEC_END: u64 = 7
+priv const WEB_SCOPE_START: u64 = 8
+priv const WEB_BODY_END: u64 = 10
+priv const WEB_FLAGS: u64 = 11
+priv const WEB_SIGNATURE_END: u64 = 12
+priv const WEB_BODY_START: u64 = 13
+priv const WEB_EXPOSURE: u64 = 14
+priv const WEB_LINE_START: u64 = 15
+priv const WEB_LINE_END: u64 = 16
+priv const WEB_WIDTH: u64 = 17
+
+/// An unknown code yields an empty string, which declaration checks reject.
+priv fn exposure_name(code: u32) -> str {
+    match code {
+        0 => "local",
+        1 => "export",
+        2 => "default",
+        3 => "unknown",
+        _ => "",
+    }
+}

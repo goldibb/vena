@@ -1,6 +1,8 @@
 namespace vena
 
 priv const GRAPH_FORMAT: str = "vena-graph-v2"
+// The callers tables are the same in both formats. Only a refresh migrates.
+priv const GRAPH_PREVIOUS: str = "vena-graph-v1"
 priv const GRAPH_RESOLVER: str = "syntax-v2"
 priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor12"
 
@@ -50,8 +52,8 @@ priv fn load_graph(mut db: bsqlite.Database, root: str, mut state: GraphState) n
     if generation < 1 || generation == std.i64.MAX { fail .Corrupt }
     state.generation = generation.to_u64()
     let format = text_cell(meta, 0, 0)?
-    if format != GRAPH_FORMAT && format != "vena-graph-v1" { fail .Unsupported }
-    if format != GRAPH_FORMAT || !valid_schema(mut db)? {
+    if format != GRAPH_FORMAT && format != GRAPH_PREVIOUS { fail .Unsupported }
+    if format != GRAPH_FORMAT || !complete_extension(mut db)? {
         for table in ["streams", "preparation", "coverage", "seals"] {
             let _ = db.exec("DROP TABLE IF EXISTS graph_$table")?
         }
@@ -77,7 +79,7 @@ priv fn reuse_facts(mut db: bsqlite.Database, path: str) -> FileFacts needs { st
     std.json.decode<FileFacts>(encoded) ?? fail .Corrupt
 }
 
-priv fn add_symbols(mut db: bsqlite.Database, mut symbols: Symbols, path: str, facts: FileFacts) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn add_symbols(mut db: bsqlite.Database, mut p: Preparation, mut symbols: Symbols, path: str, facts: FileFacts) needs { std.sys.Fs } fails { bsqlite.Error } {
     let module_id = symbol_key(path, facts, "")
     let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, '', 'module', '')", [sql_text(module_id), sql_text(path)])?
     symbols.modules.insert(path.clone(), move module_id)
@@ -99,7 +101,9 @@ priv fn add_symbols(mut db: bsqlite.Database, mut symbols: Symbols, path: str, f
     for decl in facts.declarations {
         let id = symbol_key(path, facts, decl.name)
         if duplicate.contains(decl.name) { id.push("@${decl.start}") }
-        let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, ?, 'function', ?)", [sql_text(id), sql_text(path), sql_text(decl.name), sql_text(std.json.encode(decl))])?
+        let encoded = std.json.encode(decl)
+        charge(mut p, encoded.len(), 1)
+        let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, ?, 'function', ?)", [sql_text(id), sql_text(path), sql_text(decl.name), sql_text(encoded)])?
         symbols.owners.insert("$path:${decl.start}", id.clone())
         let key = name_key(path, facts.pkg, decl.name)
         let options = symbols.names.remove(key) ?? []
@@ -112,8 +116,8 @@ priv struct Evidence {
     id: str, path: str, digest: str, owner: str, copies: u64,
 }
 
-priv fn record_decision(mut db: bsqlite.Database, mut ext: Extension, site: UseSite, evidence: Evidence, relation: str, decision: Decision) needs { std.sys.Fs } fails { bsqlite.Error } {
-    extend_decision(mut ext, site, evidence, relation, decision)?
+priv fn record_decision(mut db: bsqlite.Database, mut ext: Extension, symbols: Symbols, site: UseSite, evidence: Evidence, relation: str, decision: Decision) needs { std.sys.Fs } fails { bsqlite.Error } {
+    extend_decision(mut ext, symbols, site, evidence, relation, decision)?
     let _ = db.exec_params("INSERT INTO graph_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
         sql_text(evidence.id), sql_text(evidence.path), sql_text(relation), sql_text(decision.outcome), sql_text(decision.reason),
         sql_text(std.json.encode(decision.alternatives)), sql_text(decision.binding), sql_text(GRAPH_RESOLVER), sql_text(evidence.digest)])?
@@ -144,24 +148,26 @@ priv fn add_sites(mut db: bsqlite.Database, mut ext: Extension, symbols: Symbols
         let id = "$path:$key"
         let owner = if site.owner.is_empty() { symbols.modules.lookup(path) ?? fail .Corrupt }
             else { symbols.owners.lookup("$path:${site.owner_start}") ?? fail .Corrupt }
+        let encoded = std.json.encode(site)
+        charge(mut ext.p, encoded.len(), copies)
         let _ = db.exec_params("INSERT INTO graph_sites VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
             sql_text(id), sql_text(path), sql_text(site.role), .Int(site.start.to_i64()), .Int(site.stop.to_i64()),
-            .Int(site.line.to_i64()), sql_text(owner), sql_text(std.json.encode(site))])?
+            .Int(site.line.to_i64()), sql_text(owner), sql_text(encoded)])?
         let evidence = Evidence { copies, id: id.clone(), path: path.clone(), digest: digest.clone(), owner: move owner }
         if site.role == "import" {
             let resolved = module_decision(symbols, path, site.spec)
-            record_decision(mut db, mut ext, site, evidence, "module", resolved)?
+            record_decision(mut db, mut ext, symbols, site, evidence, "module", resolved)?
             let binding = import_decision(symbols, path, site, resolved)
             if !site.type_only && duplicates.contains(site.spelling) {
                 binding = Decision { outcome: "unsupported", reason: "duplicate-import", module_count: resolved.probes.len(), probes: resolved.probes.clone() }
             }
-            record_decision(mut db, mut ext, site, evidence, "import", binding)?
+            record_decision(mut db, mut ext, symbols, site, evidence, "import", binding)?
             if site.type_only && values.contains(site.spelling) { continue }
             binding.binding = id.clone()
             imports.insert(site.spelling.clone(), move binding)
         } else {
             let result = resolve_use(symbols, imports, path, facts, site)
-            record_decision(mut db, mut ext, site, evidence, site.role, result)?
+            record_decision(mut db, mut ext, symbols, site, evidence, site.role, result)?
         }
     }
 }
@@ -177,15 +183,12 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
     for path in state.files.keys_view() {
         let facts = state.files.get_view(path) ?? fail .Corrupt
         let digest = state.digests.lookup(path) ?? fail .Corrupt
-        ext.p.declarations += facts.declarations.len()
-        check_preparation(ext.p)?
-        for decl in facts.declarations { charge(mut ext.p, std.json.encode(decl).len())? }
-        for site in facts.sites { charge(mut ext.p, std.json.encode(site).len())? }
         let encoded = std.json.encode(facts)
         let _ = db.exec_params("INSERT INTO graph_seals VALUES (?, ?)", [sql_text(path), sql_text(fact_seal(path, encoded))])?
         let _ = db.exec_params("INSERT INTO graph_files VALUES (?, ?, ?, ?)", [
             sql_text(path), sql_text(digest), sql_text(extraction_version(path)), sql_text(encoded)])?
-        add_symbols(mut db, mut symbols, path, facts)?
+        let unique = fold_declarations(mut ext.p, facts)?
+        add_symbols(mut db, mut ext.p, mut symbols, path, unique)?
         ext.coverage.insert(symbols.modules.lookup(path) ?? fail .Corrupt, Coverage {})
     }
     for owner in symbols.owners.keys_view() {

@@ -1,7 +1,5 @@
 namespace vena
 
-priv const GO_WIDTH: u64 = 13
-priv const GO_FLAGS: u64 = 8
 priv const GO_DOT_IMPORT: u32 = 1
 priv const GO_CONDITIONAL: u32 = 2
 priv const GO_RECORDS: u64 = 13107
@@ -55,7 +53,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
     let extra = if graph.scoped { GO_RECORDS } else { 0 }
     let buf = Vec.filled((GO_RECORDS + extra) * GO_WIDTH, 0u32)
     let count = GoParser.nodes(extra.to_u32(), std.bytes.of_str(src), mut buf)
-    if count < 0 || count.to_u64() < GO_WIDTH || count.to_u64() % GO_WIDTH != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
+    if count < 0 || count.to_u64() < GO_WIDTH || count.to_u64() % GO_WIDTH != 0 || count.to_u64() > buf.len() || buf[NODE_KIND] != 1 {
         return false
     }
     let imported: Set<str> = Set.new()
@@ -66,13 +64,13 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
     let uncertain = false
     for i in 0..(count.to_u64() / GO_WIDTH) {
         let offset = i * GO_WIDTH
-        let start = buf[offset + 1].to_u64()
-        let stop = buf[offset + 2].to_u64()
+        let start = buf[offset+NODE_NAME_START].to_u64()
+        let stop = buf[offset+NODE_NAME_END].to_u64()
         if start >= stop || stop > src.len() || !src.is_char_boundary(start) || !src.is_char_boundary(stop) {
             return false
         }
         let name = src[start..stop].clone()
-        match buf[offset] {
+        match buf[offset+NODE_KIND] {
             1 => {
                 if i != 0 || (!graph.package_name.is_empty() && graph.package_name != name) {
                     return false
@@ -84,24 +82,24 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
             2 => {
                 graph.definitions.push(Definition { path: path.clone(), name: name.clone(), visibility: "go" })
                 if !declare(mut graph.facts, src, Declaration {
-                    name: name.clone(), visibility: "go", start: buf[offset+1], stop: buf[offset+2], line: buf[offset+3],
-                    extent: buf[offset+5], end: buf[offset+4], body: buf[offset+6], body_end: buf[offset+7],
-                    signature_end: buf[offset+9], exposure: if buf[offset+10] == 1 { "export" } else { "local" }
+                    name: name.clone(), visibility: "go", start: buf[offset+NODE_NAME_START], stop: buf[offset+NODE_NAME_END], line: buf[offset+NODE_LINE],
+                    extent: buf[offset+GO_START], end: buf[offset+GO_END], body: buf[offset+GO_BODY_START], body_end: buf[offset+GO_BODY_END],
+                    signature_end: buf[offset+GO_SIGNATURE_END], exposure: exposure_name(buf[offset+GO_EXPOSURE])
                 }) { return false }
-                owner_start = buf[offset+1]
+                owner_start = buf[offset+NODE_NAME_START]
                 uncertain = buf[offset+GO_FLAGS] != 0 || (buf[GO_FLAGS] & GO_DOT_IMPORT) != 0
                 parameters = Set.new()
                 owner = move name
-                end = buf[offset + 4].to_u64()
+                end = buf[offset+GO_END].to_u64()
             },
             3 => {
                 if start < end {
                     let gap = if parameters.contains(name) { "parameter" } else if uncertain || imported.contains(name) { "scope" } else { "" }
-                    graph.facts.sites.push(UseSite { spelling: name.clone(), role: "call", start: buf[offset+1],
-                        stop: buf[offset+2], line: buf[offset+3], line_start: buf[offset+11], line_end: buf[offset+12], owner: owner.clone(), owner_start, gap: move gap })
+                    graph.facts.sites.push(UseSite { spelling: name.clone(), role: "call", start: buf[offset+NODE_NAME_START],
+                        stop: buf[offset+NODE_NAME_END], line: buf[offset+NODE_LINE], line_start: buf[offset+GO_LINE_START], line_end: buf[offset+GO_LINE_END], owner: owner.clone(), owner_start, gap: move gap })
                 }
                 if start < end && !parameters.contains(name) {
-                    let line = buf[offset + 3]
+                    let line = buf[offset+NODE_LINE]
                     graph.calls.push(Call { path: path.clone(), name: move name, spec: "", hit: Location { display: file.display.clone(), line, owner: owner.clone() } })
                 }
             },

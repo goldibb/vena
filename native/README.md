@@ -4,6 +4,7 @@ Build inputs only, no vendored dependencies. Preserve MIT copyright and permissi
 
 - [Tree-sitter 0.25.10](https://github.com/tree-sitter/tree-sitter/tree/da6fe9beb4f7f67beb75914ca8e0d48ae48d6406), MIT, Max Brunsfeld.
 - [Go grammar 0.25.0](https://github.com/tree-sitter/tree-sitter-go/tree/1547678a9da59885853f5f5cc8a99cc203fa2e2c), MIT, Max Brunsfeld. Generated parser ABI 15.
+- [Unicode Character Database 15.0.0](https://www.unicode.org/Public/15.0.0/ucd/), Unicode License V3, Unicode, Inc. The uppercase table is compiled into the binary, so ship the [notice](../docs/UNICODE-LICENSE.txt) with it. See [graph extensions](../docs/GRAPH_EXTENSIONS.md) for the generator.
 - [Blood 0.0.19](https://github.com/anomalyco/blood/tree/v0.0.19), MIT with component notices. See [research](../docs/RESEARCH.md).
 - [TypeScript and TSX 0.23.2](https://github.com/tree-sitter/tree-sitter-typescript/tree/f975a621f4e7f532fe322e13c4f79495e0a7b2e7), MIT, Max Brunsfeld (2017). Both generated parsers use ABI 14. Include the repository LICENSE for the parsers, scanners and shared header.
 

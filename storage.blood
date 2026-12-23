@@ -270,8 +270,9 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     if format.starts_with("vena-graph-") {
         if scope.root.is_empty() { return .None }
         let graph_meta = db.query("SELECT root, format FROM graph_meta")?
-        if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != scope.root ||
-            text_cell(graph_meta, 0, 1)? != GRAPH_FORMAT { return .None }
+        if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != scope.root { return .None }
+        let published = text_cell(graph_meta, 0, 1)?
+        if published != GRAPH_FORMAT && published != GRAPH_PREVIOUS { return .None }
     }
     let files: Set<str> = Set.new()
     let token = if strict || !scope.root.is_empty() {

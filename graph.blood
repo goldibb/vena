@@ -2,7 +2,7 @@ namespace vena
 
 /// Extraction is independent of the manifest. Offsets always refer to the
 /// exact hashed bytes. Zero body offsets denote a declaration without a body.
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 priv struct Declaration {
     name: str, visibility: str, start: u32, stop: u32, line: u32,
     extent: u32, end: u32, body: u32, body_end: u32,
@@ -86,16 +86,27 @@ test "graph spans reject invalid UTF-8 boundaries and empty identifiers" {
     assert checked_range("😀", 0, 4)
 }
 
+priv fn line_end(src: str, start: u32) -> u32 {
+    let at = start.to_u64()
+    while at < src.len() && src.byte(at) != 10 { at += 1 }
+    (if at < src.len() { at + 1 } else { at }).to_u32()
+}
+
 priv fn valid_facts(src: str, facts: FileFacts) -> bool {
     for decl in facts.declarations {
         if !valid_decl(src, decl) { return false }
     }
+    // Uses on one line share its range, so scan each line only once.
+    let lines: Map<u32, u32> = Map.new()
     for site in facts.sites {
         if web_span(src, site.start, site.stop) != .Some(site.spelling.clone()) { return false }
         if site.line_start != 0 || site.line_end != 0 {
             if !checked_range(src, site.line_start, site.line_end) || site.line_start > site.start || site.line_end < site.stop { return false }
             if site.line_start > 0 && src.byte(site.line_start.to_u64()-1) != 10 { return false }
-            if site.line_end.to_u64() != src.len() && src.byte(site.line_end.to_u64()-1) != 10 { return false }
+            if lines.lookup(site.line_start) != .Some(site.line_end) {
+                if line_end(src, site.line_start) != site.line_end { return false }
+                lines.insert(site.line_start, site.line_end)
+            }
         }
         if site.role == "import" {
             if web_span(src, site.imported_start, site.imported_end) != .Some(site.imported.clone()) ||

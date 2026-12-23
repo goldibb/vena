@@ -116,6 +116,7 @@ python3 tests/worktree.py ./vena
 python3 tests/concurrency.py ./vena
 python3 tests/discovery.py ./vena
 python3 tests/graph.py ./vena
+python3 tests/graph_extensions.py ./vena
 ```
 
 </details>

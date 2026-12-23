@@ -1,14 +1,15 @@
-#include <tree_sitter/api.h>
-#include <string.h>
 #include "graph_ranges.h"
 
-enum { GO_WIDTH = 13 };
+// In graph mode owner extents fill the line slots until mark_lines replaces them.
+enum { GO_END = NODE_LINE + 1, GO_START, GO_BODY_START, GO_BODY_END, GO_FLAGS,
+       GO_SIGNATURE_END, GO_EXPOSURE, GO_LINE_START, GO_LINE_END, GO_WIDTH };
 
 // Tree-sitter identifiers arrive in a UTF-8 checked Blood string.
 static bool exported(const uint8_t *p, size_t len) {
     static const uint32_t ranges[][2] = {
 #include "uppercase.inc"
     };
+    if (!len) return false;
     uint32_t c = p[0];
     if (c < 128) return c >= 'A' && c <= 'Z';
     size_t n = c < 224 ? 2 : c < 240 ? 3 : 4;
@@ -35,7 +36,6 @@ static bool directive(const uint8_t *p, const uint8_t *end, const char *word) {
 
 enum { GO_DOT_IMPORT = 1, GO_CONDITIONAL = 2 };
 
-// Graph extension after the five probe fields: node start, body range, scope flags.
 // A declaration anywhere in the function can make lexical lookup uncertain.
 // Mark the owner even if the use appears first.
 // All offsets refer to the caller's UTF-8 bytes. No native handle escapes.
@@ -62,13 +62,13 @@ int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *type = ts_node_type(node);
-        if (owner && ts_node_start_byte(node) >= owner[4]) owner = NULL;
+        if (owner && ts_node_start_byte(node) >= owner[GO_END]) owner = NULL;
         if (owner && (!strcmp(type, "short_var_declaration") ||
                       !strcmp(type, "var_spec") || !strcmp(type, "const_spec") ||
                       !strcmp(type, "type_spec") || !strcmp(type, "type_alias") ||
                       !strcmp(type, "range_clause") || !strcmp(type, "receive_statement") ||
                       !strcmp(type, "type_switch_statement") || !strcmp(type, "type_parameter_list")))
-            owner[8] = 1;
+            owner[GO_FLAGS] = 1;
         TSNode name = {0};
         uint32_t kind = 0;
         if (!pos && !strcmp(type, "comment")) {
@@ -89,14 +89,14 @@ int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint
                 name = path;
                 kind = 6;
             } else if (!strcmp(ts_node_type(name), "dot")) {
-                out[8] |= GO_DOT_IMPORT;
+                out[GO_FLAGS] |= GO_DOT_IMPORT;
             } else {
                 kind = 5;
             }
             if (!ts_node_is_null(path)) {
                 const uint8_t *lit = src + ts_node_start_byte(path);
                 size_t n = ts_node_end_byte(path) - ts_node_start_byte(path);
-                if ((n == 3 && lit[1] == 'C') || memchr(lit, 92, n)) out[8] |= GO_CONDITIONAL;
+                if ((n == 3 && lit[1] == 'C') || memchr(lit, 92, n)) out[GO_FLAGS] |= GO_CONDITIONAL;
             }
         } else if (!strcmp(type, "package_clause")) {
             uint32_t child_count = ts_node_named_child_count(node);
@@ -134,21 +134,23 @@ int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint
             }
             --*left;
             TSNode body = ts_node_child_by_field_name(node, "body", 4);
-            if (kind == 2) owner = out + pos;
-            out[pos++] = kind;
-            out[pos++] = ts_node_start_byte(name);
-            out[pos++] = ts_node_end_byte(name);
-            out[pos++] = ts_node_start_point(name).row + 1;
-            out[pos++] = ts_node_end_byte(node);
-            out[pos++] = ts_node_start_byte(node);
-            out[pos++] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
-            out[pos++] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
-            out[pos++] = kind == 1 && build_constraint ? GO_CONDITIONAL : 0;
-            out[pos++] = kind == 2 ? header_end(node, body) : 0;
-            out[pos++] = kind == 2 && exported(src + ts_node_start_byte(name),
-                                              ts_node_end_byte(name) - ts_node_start_byte(name));
-            out[pos++] = owner ? owner[5] : 0;
-            out[pos++] = owner ? owner[4] : 0;
+            uint32_t start = ts_node_start_byte(name), end = ts_node_end_byte(name);
+            uint32_t *r = out + pos;
+            if (kind == 2) owner = r;
+            r[NODE_KIND] = kind;
+            r[NODE_NAME_START] = start;
+            r[NODE_NAME_END] = end;
+            r[NODE_LINE] = ts_node_start_point(name).row + 1;
+            r[GO_END] = ts_node_end_byte(node);
+            r[GO_START] = ts_node_start_byte(node);
+            r[GO_BODY_START] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
+            r[GO_BODY_END] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
+            r[GO_FLAGS] = kind == 1 && build_constraint ? GO_CONDITIONAL : 0;
+            r[GO_SIGNATURE_END] = kind == 2 ? header_end(node, body) : 0;
+            r[GO_EXPOSURE] = kind == 2 && exported(src + start, end - start) ? EXPOSURE_EXPORT : EXPOSURE_LOCAL;
+            r[GO_LINE_START] = graph_limit && owner ? owner[GO_START] : 0;
+            r[GO_LINE_END] = graph_limit && owner ? owner[GO_END] : 0;
+            pos += GO_WIDTH;
         }
         if (!strcmp(type, "func_literal") || !strcmp(type, "method_declaration")) {
             // Skip nested owners outside this probe's scope.

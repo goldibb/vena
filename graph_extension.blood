@@ -25,52 +25,52 @@ priv fn count_gap(mut gaps: Gaps, relation: str, outcome: str) {
     else if outcome == "unsupported" { gaps.unsupported += 1 }
 }
 
-priv fn stream_entry(mut ext: Extension, tag: str, endpoint: str, site: UseSite, e: Evidence, relation: str, target: str) fails { bsqlite.Error } {
+// Count every row, but hold none once the image is over a limit.
+priv fn stream_entry(mut ext: Extension, tag: str, endpoint: str, site: UseSite, e: Evidence, relation: str, peer: str) {
     let row = StreamRow { tag: tag.clone(), endpoint: endpoint.clone(), path: e.path.clone(),
         start: site.start, stop: site.stop, role: site.role.clone(), relation: relation.clone(),
-        site: e.id.clone(), source: e.owner.clone(), target: target.clone() }
-    charge_copies(mut ext.p, std.json.encode(row).len(), e.copies)?
-    ext.rows.push(move row)
+        site: e.id.clone(), peer: peer.clone() }
+    ext.p.derived += row_size(row)
+    if within_limits(ext.p) { ext.rows.push(move row) } else { ext.rows.clear() }
 }
 
-priv fn extend_decision(mut ext: Extension, site: UseSite, e: Evidence, relation: str, d: Decision) fails { bsqlite.Error } {
+priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, e: Evidence, relation: str, d: Decision) fails { bsqlite.Error } {
     ext.p.decisions += e.copies
     ext.p.steps += (d.probes.len() + d.alternatives.len()) * e.copies
     if !d.binding.is_empty() { ext.p.steps += e.copies }
-    charge_copies(mut ext.p, std.json.encode(d).len(), e.copies)?
-    let owner = ext.coverage.remove(e.owner) ?? Coverage {}
-    count_gap(mut owner.outgoing, relation, d.outcome)
-    ext.coverage.insert(e.owner.clone(), move owner)
+    charge(mut ext.p, std.json.encode(d).len(), e.copies)
+    if relation != "call" || d.outcome != "bound" {
+        let owner = ext.coverage.remove(e.owner) ?? Coverage {}
+        count_gap(mut owner.outgoing, relation, d.outcome)
+        ext.coverage.insert(e.owner.clone(), move owner)
+    }
     if d.outcome == "bound" {
         let calls = relation == "call"
-        stream_entry(mut ext, if calls { "incoming" } else { "reference-in" }, d.target, site, e, relation, d.target)?
-        stream_entry(mut ext, if calls { "outgoing" } else { "reference-out" }, e.owner, site, e, relation, d.target)?
-        if !calls {
-            let item = ext.coverage.remove(d.target) ?? Coverage {}
-            item.incoming.other_roles += 1
-            if d.target == e.owner { item.shared.other_roles += 1 }
-            ext.coverage.insert(d.target.clone(), move item)
-        }
+        stream_entry(mut ext, if calls { "incoming" } else { "reference-in" }, d.target, site, e, relation, e.owner)
+        stream_entry(mut ext, if calls { "outgoing" } else { "reference-out" }, e.owner, site, e, relation, d.target)
+        if !calls { count_incoming(mut ext, e, d.target, relation, d) }
         return
     }
-    // A module alternative is a path, not a symbol ID. Keep its namespace
-    // disjoint even if a filename happens to be a hex-encoded symbol.
     let seen: Set<str> = Set.new()
     for alt in d.alternatives {
-        let module = d.reason == "module"
-        let key = stream_key(if module { "module" } else { "symbol" }, alt)
-        stream_entry(mut ext, "alternative", key, site, e, relation, key)?
-        if module || !seen.insert(alt.clone()) { continue }
-        let item = ext.coverage.remove(alt) ?? Coverage {}
-        count_gap(mut item.incoming, relation, d.outcome)
-        if alt == e.owner { count_gap(mut item.shared, relation, d.outcome) }
-        ext.coverage.insert(alt.clone(), move item)
+        // Module alternatives are paths. Publish the module's symbol instead.
+        let id = if d.reason == "module" { symbols.modules.lookup(alt) ?? fail .Corrupt } else { alt.clone() }
+        if !seen.insert(id.clone()) { continue }
+        stream_entry(mut ext, "alternative", id, site, e, relation, e.owner)
+        count_incoming(mut ext, e, id, relation, d)
     }
     for i in 0..d.probes.len() {
         let module = i >= d.module_start && i - d.module_start < d.module_count
         let key = stream_key(if module { "module" } else { "value" }, d.probes[i])
-        stream_entry(mut ext, "probe", key, site, e, relation, key)?
+        stream_entry(mut ext, "probe", key, site, e, relation, e.owner)
     }
+}
+
+priv fn count_incoming(mut ext: Extension, e: Evidence, target: str, relation: str, d: Decision) {
+    let item = ext.coverage.remove(target) ?? Coverage {}
+    count_gap(mut item.incoming, relation, d.outcome)
+    if target == e.owner { count_gap(mut item.shared, relation, d.outcome) }
+    ext.coverage.insert(target.clone(), move item)
 }
 
 priv fn write_extension(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -78,13 +78,25 @@ priv fn write_extension(mut db: bsqlite.Database, mut ext: Extension) needs { st
         let item = ext.coverage.get_view(id) ?? fail .Corrupt
         let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?)", [sql_text(id), sql_text(std.json.encode(item))])?
     }
+    if !within_limits(ext.p) { ext.rows.clear() }
     publish_streams(mut db, mut ext.rows, ext.p)?
 }
 
 priv fn graph_coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !valid_schema(mut db)? { fail .Corrupt }
     let rows = db.query_params("SELECT summary FROM graph_coverage WHERE endpoint = ?", [sql_text(id)])?
     if rows.len() != 1 { fail .Corrupt }
-    std.json.decode<Coverage>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
+    let encoded = text_cell(rows, 0, 0)?
+    if encoded.len() > 1024 { fail .Corrupt }
+    let item = std.json.decode<Coverage>(encoded) ?? fail .Corrupt
+    if std.json.encode(item) != encoded || !covers(item.incoming, item.shared) || !covers(item.outgoing, item.shared) { fail .Corrupt }
+    move item
+}
+
+// Shared gaps are counted on both sides, so neither side can hold fewer.
+priv fn covers(side: Gaps, shared: Gaps) -> bool {
+    shared.missing <= side.missing && shared.ambiguous <= side.ambiguous && shared.excluded <= side.excluded &&
+        shared.unsupported <= side.unsupported && shared.other_roles <= side.other_roles
 }
 
 priv fn fact_seal(path: str, encoded: str) -> str {
@@ -109,4 +121,24 @@ priv fn site_counts(facts: FileFacts) -> Map<str, u64> fails { bsqlite.Error } {
         counts.insert(move key, n+1)
     }
     move counts
+}
+
+// Equal copies fold into one symbol, and two different declarations cannot
+// share a name position. Charge the copies here and the rest when stored.
+priv fn fold_declarations(mut p: Preparation, facts: FileFacts) -> FileFacts fails { bsqlite.Error } {
+    p.declarations += facts.declarations.len()
+    let folded = facts.clone()
+    folded.declarations = []
+    let first: Map<str, u64> = Map.new()
+    for i in 0..facts.declarations.len() {
+        let key = "${facts.declarations[i].start}"
+        if first.lookup(key) is .Some(j) {
+            if facts.declarations[i] != facts.declarations[j] { fail .Corrupt }
+            charge(mut p, std.json.encode(facts.declarations[i]).len(), 1)
+            continue
+        }
+        first.insert(move key, i)
+        folded.declarations.push(facts.declarations[i].clone())
+    }
+    move folded
 }

@@ -1,5 +1,3 @@
-#include <tree_sitter/api.h>
-#include <string.h>
 #include "graph_ranges.h"
 
 extern const TSLanguage *tree_sitter_typescript(void);
@@ -13,13 +11,31 @@ static TSNode field(TSNode n, const char *key) {
     return ts_node_child_by_field_name(n, key, (uint32_t)strlen(key));
 }
 
-static bool token(TSNode n, const char *key) {
-    for (uint32_t i = 0; i < ts_node_child_count(n); ++i)
-        if (is(ts_node_child(n, i), key)) return true;
-    return false;
+// Indexed child access restarts at the first child, so scan with a cursor.
+static TSNode child_of_type(TSNode n, const char *key) {
+    TSNode found = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(n);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cursor);
+            if (is(child, key)) found = child;
+        } while (ts_node_is_null(found) && ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
-enum { WEB_SCOPE_END = 4, WEB_BODY_START = 9, WEB_FLAGS = 11, WEB_WIDTH = 17 };
+static bool token(TSNode n, const char *key) {
+    return !ts_node_is_null(child_of_type(n, key));
+}
+
+// SCOPE_END and ALIAS_START share a slot, since only imports have an alias.
+// VALUE is a variable's initializer or a function's body. BODY is always the
+// executable body. In graph mode owner extents fill the line slots until
+// mark_lines replaces them.
+enum { WEB_SCOPE_END = NODE_LINE + 1, WEB_ALIAS_START = WEB_SCOPE_END, WEB_ALIAS_END, WEB_SPEC_START, WEB_SPEC_END,
+       WEB_SCOPE_START, WEB_VALUE_START, WEB_BODY_END, WEB_FLAGS,
+       WEB_SIGNATURE_END, WEB_BODY_START, WEB_EXPOSURE, WEB_LINE_START, WEB_LINE_END, WEB_WIDTH };
 enum { WEB_UNCERTAIN = 1, WEB_CALLBACK = 2 };
 
 static bool skipped_binding(TSNode n) {
@@ -67,12 +83,24 @@ static bool skip_subtree(TSNode n) {
     return false;
 }
 
+static bool declares(uint32_t tag) {
+    return tag == 1 || tag == 2 || tag == 8 || tag == 9;
+}
+
+// An export list, a default expression or an export assignment can expose any
+// local binding. An empty list only marks the file as a module.
+static bool exports_indirectly(TSNode n) {
+    if (!is(n, "export_statement") || !is(ts_node_parent(n), "program") ||
+        !ts_node_is_null(field(n, "declaration")) || !ts_node_is_null(field(n, "source"))) return false;
+    TSNode list = child_of_type(n, "export_clause");
+    return ts_node_is_null(list) || ts_node_named_child_count(list) != 0;
+}
+
 // Emit only top-level callable bindings, named imports and bare uses.
-// Layout: tag, name range, row, alias range / declaration end, module range,
-// declaration start, implementation range, scope flags. Tag 7 is type-only, 8/9 local/exported prototypes.
+// Tag 7 is a type-only import, 8/9 are local/exported prototypes.
 static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used) {
     TSNode name = {0}, alias = {0}, source = {0};
-    uint32_t tag, exposure = 0;
+    uint32_t tag, exposure = EXPOSURE_LOCAL;
     TSNode scope = n;
     if (is(n, "import_specifier")) {
         TSNode stmt = ts_node_parent(ts_node_parent(ts_node_parent(n)));
@@ -94,7 +122,7 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
         if (!is(exported ? ts_node_parent(parent) : parent, "program")) return true;
         name = field(n, "name");
         tag = exported && !token(parent, "default") ? 2 : 1;
-        exposure = exported ? (tag == 2 ? 1 : 2) : 0;
+        if (exported) exposure = tag == 2 ? EXPOSURE_EXPORT : EXPOSURE_DEFAULT;
         if (is(n, "function_signature")) tag += 7;
     } else if (is(n, "required_parameter") || is(n, "optional_parameter")) {
         scope = ts_node_parent(ts_node_parent(n));
@@ -127,25 +155,30 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
     if (!is(name, "identifier")) return true;
     if (cap - *used < WEB_WIDTH) return false;
     uint32_t *r = out + *used;
-    r[0] = tag;
-    r[1] = ts_node_start_byte(name);
-    r[2] = ts_node_end_byte(name);
-    r[3] = ts_node_start_point(ts_node_is_null(alias) ? name : alias).row + 1;
+    r[NODE_KIND] = tag;
+    r[NODE_NAME_START] = ts_node_start_byte(name);
+    r[NODE_NAME_END] = ts_node_end_byte(name);
+    r[NODE_LINE] = ts_node_start_point(ts_node_is_null(alias) ? name : alias).row + 1;
     r[WEB_SCOPE_END] = ts_node_is_null(alias) ? ts_node_end_byte(scope) : ts_node_start_byte(alias);
-    r[5] = ts_node_is_null(alias) ? 0 : ts_node_end_byte(alias);
-    r[6] = ts_node_is_null(source) ? 0 : ts_node_start_byte(source) + 1;
-    r[7] = ts_node_is_null(source) ? 0 : ts_node_end_byte(source) - 1;
-    TSNode body = is(n, "variable_declarator") ? field(n, "value") : field(n, "body");
-    r[8] = ts_node_start_byte(scope);
-    r[WEB_BODY_START] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
-    r[10] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
+    r[WEB_ALIAS_END] = ts_node_is_null(alias) ? 0 : ts_node_end_byte(alias);
+    r[WEB_SPEC_START] = ts_node_is_null(source) ? 0 : ts_node_start_byte(source) + 1;
+    r[WEB_SPEC_END] = ts_node_is_null(source) ? 0 : ts_node_end_byte(source) - 1;
+    TSNode value = is(n, "variable_declarator") ? field(n, "value") : field(n, "body");
+    r[WEB_SCOPE_START] = ts_node_start_byte(scope);
+    r[WEB_VALUE_START] = ts_node_is_null(value) ? 0 : ts_node_start_byte(value);
     r[WEB_FLAGS] = 0;
-    TSNode callable = is(n, "variable_declarator") ? body : n;
-    TSNode executable = field(callable, "body");
-    r[12] = header_end(callable, executable);
-    r[13] = ts_node_is_null(executable) ? 0 : ts_node_start_byte(executable);
-    r[14] = exposure;
-    r[15] = r[16] = 0;
+    r[WEB_SIGNATURE_END] = r[WEB_BODY_START] = r[WEB_BODY_END] = 0;
+    if (declares(tag)) {
+        TSNode callable = is(n, "variable_declarator") ? value : n;
+        TSNode body = field(callable, "body");
+        r[WEB_SIGNATURE_END] = header_end(callable, body);
+        if (!ts_node_is_null(body)) {
+            r[WEB_BODY_START] = ts_node_start_byte(body);
+            r[WEB_BODY_END] = ts_node_end_byte(body);
+        }
+    }
+    r[WEB_EXPOSURE] = exposure;
+    r[WEB_LINE_START] = r[WEB_LINE_END] = 0;
     *used += WEB_WIDTH;
     return true;
 }
@@ -170,8 +203,10 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
     size_t graph_left = graph_limit;
     uint32_t *owner = NULL;
     uint32_t callback_end = 0;
+    bool indirect = false;
     for (;;) {
         TSNode current = ts_tree_cursor_current_node(&cursor);
+        indirect = indirect || exports_indirectly(current);
         uint32_t start = ts_node_start_byte(current);
         if (owner && start >= owner[WEB_SCOPE_END]) owner = NULL;
         size_t before = used;
@@ -180,9 +215,9 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
             break;
         }
         if (before != used) {
-            if (owner) {
-                out[before + 15] = owner[8];
-                out[before + 16] = owner[WEB_SCOPE_END];
+            if (owner && graph_limit) {
+                out[before + WEB_LINE_START] = owner[WEB_SCOPE_START];
+                out[before + WEB_LINE_END] = owner[WEB_SCOPE_END];
             }
             size_t *left = out[before] >= 7 ? &graph_left : &probe_left;
             if (!*left) { result = -3; break; }
@@ -193,13 +228,16 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
         } else if (owner) {
             if (uncertain_scope(current, before != used, src)) owner[WEB_FLAGS] = WEB_UNCERTAIN;
             if ((is(current, "arrow_function") || is(current, "function_expression")) &&
-                start != owner[WEB_BODY_START] && start >= callback_end)
+                start != owner[WEB_VALUE_START] && start >= callback_end)
                 callback_end = ts_node_end_byte(current);
             if (before != used && start < callback_end) out[before + WEB_FLAGS] = WEB_CALLBACK;
         }
         if (!skip_subtree(current) && ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
             if (!ts_tree_cursor_goto_parent(&cursor)) {
+                for (size_t i = 0; indirect && i < used; i += WEB_WIDTH)
+                    if (declares(out[i]) && out[i + WEB_EXPOSURE] == EXPOSURE_LOCAL)
+                        out[i + WEB_EXPOSURE] = EXPOSURE_UNKNOWN;
                 result = (!graph_limit || mark_lines(root, src, len, out, used, WEB_WIDTH)) ? (int32_t)used : -1;
                 goto finish;
             }

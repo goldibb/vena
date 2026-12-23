@@ -39,7 +39,7 @@ test "extension cursor rejects missing and invalid access and orders numeric sit
         let rows: Vec<StreamRow> = []
         for n in [109u32, 9u32, 9u32] {
             rows.push(StreamRow { tag: "incoming", endpoint: "F", path: "a", start: n, stop: n+1,
-                role: "call", relation: "call", site: "a:$n", source: "G", target: "F" })
+                role: "call", relation: "call", site: "a:$n", peer: "G" })
         }
         publish_streams(mut db, mut rows, Preparation {})?
         let cursor = open_stream(mut db, "incoming", "F")?
@@ -73,13 +73,60 @@ test "extension lexical proofs exclude multiline tokens and siblings" {
 }
 
 test "extension preparation accepts exact caps and rejects each excess" {
-    let p = Preparation { declarations: 100000, decisions: 250000, steps: 500000, largest: 1048576, bytes: 67108864 }
-    check_preparation(p)?
-    assert (try charge(mut p, 1)) is .Err(.ResourceLimit)
-    assert (try check_preparation(Preparation { declarations: 100001 })) is .Err(.ResourceLimit)
-    assert (try check_preparation(Preparation { decisions: 250001 })) is .Err(.ResourceLimit)
-    assert (try check_preparation(Preparation { steps: 500001 })) is .Err(.ResourceLimit)
-    assert (try check_preparation(Preparation { largest: 1048577 })) is .Err(.ResourceLimit)
+    let p = Preparation { declarations: 100000, decisions: 250000, steps: 500000, largest: 1048576,
+        bytes: 67108864, derived: 67108864 }
+    assert within_limits(p)
+    charge(mut p, 1, 1)
+    assert p.bytes == 67108865 && !within_limits(p)
+    assert !within_limits(Preparation { declarations: 100001 })
+    assert !within_limits(Preparation { decisions: 250001 })
+    assert !within_limits(Preparation { steps: 500001 })
+    assert !within_limits(Preparation { largest: 1048577 })
+    assert !within_limits(Preparation { derived: 67108865 })
+}
+
+test "extension over a limit publishes coverage but no streams" {
+    provide { std.sys.Host } {
+        for excess in 0..2 {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            graph_schema(mut db)?
+            let ext = Extension {}
+            ext.coverage.insert("G", Coverage {})
+            let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
+            let e = Evidence { copies: 1, id: "a:9", path: "a", digest: "hash", owner: "G" }
+            let d = Decision { outcome: "bound", reason: "declaration", target: "F" }
+            ext.p.bytes = 67108864 - std.json.encode(d).len() + excess
+            extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+            write_extension(mut db, mut ext)?
+            let opened = try { open_stream(mut db, "incoming", "F")? }
+            if excess == 0 {
+                assert opened is .Ok(_)
+                assert stored_preparation(mut db)?.entries == 2
+            } else {
+                assert opened is .Err(.ResourceLimit)
+                let p = stored_preparation(mut db)?
+                assert p.bytes == 67108865 && p.decisions == 1 && p.entries == 0
+                assert row_count(mut db, "streams")? == 0
+            }
+            assert graph_coverage(mut db, "G")?.partial
+        }
+    }
+}
+
+test "extension folds equal declarations and rejects conflicting ones" {
+    let decl = Declaration { name: "f", visibility: "local", exposure: "local", line: 1, start: 9, stop: 10,
+        extent: 0, end: 15, signature_end: 12, body: 13, body_end: 15 }
+    let later = decl.clone()
+    later.start = 20
+    let p = Preparation {}
+    let folded = fold_declarations(mut p, FileFacts { declarations: [decl.clone(), decl.clone(), later.clone()] })?
+    assert folded.declarations == [decl.clone(), move later]
+    // Only the extra copy is charged here.
+    assert p.declarations == 3 && p.bytes == std.json.encode(decl).len()
+    let conflict = decl.clone()
+    conflict.end = 16
+    assert (try fold_declarations(mut p, FileFacts { declarations: [move decl, move conflict] })) is .Err(.Corrupt)
 }
 
 test "extension folds raw duplicates before coverage but charges every decision" {
@@ -93,7 +140,7 @@ test "extension folds raw duplicates before coverage but charges every decision"
         let facts = FileFacts { sites: [site.clone(), site.clone()] }
         let ext = Extension {}
         add_sites(mut db, mut ext, symbols, "a", "hash", facts)?
-        assert ext.p.decisions == 2 && ext.p.steps == 2
+        assert ext.p.decisions == 2 && ext.p.steps == 2 && ext.rows.len() == 1
         write_extension(mut db, mut ext)?
         assert graph_coverage(mut db, "module")?.outgoing.missing == 1
         assert preparation(mut db)?.entries == 1
@@ -112,7 +159,7 @@ test "extension ordered global prefix and corrupt stream rows" {
         for i in 0..102 {
             let n = 110u32 - i.to_u32()
             rows.push(StreamRow { tag: "outgoing", endpoint: "F", path: "a", start: n, stop: n+1,
-                role: "call", relation: "call", site: "a:$n", source: "F", target: "G" })
+                role: "call", relation: "call", site: "a:$n", peer: "G" })
         }
         publish_streams(mut db, mut rows, Preparation {})?
         let cursor = open_stream(mut db, "outgoing", "F")?
@@ -120,9 +167,196 @@ test "extension ordered global prefix and corrupt stream rows" {
             let row = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
             assert row.start == 9+i.to_u32()
         }
+        // Row 102 is well formed but no longer matches its unique digest.
+        let _ = db.exec("UPDATE graph_streams SET entry = replace(entry, '\"start\":110', '\"start\":109') WHERE seq = 102")?
+        assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt)
         let _ = db.exec("DELETE FROM graph_streams WHERE seq = 102")?
         assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt)
-        let _ = db.exec("UPDATE graph_preparation SET counters = '{\"bytes\":67108865}'")?
+        let _ = db.exec("UPDATE graph_preparation SET counters = replace(counters, '\"bytes\":0', '\"bytes\":67108865')")?
         assert (try open_stream(mut db, "outgoing", "F")) is .Err(.ResourceLimit)
+    }
+}
+
+test "extension unscoped extraction withholds line ranges" {
+    provide { WebParser, GoParser } {
+        let web = empty_graph()
+        let src = "export function G() {\n  f();\n}"
+        assert collect(mut web, PathInput { key: "a.ts", display: "a.ts" }, src)
+        assert web.facts.sites[0].line_start == 0 && web.facts.sites[0].line_end == 0
+        assert valid_facts(src, web.facts)
+        let go = empty_graph()
+        let code = "package p\nfunc G() {\n  F()\n}\n"
+        assert collect(mut go, PathInput { key: "a.go", display: "a.go" }, code)
+        assert go.facts.sites[0].line_start == 0 && go.facts.sites[0].line_end == 0
+        assert valid_facts(code, go.facts)
+    }
+}
+
+test "extension facts reject a range over several lines" {
+    let src = "f();\ng();\n"
+    let site = UseSite { spelling: "f", role: "call", start: 0, stop: 1, line: 1, line_start: 0, line_end: 5 }
+    assert valid_facts(src, FileFacts { sites: [site.clone(), site.clone()] })
+    site.line_end = 10
+    assert !valid_facts(src, FileFacts { sites: [move site] })
+}
+
+test "extension Go visibility decodes three and four byte letters" {
+    provide { GoParser } {
+        let graph = empty_graph()
+        assert index_file(mut graph, PathInput { key: "a.go", display: "a.go" }, "package p\nfunc Ἀ() {}\nfunc ἀ() {}\nfunc 𐐀() {}\nfunc 𐐨() {}\nfunc A() {}\nfunc _A() {}")
+        let seen: Vec<str> = []
+        for d in graph.facts.declarations { seen.push(d.exposure.clone()) }
+        assert seen == ["export", "local", "export", "local", "export", "local"]
+    }
+}
+
+priv fn sample_row(tag: str, endpoint: str, start: u32) -> StreamRow {
+    StreamRow { tag: tag.clone(), endpoint: endpoint.clone(), path: "a", start, stop: start+1,
+        role: "call", relation: "call", site: "a:$start", peer: "G" }
+}
+
+// Write rows in the given order, with digests, past the sorting publisher.
+priv fn raw_streams(mut db: bsqlite.Database, rows: Vec<StreamRow>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    extension_schema(mut db)?
+    let none: Vec<StreamRow> = []
+    publish_streams(mut db, mut none, Preparation {})?
+    for i in 0..rows.len() {
+        let encoded = std.json.encode(rows[i])
+        let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?, ?)", [.Int(i.to_i64()+1), sql_text(entry_digest(encoded)), sql_text(encoded)])?
+    }
+    let p = Preparation { entries: rows.len() }
+    let _ = db.exec_params("UPDATE graph_preparation SET counters = ?", [sql_text(std.json.encode(p))])?
+}
+
+test "extension cursors find each stream and latch its end" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        extension_schema(mut db)?
+        let rows: Vec<StreamRow> = []
+        for endpoint in ["C", "A", "B"] {
+            for tag in ["probe", "incoming"] {
+                for n in [109u32, 9u32] { rows.push(sample_row(tag, endpoint, n)) }
+            }
+        }
+        publish_streams(mut db, mut rows, Preparation {})?
+        for tag in ["incoming", "probe"] {
+            for endpoint in ["A", "B", "C"] {
+                let cursor = open_stream(mut db, tag, endpoint)?
+                for n in [9u32, 109u32] {
+                    let row = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
+                    assert row == sample_row(tag, endpoint, n)
+                }
+                assert advance_stream(mut db, mut cursor)? is .None
+                assert cursor.next > cursor.last
+                assert advance_stream(mut db, mut cursor)? is .None
+            }
+        }
+        for endpoint in ["0", "AA", "Z"] {
+            let cursor = open_stream(mut db, "incoming", endpoint)?
+            assert advance_stream(mut db, mut cursor)? is .None
+        }
+        assert (try open_stream(mut db, "sideways", "A")) is .Err(.Corrupt)
+        assert (try open_stream(mut db, "incoming", "")) is .Err(.Corrupt)
+    }
+}
+
+test "extension cursors reject disordered and malformed rows" {
+    provide { std.sys.Host } {
+        let swapped = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move swapped)
+        raw_streams(mut swapped, [sample_row("incoming", "F", 109), sample_row("incoming", "F", 9)])?
+        let cursor = open_stream(mut swapped, "incoming", "F")?
+        let _ = advance_stream(mut swapped, mut cursor)?
+        assert (try advance_stream(mut swapped, mut cursor)) is .Err(.Corrupt)
+        let earlier = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move earlier)
+        raw_streams(mut earlier, [sample_row("incoming", "F", 9), sample_row("incoming", "F", 10), sample_row("incoming", "E", 9)])?
+        let second = open_stream(mut earlier, "incoming", "F")?
+        let _ = advance_stream(mut earlier, mut second)?
+        let _ = advance_stream(mut earlier, mut second)?
+        assert (try advance_stream(mut earlier, mut second)) is .Err(.Corrupt)
+        let bad: Vec<StreamRow> = []
+        for i in 0..8 { bad.push(sample_row("incoming", "F", 9)) }
+        bad[0].tag = "sideways"
+        bad[1].endpoint = ""
+        bad[2].path = ""
+        bad[3].role = ""
+        bad[4].relation = ""
+        bad[5].site = ""
+        bad[6].peer = ""
+        bad[7].stop = 9
+        for row in bad {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            raw_streams(mut db, [row.clone()])?
+            assert (try stream_at(mut db, 1)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "extension counters must match the stored rows" {
+    provide { std.sys.Host } {
+        for sql in ["UPDATE graph_streams SET seq = 0 WHERE seq = 1", "UPDATE graph_streams SET seq = 7 WHERE seq = 2",
+            "UPDATE graph_preparation SET id = 2", "UPDATE graph_preparation SET counters = '{\"bytes\":67108865,\"bogus\":1}'",
+            "UPDATE graph_preparation SET counters = replace(counters, '\"entries\":2', '\"entries\":18446744073709551615')"] {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            raw_streams(mut db, [sample_row("incoming", "F", 9), sample_row("incoming", "F", 109)])?
+            let _ = preparation(mut db)?
+            let _ = db.exec(sql)?
+            assert (try preparation(mut db)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "extension coverage rejects malformed summaries" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        raw_streams(mut db, [])?
+        let item = Coverage {}
+        item.outgoing.missing = 5
+        item.incoming.missing = 5
+        item.shared.missing = 5
+        let _ = db.exec_params("INSERT INTO graph_coverage VALUES ('F', ?)", [sql_text(std.json.encode(item))])?
+        assert graph_coverage(mut db, "F")?.shared.missing == 5
+        assert (try graph_coverage(mut db, "G")) is .Err(.Corrupt)
+        item.incoming.missing = 4
+        let short = std.json.encode(item)
+        item.incoming.missing = 5
+        item.outgoing.missing = 4
+        for summary in ["{}", "{\"bogus\":1}", short, std.json.encode(item)] {
+            let _ = db.exec_params("UPDATE graph_coverage SET summary = ?", [sql_text(summary)])?
+            assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
+        }
+        let _ = db.exec("DROP INDEX graph_stream_unique")?
+        assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
+    }
+}
+
+test "extension charges every raw copy and folds duplicate imports" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        graph_schema(mut db)?
+        let symbols = Symbols {}
+        symbols.modules.insert("a.ts", "A")
+        symbols.modules.insert("b.ts", "B")
+        symbols.names.insert(name_key("b.ts", "", "f"), [Target { id: "F", exported: true, executable: true, conditional: false }])
+        let site = UseSite { spelling: "f", role: "import", start: 9, stop: 10, line: 1, spec: "./b", imported: "f" }
+        let one = Extension {}
+        add_sites(mut db, mut one, symbols, "a.ts", "hash", FileFacts { sites: [site.clone()] })?
+        // Both relations bind. Folding first keeps the import from shadowing itself.
+        assert one.p.decisions == 2 && one.rows.len() == 4 && one.p.steps == 7
+        let _ = db.exec("DELETE FROM graph_edges")?
+        let _ = db.exec("DELETE FROM graph_lookups")?
+        let _ = db.exec("DELETE FROM graph_decisions")?
+        let _ = db.exec("DELETE FROM graph_sites")?
+        let three = Extension {}
+        add_sites(mut db, mut three, symbols, "a.ts", "hash", FileFacts { sites: [site.clone(), site.clone(), move site] })?
+        assert three.rows == one.rows
+        assert three.p.decisions == 6 && three.p.steps == 21 && three.p.bytes == 3 * one.p.bytes
+        assert three.p.largest == one.p.largest
     }
 }

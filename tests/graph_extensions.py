@@ -1,109 +1,308 @@
-"""Read back synthetic adapter publications with an independent SQLite client."""
+"""Read back synthetic adapter publications with an independent SQLite client.
+
+Expected values are labelled by hand. Comparing an update with a full rebuild
+cannot catch a mistake that both of them share.
+"""
 import json
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import unicodedata
+import unittest
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve()
+repository = Path(__file__).resolve().parent.parent
+GAPS = ("missing", "ambiguous", "excluded", "unsupported", "other_roles")
+ORDER = ("tag", "endpoint", "path", "start", "stop", "role", "relation", "site", "peer")
 
 
-def refresh(folder, *flags, status=0, timeout=30):
-    proc = subprocess.run([binary, "index", "--cache", folder, *flags, "--discover"],
-                          cwd=root, capture_output=True, text=True, timeout=timeout)
-    assert proc.returncode == status, proc
-    return proc.stdout
+def connect(folder):
+    return sqlite3.connect(next(folder.glob("*.db")))
 
 
 def image(folder):
-    with sqlite3.connect(next(folder.glob("*.db")).as_uri() + "?mode=ro", uri=True) as db:
+    with connect(folder) as db:
         return {name: sorted(db.execute("SELECT * FROM graph_" + name))
                 for name in ("streams", "preparation", "coverage", "seals", "symbols", "files")}
 
 
-def check(parsed):
-    assert refresh(cache).startswith(f"parsed={parsed} ")
-    fresh = Path(tempfile.mkdtemp(dir=base))
-    refresh(fresh, "--full")
-    actual = image(cache)
-    assert actual == image(fresh)
-    return actual
+class GraphCase(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.root, self.cache = self.base / "src", self.base / "cache"
+        self.root.mkdir()
+        self.cache.mkdir()
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(text.encode())
+
+    def run_vena(self, *args, status=0, timeout=30):
+        proc = subprocess.run([binary, *args], cwd=self.root, capture_output=True, text=True, timeout=timeout)
+        self.assertEqual(proc.returncode, status, proc)
+        return proc.stdout
+
+    def refresh(self, *flags, folder=None, **options):
+        return self.run_vena("index", "--cache", folder or self.cache, *flags, "--discover", **options)
+
+    def check(self, parsed):
+        """Refresh, then require the same image from an empty cache."""
+        self.assertTrue(self.refresh().startswith(f"parsed={parsed} "))
+        fresh = Path(tempfile.mkdtemp(dir=self.base))
+        self.refresh("--full", folder=fresh)
+        actual = image(self.cache)
+        self.assertEqual(actual, image(fresh))
+        return actual
+
+    def facts(self):
+        return {path: json.loads(raw) for path, _, _, raw in image(self.cache)["files"]}
+
+    def exposures(self, path):
+        return {d["name"]: d["exposure"] for d in self.facts()[path]["declarations"]}
+
+    def lines(self, path):
+        """Map each use to its published line, or None if withheld."""
+        source = (self.root / path).read_bytes()
+        return [(s["spelling"], source[s["line_start"]:s["line_end"]].decode() if s["line_end"] else None)
+                for s in self.facts()[path]["sites"]]
 
 
-with tempfile.TemporaryDirectory() as tmp:
-    base = Path(tmp).resolve()
-    root, cache = base / "src", base / "cache"
-    root.mkdir()
-    cache.mkdir()
-    go = root / "f.go"
-    go.write_text("package p\nfunc Ż(\n x int,\n) int { return x }\nfunc ż() {}")
-    web = root / "web.ts"
-    web.write_text("export const f = (x: number) => x + 1;\n"
+class RebuildTest(GraphCase):
+    def setUp(self):
+        super().setUp()
+        self.write("f.go", "package p\nfunc Ż(\n x int,\n) int { return x }\nfunc ż() {}")
+        self.write("web.ts", "export const f = (x: number) => x + 1;\n"
                    "function G() {\n f();\n f(); /* first\n last */\n missing();\n}\n"
                    "export default function D() {}")
-    (root / "u.ts").write_text('import { f } from "./web"; function U() { f() }')
-    result = check(3)
-    assert check(0) == result
-    db_path = next(cache.glob("*.db"))
-    names = {name: key for key, path, name, kind, _ in result["symbols"] if kind == "function"}
-    files = {path: json.loads(raw) for path, _, _, raw in result["files"]}
-    upper, lower = files["f.go"]["declarations"]
-    assert (upper["extent"], upper["signature_end"], upper["exposure"]) == (10, 32, "export")
-    assert lower["exposure"] == "local"
-    arrow, caller, default = files["web.ts"]["declarations"]
-    assert (arrow["extent"], arrow["signature_end"], arrow["body"], arrow["body_end"]) == (13, 31, 32, 37)
-    assert default["exposure"] == "default"
-    first, second, miss = files["web.ts"]["sites"]
-    assert web.read_bytes()[first["line_start"]:first["line_end"]] == b" f();\n"
-    assert second["line_end"] == 0
-    rows = [json.loads(entry) for _, entry in result["streams"]]
-    keys = ("tag", "endpoint", "path", "start", "stop", "role", "relation", "site", "source", "target")
-    tuples = [tuple(row[k] for k in keys) for row in rows]
-    assert tuples == sorted(set(tuples))
-    assert [r["path"] for r in rows if r["tag"] == "incoming" and r["endpoint"] == names["f"]] == [
-        "u.ts", "web.ts", "web.ts"]
-    assert [r["start"] for r in rows if r["tag"] == "probe"] == [miss["start"]]
-    summary = json.loads(dict(result["coverage"])[names["G"]])
-    assert summary["outgoing"]["missing"] == 1 and summary["partial"]
-    counts = json.loads(result["preparation"][0][1])
-    assert counts["declarations"] == 6 and counts["decisions"] == 6
-    assert counts["entries"] == len(rows) and 0 < counts["largest"] < counts["bytes"]
-    with sqlite3.connect(db_path) as db:
-        db.execute("DROP INDEX graph_stream_unique")
-        db.execute("CREATE INDEX graph_stream_unique ON graph_streams(entry)")
-    assert check(3) == result
-    with sqlite3.connect(db_path) as db:
-        db.execute("UPDATE graph_meta SET format='vena-graph-v1'")
-        for table in ("streams", "preparation", "coverage", "seals"):
-            db.execute("DROP TABLE graph_" + table)
-    assert check(3) == result
-    with sqlite3.connect(db_path) as db:
-        raw, = db.execute("SELECT facts FROM graph_files WHERE path='web.ts'").fetchone()
-        damaged = json.loads(raw)
-        damaged["declarations"][0]["signature_end"] = 37
-        db.execute("UPDATE graph_files SET facts=? WHERE path='web.ts'", (json.dumps(damaged),))
-    original = db_path.read_bytes()
-    refresh(cache, status=1)
-    assert original == db_path.read_bytes()
-    refresh(cache, "--full")
-    assert image(cache) == result
-    web.write_text("export function other() {}")
-    changed = check(1)
-    assert all(json.loads(row)["tag"] != "incoming" for _, row in changed["streams"])
-    assert any(json.loads(row)["tag"] == "probe" for _, row in changed["streams"])
+        self.write("u.ts", 'import { f } from "./web"; function U() { f() }')
+        self.result = self.check(3)
 
-# A header scan that restarts per comment needs close to a minute here.
-with tempfile.TemporaryDirectory() as tmp:
-    base = Path(tmp).resolve()
-    root, cache = base / "src", base / "cache"
-    root.mkdir()
-    cache.mkdir()
-    comments = "/**/" * 64000
-    (root / "f.go").write_text("package p\nfunc F()" + comments + "{}")
-    (root / "web.ts").write_text("function f()" + comments + "{}\nconst g = () =>" + comments + "1")
-    refresh(cache, timeout=10)
-    ends = {(path, d["name"]): d["signature_end"] - d["extent"]
-            for path, _, _, raw in image(cache)["files"] for d in json.loads(raw)["declarations"]}
-    assert ends == {("f.go", "F"): 8, ("web.ts", "f"): 12, ("web.ts", "g"): 9}
-print("Graph extension checks passed")
+    def damage(self, *statements):
+        with connect(self.cache) as db:
+            for sql in statements:
+                db.execute(sql)
+
+    def test_published_facts(self):
+        result = self.result
+        names = {name: key for key, path, name, kind, _ in result["symbols"] if kind == "function"}
+        files = self.facts()
+        upper, lower = files["f.go"]["declarations"]
+        self.assertEqual((upper["extent"], upper["signature_end"], upper["exposure"]), (10, 32, "export"))
+        self.assertEqual(lower["exposure"], "local")
+        arrow, caller, default = files["web.ts"]["declarations"]
+        self.assertEqual((arrow["extent"], arrow["signature_end"], arrow["body"], arrow["body_end"]), (13, 31, 32, 37))
+        self.assertEqual((caller["exposure"], default["exposure"]), ("local", "default"))
+        rows = [json.loads(row[-1]) for row in result["streams"]]
+        tuples = [tuple(row[k] for k in ORDER) for row in rows]
+        self.assertEqual(tuples, sorted(set(tuples)))
+        self.assertEqual([r["path"] for r in rows if r["tag"] == "incoming" and r["endpoint"] == names["f"]],
+                         ["u.ts", "web.ts", "web.ts"])
+        counts = json.loads(result["preparation"][0][1])
+        self.assertEqual((counts["declarations"], counts["decisions"]), (6, 6))
+        self.assertEqual(counts["entries"], len(rows))
+        self.assertTrue(0 < counts["largest"] < counts["bytes"])
+
+    def test_unchanged_and_edited_input(self):
+        self.assertEqual(self.check(0), self.result)
+        self.write("web.ts", "export function other() {}")
+        rows = [json.loads(row[-1]) for row in self.check(1)["streams"]]
+        self.assertNotIn("incoming", [row["tag"] for row in rows])
+        self.assertIn("probe", [row["tag"] for row in rows])
+
+    def test_incomplete_extension_is_rebuilt(self):
+        for statements in (
+            ("DROP INDEX graph_stream_unique", "CREATE INDEX graph_stream_unique ON graph_streams(entry)"),
+            ("DROP TABLE graph_coverage",),
+            ("DELETE FROM graph_preparation",),
+            ("DELETE FROM graph_coverage",),
+            ("DELETE FROM graph_streams WHERE seq = 2",),
+            ("DELETE FROM graph_seals WHERE path = 'web.ts'",),
+        ):
+            with self.subTest(statements):
+                self.damage(*statements)
+                self.assertEqual(self.check(3), self.result)
+
+    def test_v1_cache_answers_before_and_after_migration(self):
+        before = self.run_vena("callers", "f", "--cache", self.cache)
+        self.assertIn("web.ts:3", before)
+        self.damage("UPDATE graph_meta SET format='vena-graph-v1'",
+                    *("DROP TABLE graph_" + t for t in ("streams", "preparation", "coverage", "seals")))
+        self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache), before)
+        self.assertEqual(self.check(3), self.result)
+
+    def test_changed_facts_stop_the_refresh(self):
+        with connect(self.cache) as db:
+            raw, = db.execute("SELECT facts FROM graph_files WHERE path='web.ts'").fetchone()
+            facts = json.loads(raw)
+            # Still well formed, so only the seal can reject it.
+            facts["declarations"][0]["exposure"] = "local"
+            db.execute("UPDATE graph_files SET facts=? WHERE path='web.ts'",
+                       (json.dumps(facts, ensure_ascii=False, separators=(",", ":")),))
+        path = next(self.cache.glob("*.db"))
+        original = path.read_bytes()
+        self.refresh(status=1)
+        self.assertEqual(original, path.read_bytes())
+        self.refresh("--full")
+        self.assertEqual(image(self.cache), self.result)
+
+
+class CoverageTest(GraphCase):
+    def setUp(self):
+        super().setUp()
+        self.write("lib.ts", "export function f() {}\nexport function over(x: string): void;\n"
+                   "export function over(x: any) {}\n")
+        self.write("m.ts", "export function m() {}\n")
+        self.write("m.tsx", "export function m() {}\n")
+        self.write("self.ts", 'import { s } from "./self";\nexport function s() {}\n')
+        self.write("use.ts", 'import { f } from "./lib";\nimport { over } from "./lib";\n'
+                   'import { m } from "./m";\nimport type { T } from "./lib";\n'
+                   "function g(p: any) {\n f();\n g();\n nope();\n over();\n m();\n T();\n p();\n}\n")
+        self.write("go/x.go", "package p\nfunc d() { d() }\n")
+        self.write("go/y.go", "package p\nfunc d() {}\n")
+        self.result = self.check(7)
+        self.ids = {}
+        for key, path, name, _, _ in self.result["symbols"]:
+            self.ids.setdefault((path, name), []).append(key)
+
+    def test_gap_counts(self):
+        # Incoming, outgoing and shared gaps, each in GAPS order.
+        none = (0, 0, 0, 0, 0)
+        expected = {
+            ("lib.ts", ""): ((0, 0, 0, 0, 3), none, none),
+            ("lib.ts", "f"): ((0, 0, 0, 0, 1), none, none),
+            ("lib.ts", "over"): ((0, 0, 0, 1, 1), none, none),
+            ("m.ts", ""): ((0, 1, 0, 0, 2), none, none),
+            ("m.tsx", ""): ((0, 1, 0, 0, 2), none, none),
+            ("m.ts", "m"): (none, none, none),
+            ("m.tsx", "m"): (none, none, none),
+            ("self.ts", ""): ((0, 0, 0, 0, 1), (0, 0, 0, 0, 2), (0, 0, 0, 0, 1)),
+            ("self.ts", "s"): ((0, 0, 0, 0, 1), none, none),
+            ("use.ts", ""): (none, (0, 0, 0, 0, 8), none),
+            ("use.ts", "g"): (none, (1, 1, 1, 2, 0), none),
+            ("go/x.go", ""): (none, none, none),
+            ("go/y.go", ""): (none, none, none),
+            ("go/x.go", "d"): ((0, 1, 0, 0, 0), (0, 1, 0, 0, 0), (0, 1, 0, 0, 0)),
+            ("go/y.go", "d"): ((0, 1, 0, 0, 0), none, none),
+        }
+        self.assertEqual(set(self.ids), set(expected))
+        summaries = dict(self.result["coverage"])
+        self.assertEqual(len(summaries), len(self.result["symbols"]))
+        for symbol, keys in self.ids.items():
+            for key in keys:
+                summary = json.loads(summaries[key])
+                actual = tuple(tuple(summary[side][gap] for gap in GAPS) for side in ("incoming", "outgoing", "shared"))
+                self.assertEqual(actual, expected[symbol], symbol)
+                self.assertTrue(summary["partial"])
+
+    def test_stream_rows(self):
+        def rows(tag, endpoint):
+            found = [json.loads(row[-1]) for row in self.result["streams"]]
+            return [(r["path"], r["relation"], r["start"], r["peer"]) for r in found
+                    if r["tag"] == tag and r["endpoint"] == endpoint]
+
+        source = (self.root / "use.ts").read_text()
+        key = lambda path, name="": self.ids[path, name][0]
+        use, g, lib, f = key("use.ts"), key("use.ts", "g"), key("lib.ts"), key("lib.ts", "f")
+        at = {name: source.index(f" {name}();") + 1 for name in ("f", "g", "nope", "over", "m", "T", "p")}
+        named = {name: source.index("{ " + name) + 2 for name in ("f", "over", "m", "T")}
+        self.assertEqual(rows("incoming", f), [("use.ts", "call", at["f"], g)])
+        self.assertEqual(rows("incoming", g), [("use.ts", "call", at["g"], g)])
+        self.assertEqual(rows("outgoing", g), [("use.ts", "call", at["f"], f), ("use.ts", "call", at["g"], g)])
+        self.assertEqual(rows("reference-in", f), [("use.ts", "import", named["f"], use)])
+        self.assertEqual(rows("reference-in", lib), [("use.ts", "module", named[n], use) for n in ("f", "over", "T")])
+        self.assertEqual(rows("reference-out", use), [
+            ("use.ts", "import", named["f"], f), ("use.ts", "module", named["f"], lib),
+            ("use.ts", "module", named["over"], lib), ("use.ts", "module", named["T"], lib)])
+        for over in self.ids["lib.ts", "over"]:
+            self.assertEqual(rows("alternative", over), [
+                ("use.ts", "import", named["over"], use), ("use.ts", "call", at["over"], g)])
+        unresolved = [("use.ts", "import", named["m"], use), ("use.ts", "module", named["m"], use),
+                      ("use.ts", "call", at["m"], g)]
+        encode = lambda *parts: json.dumps(parts, separators=(",", ":"))
+        self.assertEqual(rows("alternative", key("m.ts")), unresolved)
+        self.assertEqual(rows("alternative", key("m.tsx")), unresolved)
+        self.assertEqual(rows("probe", encode("module", "m.ts")), unresolved)
+        self.assertEqual(rows("probe", encode("value", encode("use.ts", "", "nope"))),
+                         [("use.ts", "call", at["nope"], g)])
+        self.assertEqual(rows("probe", encode("value", encode("lib.ts", "", "over"))), [
+            ("use.ts", "import", named["over"], use), ("use.ts", "call", at["over"], g)])
+
+
+class AdapterTest(GraphCase):
+    def test_lines_inside_owners(self):
+        self.write("a.go", "package p\nfunc F() {\n\tG()\r\n\tG(`a\nb`)\n}\nfunc G() { F() }; func H() { F() }\n")
+        self.write("a.ts", "function g() {\n f();\n f(); /* a\n b */\n f(`a\nb`);\n}\nfunction f() { g(); }\n"
+                   "const p = () => g(), q = 1;\n")
+        self.write("type.ts", "function h() {\n  g<`a${\n    Q\n  }b`>();\n}\nfunction g() {}\n")
+        self.refresh()
+        self.assertEqual(self.lines("a.go"), [("G", "\tG()\r\n"), ("G", None), ("F", None), ("F", None)])
+        self.assertEqual(self.lines("a.ts"), [
+            ("f", " f();\n"), ("f", None), ("f", None), ("g", "function f() { g(); }\n"), ("g", None)])
+        self.assertEqual(self.lines("type.ts"), [("g", None)])
+
+    def test_module_lines(self):
+        safe = ("f();\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n")
+        shared = ("const x = f(), sib = () => 1;\n", "export const sib = () => 1, x = f();\n", "const big = () => {\n  return 2;\n}, y = f();\n",
+                  "namespace N { f(); function inner() {} }\n", "if (true) { f(); function inner() {} }\n",
+                  "f(); class C {}\n", "{ class C {} f(); }\n")
+        for i, text in enumerate(safe + shared):
+            self.write(f"m{i}.ts", text)
+        self.refresh()
+        for i, text in enumerate(safe + shared):
+            with self.subTest(text):
+                published = dict(self.lines(f"m{i}.ts"))
+                self.assertEqual(published["f"], text if text in safe else None)
+
+    def test_exposure(self):
+        self.write("clause.ts", "function listed() {}\nexport function direct() {}\nexport { listed };\n")
+        self.write("default.tsx", "const App = () => 1;\nexport default App;\n")
+        self.write("assign.ts", "function f() {}\nexport = f;\n")
+        self.write("inline.ts", "function f() {}\nexport default function d() {}\n")
+        self.write("other.ts", 'function f() {}\nexport { x } from "./clause";\nexport * from "./clause";\nexport {};\n')
+        self.refresh()
+        self.assertEqual(self.exposures("clause.ts"), {"listed": "unknown", "direct": "export"})
+        self.assertEqual(self.exposures("default.tsx"), {"App": "unknown"})
+        self.assertEqual(self.exposures("assign.ts"), {"f": "unknown"})
+        self.assertEqual(self.exposures("inline.ts"), {"f": "local", "d": "default"})
+        self.assertEqual(self.exposures("other.ts"), {"f": "local"})
+
+    def test_header_scan_is_linear(self):
+        # A scan that restarts per comment needs close to a minute here.
+        comments = "/**/" * 64000
+        self.write("f.go", "package p\nfunc F()" + comments + "{}")
+        self.write("web.ts", "function f()" + comments + "{}\nconst g = () =>" + comments + "1")
+        self.write("nested.ts", "const n = " + "x => " * 8000 + "1;\n")
+        self.refresh(timeout=10)
+        ends = {(path, d["name"]): d["signature_end"] - d["extent"]
+                for path, facts in self.facts().items() for d in facts["declarations"]}
+        self.assertEqual(ends, {("f.go", "F"): 8, ("web.ts", "f"): 12, ("web.ts", "g"): 9, ("nested.ts", "n"): 8})
+
+
+class LimitTest(GraphCase):
+    def test_overflow_keeps_the_index_usable(self):
+        # The hex symbol ID of this name pushes one decision over 1 MiB.
+        name = "F" + "x" * 400000
+        self.write("a.go", f"package p\nfunc small() {{}}\nfunc user() {{ small() }}\nfunc {name}() {{}}\nfunc big() {{ {name}() }}\n")
+        result = self.check(1)
+        counts = json.loads(result["preparation"][0][1])
+        self.assertGreater(counts["largest"], 1048576)
+        self.assertEqual((counts["decisions"], counts["entries"], result["streams"]), (2, 0, []))
+        self.assertIn("a.go:3", self.run_vena("callers", "small", "--cache", self.cache))
+        self.assertEqual(self.check(0), result)
+        self.write("a.go", "package p\nfunc small() {}\nfunc user() { small() }\n")
+        self.assertEqual(len(self.check(1)["streams"]), 2)
+
+
+class UppercaseTest(unittest.TestCase):
+    @unittest.skipUnless(unicodedata.unidata_version == "15.0.0", "needs Python with Unicode 15.0.0 data")
+    def test_table_matches_generator(self):
+        subprocess.run([sys.executable, repository / "native/uppercase.py", "--check"], check=True, timeout=30)
+
+
+if __name__ == "__main__":
+    unittest.main(argv=sys.argv[:1])

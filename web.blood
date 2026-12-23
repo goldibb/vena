@@ -1,6 +1,5 @@
 namespace vena
 
-priv const WEB_WIDTH: u64 = 17
 priv const WEB_RECORDS: u64 = 8192
 
 priv extern service WebParser {
@@ -61,32 +60,32 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     let scopes: Vec<ParameterScope> = []
     for i in 0..size {
         let j = i * WEB_WIDTH
-        if buf[j] == 0 || buf[j] > 9 { return false }
-        if buf[j] == 6 {
-            scopes.push(ParameterScope { start: buf[j+8], stop: buf[j+4],
-                spelling: web_span(src, buf[j+1], buf[j+2]) ?? return false })
+        if buf[j+NODE_KIND] == 0 || buf[j+NODE_KIND] > 9 { return false }
+        if buf[j+NODE_KIND] == 6 {
+            scopes.push(ParameterScope { start: buf[j+WEB_SCOPE_START], stop: buf[j+WEB_SCOPE_END],
+                spelling: web_span(src, buf[j+NODE_NAME_START], buf[j+NODE_NAME_END]) ?? return false })
             continue
         }
-        if buf[j] == 4 || buf[j] == 5 { continue }
-        let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
-        if buf[j] == 3 || buf[j] == 7 {
-            let spec = web_span(src, buf[j+6], buf[j+7]) ?? continue
-            let alias = if buf[j+5] == 0 { name.clone() } else { web_span(src, buf[j+4], buf[j+5]) ?? return false }
-            let renamed = buf[j+5] != 0
+        if buf[j+NODE_KIND] == 4 || buf[j+NODE_KIND] == 5 { continue }
+        let name = web_span(src, buf[j+NODE_NAME_START], buf[j+NODE_NAME_END]) ?? return false
+        if buf[j+NODE_KIND] == 3 || buf[j+NODE_KIND] == 7 {
+            let spec = web_span(src, buf[j+WEB_SPEC_START], buf[j+WEB_SPEC_END]) ?? continue
+            let alias = if buf[j+WEB_ALIAS_END] == 0 { name.clone() } else { web_span(src, buf[j+WEB_ALIAS_START], buf[j+WEB_ALIAS_END]) ?? return false }
+            let renamed = buf[j+WEB_ALIAS_END] != 0
             graph.facts.sites.push(UseSite { spelling: alias.clone(), role: "import",
-                start: if renamed { buf[j+4] } else { buf[j+1] }, stop: if renamed { buf[j+5] } else { buf[j+2] },
-                line: buf[j+3], line_start: buf[j+15], line_end: buf[j+16], spec: spec.clone(), imported: name.clone(), type_only: buf[j] == 7,
-                spec_start: buf[j+6], spec_end: buf[j+7], imported_start: buf[j+1], imported_end: buf[j+2] })
-            if buf[j] == 7 { continue }
+                start: if renamed { buf[j+WEB_ALIAS_START] } else { buf[j+NODE_NAME_START] }, stop: if renamed { buf[j+WEB_ALIAS_END] } else { buf[j+NODE_NAME_END] },
+                line: buf[j+NODE_LINE], line_start: buf[j+WEB_LINE_START], line_end: buf[j+WEB_LINE_END], spec: spec.clone(), imported: name.clone(), type_only: buf[j+NODE_KIND] == 7,
+                spec_start: buf[j+WEB_SPEC_START], spec_end: buf[j+WEB_SPEC_END], imported_start: buf[j+NODE_NAME_START], imported_end: buf[j+NODE_NAME_END] })
+            if buf[j+NODE_KIND] == 7 { continue }
             imports.insert(move alias, Binding { name: move name, spec: move spec })
         } else {
-            let visibility = if buf[j] == 2 || buf[j] == 9 { "export" } else { "local" }
+            let visibility = if buf[j+NODE_KIND] == 2 || buf[j+NODE_KIND] == 9 { "export" } else { "local" }
             if !declare(mut graph.facts, src, Declaration {
-                name: name.clone(), visibility: visibility.clone(), start: buf[j+1], stop: buf[j+2], line: buf[j+3],
-                extent: buf[j+8], end: buf[j+4], body: buf[j+13], body_end: buf[j+10],
-                signature_end: buf[j+12], exposure: if buf[j+14] == 2 { "default" } else { visibility.clone() }
+                name: name.clone(), visibility: visibility.clone(), start: buf[j+NODE_NAME_START], stop: buf[j+NODE_NAME_END], line: buf[j+NODE_LINE],
+                extent: buf[j+WEB_SCOPE_START], end: buf[j+WEB_SCOPE_END], body: buf[j+WEB_BODY_START], body_end: buf[j+WEB_BODY_END],
+                signature_end: buf[j+WEB_SIGNATURE_END], exposure: exposure_name(buf[j+WEB_EXPOSURE])
             }) { return false }
-            if buf[j] >= 8 { continue }
+            if buf[j+NODE_KIND] >= 8 { continue }
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })
         }
     }
@@ -103,22 +102,22 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
     let uncertain = false
     for i in 0..size {
         let j = i * WEB_WIDTH
-        let kind = buf[j]
-        let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
+        let kind = buf[j+NODE_KIND]
+        let name = web_span(src, buf[j+NODE_NAME_START], buf[j+NODE_NAME_END]) ?? return false
         if kind == 1 || kind == 2 {
-            owner_start = buf[j+1]
-            uncertain = buf[j+11] != 0
+            owner_start = buf[j+NODE_NAME_START]
+            uncertain = buf[j+WEB_FLAGS] != 0
             owner = move name
-            end = buf[j+4].to_u64()
+            end = buf[j+WEB_SCOPE_END].to_u64()
         } else if kind == 6 {
             let previous = shadow_end.lookup(name) ?? 0
-            if previous < buf[j+4] {
-                shadow_end.insert(move name, buf[j+4])
+            if previous < buf[j+WEB_SCOPE_END] {
+                shadow_end.insert(move name, buf[j+WEB_SCOPE_END])
             }
         } else if kind == 4 || kind == 5 {
             if kind == 5 && name.byte(0) >= 97 && name.byte(0) <= 122 { continue }
-            let nested = buf[j+1].to_u64() < end
-            while next_scope < scopes.len() && scopes[next_scope].start <= buf[j+1] {
+            let nested = buf[j+NODE_NAME_START].to_u64() < end
+            while next_scope < scopes.len() && scopes[next_scope].start <= buf[j+NODE_NAME_START] {
                 let scope = scopes[next_scope]
                 // Raw escapes can denote a different spelling of any visible name.
                 if scope.spelling.contains("\\") && scope.stop > escaped_end { escaped_end = scope.stop }
@@ -127,17 +126,17 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
                 }
                 next_scope += 1
             }
-            let shadow = (lexical_end.lookup(name) ?? 0) > buf[j+1]
+            let shadow = (lexical_end.lookup(name) ?? 0) > buf[j+NODE_NAME_START]
             // Ordinary functions implicitly bind arguments. Arrow functions
             // inherit it from an enclosing scope we may not have captured.
             let unknown = !nested || uncertain || name == "arguments" ||
-                name.contains("\\") || escaped_end > buf[j+1]
+                name.contains("\\") || escaped_end > buf[j+NODE_NAME_START]
             let gap = if shadow { "parameter" } else if unknown { "scope" } else { "" }
             graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
-                start: buf[j+1], stop: buf[j+2], line: buf[j+3], line_start: buf[j+15], line_end: buf[j+16], owner: if nested { owner.clone() } else { "" },
-                owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })
-            if !nested || (shadow_end.lookup(name) ?? 0) > buf[j+1] { continue }
-            let line = buf[j+3]
+                start: buf[j+NODE_NAME_START], stop: buf[j+NODE_NAME_END], line: buf[j+NODE_LINE], line_start: buf[j+WEB_LINE_START], line_end: buf[j+WEB_LINE_END], owner: if nested { owner.clone() } else { "" },
+                owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+WEB_FLAGS] == 2 })
+            if !nested || (shadow_end.lookup(name) ?? 0) > buf[j+NODE_NAME_START] { continue }
+            let line = buf[j+NODE_LINE]
             let hit = Location { display: file.display.clone(), line, owner: owner.clone() }
             if imports.get_view(name) is .Some(binding) {
                 graph.calls.push(Call { path: path.clone(), name: binding.name.clone(), spec: binding.spec.clone(), hit: move hit })
