@@ -175,25 +175,35 @@ def lookup_and_refresh():
     write(files)
     index()
     assert query("search", "save")["snapshot"] != token
+    check_missing_and_replaced_source(files["a.ts"])
     index("--full", *reversed(files))
     write({"new.ts": "function save() {}"})
     assert query("search", "save")["results"] == rows
-    (root/"a.ts").unlink()
-    query("search", "save", error="STALE_INDEX")
-    stale = run("search", "save", "--cache", cache, status=4)
-    assert not stale.stdout and b"STALE_INDEX" in stale.stderr and b"freshness=stale" in stale.stderr
-    (root/"copy.ts").write_text(files["a.ts"])
-    (root/"a.ts").symlink_to(root/"copy.ts")
-    query("search", "save", error="STALE_INDEX")
-    (root/"a.ts").unlink()
-    (base/"outside").write_text(files["a.ts"])
-    (root/"a.ts").symlink_to(base/"outside")
-    query("search", "save", error="STALE_INDEX")
+    check_missing_and_replaced_source(files["a.ts"])
     for f in root.iterdir():
         f.unlink()
     index()
     assert not query("search", "save")["results"]
     query("symbol", "save", error="TARGET_NOT_FOUND")
+
+
+def check_missing_and_replaced_source(source):
+    path = root/"a.ts"
+    path.unlink()
+    query("search", "save", error="STALE_INDEX")
+    query("symbol", "save", error="STALE_INDEX")
+    stale = run("search", "save", "--cache", cache, status=4)
+    assert not stale.stdout and b"STALE_INDEX" in stale.stderr and b"freshness=stale" in stale.stderr
+    # Neither target adds a discoverable file. Both contain the original bytes.
+    for target in (root/"copy.txt", base/"outside"):
+        target.write_text(source)
+        path.symlink_to(target)
+        query("search", "save", error="STALE_INDEX")
+        query("symbol", "save", error="STALE_INDEX")
+        path.unlink()
+        target.unlink()
+    path.write_text(source)
+    assert query("search", "save")["results"][0]["path"] == "a.ts"
 
 
 def check_corrupt_declarations(db, rows):
@@ -279,7 +289,7 @@ def numeric_order():
     assert query("search", "f", "--limit", "1")["results"][0]["id"].endswith("@9")
     assert query("search", "f")["results"][1]["id"].endswith("@109")
     image = db.read_bytes()
-    survivor = query("search", "f")["results"][0]
+    survivor, removed = query("search", "f")["results"]
     for mutation in ("delete from graph_symbols", "update graph_symbols set kind='module'"):
         with sqlite3.connect(db) as con:
             assert con.execute(mutation+" where id like '%@109'").rowcount == 1
@@ -288,6 +298,14 @@ def numeric_order():
             query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
             assert query("symbol", survivor["id"], mode)["results"] == [survivor]
         db.write_bytes(image)
+
+    write({"x.ts": "function f() {}"})
+    index()
+    unique, = query("symbol", "f")["results"]
+    assert unique["id"] == survivor["id"].split("@")[0]
+    assert query("search", "f")["results"] == [unique]
+    for old in (survivor, removed):
+        query("symbol", old["id"], error="TARGET_NOT_FOUND")
 
 
 def concurrent_publication():
