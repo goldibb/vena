@@ -1,0 +1,180 @@
+"""Independent scoped graph CLI oracle. Run with python3 tests/search.py ./vena."""
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+binary = Path(sys.argv[1]).resolve()
+
+
+def run(*args, status=0):
+    p = subprocess.run([binary, *args], cwd=root, capture_output=True, timeout=30)
+    assert p.returncode == status, p
+    if status == 2:
+        assert not p.stdout and b"usage:" in p.stderr
+    return p
+
+
+def index(*paths, status=0):
+    run("index", "--cache", cache, *(paths or ["--discover"]), status=status)
+
+
+def query(verb, name, *flags, error=None):
+    status = 0 if not error else 3 if error in ("TARGET_NOT_FOUND", "AMBIGUOUS_TARGET") else 1 if error == "RESULT_TOO_LARGE" else 4
+    p = run(verb, name, "--cache", cache, "--json", *flags, status=status)
+    assert not p.stderr and p.stdout.endswith(b"\n") and p.stdout.count(b"\n") == 1
+    assert len(p.stdout) <= 60001
+    data = json.loads(p.stdout)
+    assert data["schema"] == 1 and data["warnings"] == ["FUNCTIONS_ONLY"] and data["coverage"] == "partial"
+    if error:
+        assert data["error"]["code"] == error and not data["results"] and data["nextOffset"] is None, data
+    else:
+        assert data["error"] is None
+    if status in (1, 4):
+        assert data["snapshot"] is None
+        assert data["freshness"] == ("stale" if error == "STALE_INDEX" else "unchecked")
+    else:
+        assert len(data["snapshot"]) == 64
+        assert data["freshness"] == ("unchecked" if "--snapshot-only" in flags else "checked")
+    return data
+
+
+def write(files):
+    for name, source in files.items():
+        (root / name).write_bytes(source.encode())
+
+
+def paths(rows):
+    return [r["path"] for r in rows]
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp).resolve()
+    root, cache = base / "root", base / "cache"
+    root.mkdir()
+    cache.mkdir()
+    files = {"a.ts": "export function save() {}", "b.tsx": "function save() {}"}
+    write(files)
+    index()
+    db = next(cache.glob("*.db"))
+    with sqlite3.connect(db) as con:
+        resolver, token = con.execute("select resolver, token from graph_meta").fetchone()
+        legacy, = con.execute("select token from vena_snapshot").fetchone()
+        assert resolver == "syntax-v2" and token != legacy
+        assert con.execute("select count(*) from graph_symbols where kind='function'").fetchone() == (2,)
+    page = query("search", "save", "--limit", "1")
+    assert page["snapshot"] == token and paths(page["results"]) == ["a.ts"]
+    assert page["omitted"] == page["nextOffset"] == 1
+    choices = query("symbol", "save", error="AMBIGUOUS_TARGET")["error"]["choices"]
+    assert paths(choices) == ["a.ts", "b.tsx"]
+    expected = dict(id="id:0000000973796d626f6c2d76310000000374737800000005622e7473780000000000000005622e747378000000000000000866756e6374696f6e000000047361766500000000",
+                    name="save", kind="function", language="tsx", path="b.tsx", package="", conditional=False,
+                    visibility="local", line=1, nameSpan=[9, 13], declarationSpan=[0, 18], bodySpan=[16, 18])
+    assert choices[1] == expected
+    assert query("symbol", expected["id"], "--snapshot", token)["results"] == [expected]
+    query("search", "save", "--snapshot", legacy, error="STALE_CONTEXT")
+    files.update({"c.ts": "function save(x: string): string;\nfunction save(x: string) { return x }",
+                  "d.ts": "export const saveAs = () => 1", "e_linux.go": "package p\nfunc save() {}",
+                  "f.ts": "// 😀\r\nexport function café() {}", "g.ts": "function Save() {} function unsaved() {}",
+                  "h.ts": "import { save as put } from './a'; class Box { save() {} } function outer(){ function inner() {} put() }"})
+    write(files)
+    pin = ("--snapshot", token)
+    query("search", "save", *pin, "--offset", "1", error="STALE_INDEX")
+    assert query("search", "save", *pin, "--snapshot-only")["results"] == choices
+    index()
+    token = query("search", "save", *pin, error="STALE_CONTEXT")["error"]["currentSnapshot"]
+    pin = ("--snapshot", token)
+    rows = query("search", "sav", *pin)["results"]
+    assert paths(rows) == ["a.ts", "b.tsx", "c.ts", "c.ts", "e_linux.go", "d.ts"]
+    for offset in (0, 2, 4, 6, 99, 2147483647):
+        page = query("search", "save", "--offset", str(offset), *pin, "--limit", "2")
+        assert page["results"] == rows[offset:offset+2] and page["omitted"] == max(0, 4-offset)
+        assert page["nextOffset"] == (offset+2 if offset < 4 else None)
+    assert query("symbol", "save", error="AMBIGUOUS_TARGET")["error"]["choices"] == rows[:5]
+    for row in rows:
+        assert query("symbol", row["id"], *pin)["results"] == [row]
+    assert rows[2]["id"].endswith("@9") and rows[3]["id"].endswith("@43")
+    assert rows[2]["bodySpan"] is None and rows[3]["bodySpan"] == [59, 71]
+    assert rows[4]["conditional"] and rows[4]["package"] == "p" and rows[4]["nameSpan"] == [15, 19]
+    for name, spans in [("saveAs", [[13, 19], [13, 29], [22, 29]]), ("café", [[25, 30], [16, 35], [33, 35]])]:
+        hit, = query("symbol", name)["results"]
+        assert [hit[k+"Span"] for k in ("name", "declaration", "body")] == spans
+    for name in ("ave", "%", "s_", "'", "cafe\u0301", "put", "inner", "Box", "é"*128):
+        assert not query("search", name)["results"]
+    assert paths(query("search", "Save")["results"]) == ["g.ts"]
+    module, = con.execute("select id from graph_symbols where kind='module' limit 1").fetchone()
+    con.close()
+    for name in ("sav", "id:00", "id:"+module):
+        query("symbol", name, error="TARGET_NOT_FOUND")
+    for name in ("", "--x", "a b", "a\x7f", "é"*129, "id:", "id:aa@01", "id:ff@-1", "id:aa@4294967296", "id:AAA", "id:ab"*9000):
+        run("symbol", name, "--cache", cache, "--json", status=2)
+    for flags in [("--limit", x) for x in ("0", "101", "1.5")] + [
+            ("--offset", "1"), ("--offset", "2147483648", *pin), ("--snapshot", "A"*64),
+            ("--json",), ("--strict", "--snapshot-only"), ("--explain",), ("--root", ".")]:
+        run("search", "x", "--cache", cache, "--json", *flags, status=2)
+    run("symbol", "x", "--cache", cache, "--limit", "1", status=2)
+    assert not run("symbol", "save", "--cache", cache, status=3).stdout
+    assert b"b.tsx:1 save function id:" in run("search", "save", "--cache", cache).stdout
+    index()
+    query("search", "save", *pin)
+    stamp = (root/"a.ts").stat().st_mtime_ns
+    write({"a.ts": files["a.ts"].replace("save", "Save")})
+    os.utime(root/"a.ts", ns=(stamp, stamp))
+    query("symbol", "missing", "--snapshot", legacy, error="STALE_INDEX")
+    write({k: "\n"+files[k] for k in ("a.ts", "c.ts")})
+    index()
+    query("symbol", rows[2]["id"], *pin, error="STALE_CONTEXT")
+    query("symbol", rows[2]["id"], error="TARGET_NOT_FOUND")
+    changed = query("search", "save")["results"]
+    assert changed[0]["id"] == rows[0]["id"] and changed[0]["line"] == 2
+    assert changed[2]["id"].endswith("@10") and changed[3]["id"].endswith("@44")
+    write(files)
+    index()
+    assert query("search", "save")["snapshot"] != token
+    index("--full", *reversed(files))
+    write({"new.ts": "function save() {}"})
+    assert query("search", "save")["results"] == rows
+    (root/"a.ts").unlink()
+    query("search", "save", error="STALE_INDEX")
+    (base/"outside").write_text(files["a.ts"])
+    (root/"a.ts").symlink_to(base/"outside")
+    query("search", "save", error="STALE_INDEX")
+    for f in root.iterdir():
+        f.unlink()
+    index()
+    assert not query("search", "save")["results"]
+    query("symbol", "save", error="TARGET_NOT_FOUND")
+    write({"x.ts": "function f() {}"+" "*85+"function f() {}", "z.ts": "function saveA() {}",
+           "a.ts": "function saveZ() {}", "zz.ts": "function save() {}"})
+    index()
+    assert paths(query("search", "save")["results"]) == ["zz.ts", "z.ts", "a.ts"]
+    assert query("search", "f", "--limit", "1")["results"][0]["id"].endswith("@9")
+    assert query("search", "f")["results"][1]["id"].endswith("@109")
+    write({f"{i:03}.ts": "function x() {}" for i in range(101)})
+    index()
+    page = query("search", "x")
+    amb = query("symbol", "x", error="AMBIGUOUS_TARGET")
+    assert page["omitted"] == amb["omitted"] == 81 and amb["error"]["choices"] == page["results"]
+    first = query("search", "x", "--limit", "100")
+    last = query("search", "x", "--offset", "100", "--snapshot", first["snapshot"])
+    assert paths(first["results"]+last["results"]) == [f"{i:03}.ts" for i in range(101)]
+    write({f"{i:03}"+("a"*210)+".ts": "function large() {}" for i in range(90)})
+    index()
+    page = query("search", "large", "--limit", "100")
+    assert 0 < len(page["results"]) == page["nextOffset"] == 90-page["omitted"] < 90
+    image = db.read_bytes()
+    for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
+                "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",
+                "update graph_files set extractor='old'", "update graph_symbols set declaration='{' where name='x'"):
+        with sqlite3.connect(db) as con:
+            con.execute(sql)
+        con.close()
+        query("symbol", "x", "--snapshot-only", error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
+    db.unlink()
+    query("search", "x", error="INDEX_UNAVAILABLE")
+    assert not db.exists()
+print("Scoped search and symbol checks passed")
