@@ -1,0 +1,117 @@
+"""Synthetic checkout oracle. Compare every transition with a new database."""
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+from stdio_client import start_client, close_client
+
+binary = Path(sys.argv[1]).resolve()
+
+
+def put(name, text):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def run(*args, status=0):
+    p = subprocess.run([binary, *args], cwd=root, text=True, capture_output=True,
+                       timeout=20, env=dict(os.environ, VENA_TRACE_DIR=str(trace)))
+    assert p.returncode == status, (args, p.returncode, p.stdout, p.stderr)
+    return p
+
+
+def facts(folder):
+    with sqlite3.connect(next(folder.glob("*.db")).as_uri() + "?mode=ro", uri=True) as db:
+        return [sorted(db.execute("SELECT * FROM vena_" + name))
+                for name in ("files", "defs", "calls", "snapshot")]
+
+
+def compare(names, stats):
+    p = run("index", "--cache", cache, "--discover", "--explain")
+    assert p.stdout.strip() == stats, p
+    fresh = Path(tempfile.mkdtemp(dir=base))
+    run("index", "--cache", fresh, "--full", "--discover")
+    rows = facts(cache)
+    assert rows == facts(fresh)
+    assert {str(Path(row[0]).relative_to(root)) for row in rows[0]} == names, rows
+    return json.loads(p.stderr.splitlines()[-1])
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp).resolve()
+    root, cache, trace = (base / x for x in ("tree", "cache", "trace"))
+    for folder in root, cache, trace:
+        folder.mkdir(mode=0o700)
+    (base / ".gitignore").write_text("*\n")
+    (base / "outside.go").write_text("invalid")
+    put(".gitignore", "*.ts\n!api.ts\ndrop/\n!drop/bad.go\n")
+    put("web/.gitignore", "!ok.ts\n")
+    for excluded in ("drop/bad.go", ".git/config.go", "vendor/bad.go", "node_modules/bad.tsx",
+                     "other/.git", "other/bad.go", "ignored.ts", "secrets.tsx", ".env.go"):
+        put(excluded, "invalid")
+    (root / "link.go").symlink_to(base / "outside.go")
+    (root / "escape").symlink_to(base)
+    os.mkfifo(root / "pipe.go")
+    (root / "binary.go").write_bytes(b"\0")
+    put("large.go", "x" * (1024 * 1024 + 1))
+    put("a/api.go", "package p\nfunc Target() {}\n")
+    put("a/use.go", "package p\nfunc Use() { Target() }\n")
+    put("b/use.go", "package p\nfunc Foreign() { Target() }\n")
+    put("a/ext_test.go", "package p_test\nfunc External() { Target() }\n")
+    put("web/ok.ts", "export function ok() {}")
+    put("web/main.tsx", "export const View = () => <div/>")
+    names = {"a/api.go", "a/use.go", "a/ext_test.go", "b/use.go", "web/ok.ts", "web/main.tsx"}
+    before = set(root.rglob("*"))
+    diag = compare(names, "parsed=6 reused=0 removed=0")
+    assert before == set(root.rglob("*"))
+    for reason in ("ignored", "dependency", "repository", "secret", "unsafe", "binary", "oversized"):
+        assert diag["skip_" + reason] > 0, diag
+    assert run("callers", "Target", "--cache", cache).stdout == "a/use.go:2 Use\n"
+    proc, timer, send, call = start_client(binary, cache, "--cache", root)
+    try:
+        send("initialize", 1, {"protocolVersion": "2025-11-25"})
+        send("notifications/initialized")
+        old = call("Target")["snapshot"]
+        compare(names, "parsed=0 reused=6 removed=0")
+        assert call("Target")["snapshot"] == old
+        put("new.go", "package q\n")
+        assert call("Target")["error"] == "STALE_INDEX"
+        names.add("new.go")
+        compare(names, "parsed=1 reused=6 removed=0")
+        assert call("Target", snapshot=old)["error"] == "STALE_CONTEXT"
+        put("new.go", "package r\n")
+        compare(names, "parsed=1 reused=6 removed=0")
+        (root / "new.go").rename(root / "renamed.go")
+        names.remove("new.go")
+        names.add("renamed.go")
+        compare(names, "parsed=1 reused=6 removed=1")
+        (root / "renamed.go").unlink()
+        names.remove("renamed.go")
+        compare(names, "parsed=0 reused=6 removed=1")
+        put("web/.gitignore", "")
+        assert call("Target")["error"] == "STALE_INDEX"
+        names.remove("web/ok.ts")
+        compare(names, "parsed=0 reused=5 removed=1")
+        previous = facts(cache)
+        put("broken.go", "invalid")
+        run("index", "--cache", cache, "--discover", status=1)
+        assert facts(cache) == previous
+        (root / "broken.go").unlink()
+        put(".gitignore", "*\n")
+        compare(set(), "parsed=0 reused=0 removed=5")
+        run("index", "--cache", cache, "a/api.go")
+        assert "error" not in call("Target")
+    finally:
+        close_client(proc, timer)
+    run("index", "--db", "bad.db", "--discover", status=2)
+    assert not (root / "bad.db").exists()
+    for path in trace.glob("*.jsonl"):
+        for word in ("Target", "secrets.tsx", "api.go", str(root)):
+            assert word not in path.read_text()
+print("Discovery checks passed")
