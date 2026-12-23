@@ -18,14 +18,13 @@ priv fn web_span(src: str, a: u32, b: u32) -> Option<str> {
     .Some(src[start..stop].clone())
 }
 
+priv fn supported_import(spec: str) -> bool {
+    (spec.starts_with("./") || spec.starts_with("../")) &&
+        !spec.ends_with("/") && !spec.ends_with("/.") && !spec.ends_with("/..")
+}
+
 priv fn resolve_module(path: str, spec: str, files: Set<str>) -> Option<str> {
-    if !spec.starts_with("./") && !spec.starts_with("../") {
-        return .None
-    }
-    // Directory imports cannot resolve to a sibling file after normalization.
-    if spec.ends_with("/") || spec.ends_with("/.") || spec.ends_with("/..") {
-        return .None
-    }
+    if !supported_import(spec) { return .None }
     let dir = std.path.parent(path) ?? "."
     let base = std.path.normalize(std.path.join(dir, spec))
     if files.contains(base) {

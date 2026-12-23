@@ -1,0 +1,58 @@
+namespace vena
+
+priv extern service TraceSink {
+    fn append(dir: [u8], data: [u8]) -> i32 = "vena_trace"
+}
+
+// Only fixed labels and numeric counters may reach this record.
+@derive(std.Json)
+priv struct Metrics {
+    schema_version: u64 = 1,
+    vena_version: str = "0.0.1",
+    operation: str = "callers",
+    entry_point: str = "cli",
+    outcome: str = "ok",
+    snapshot_state: str = "direct",
+    result_count: u64 = 0,
+    response_bytes: u64 = 0,
+    duration_ns: u64 = 0,
+    manifest_ns: u64 = 0,
+    retries: u64 = 0,
+    parsed: u64 = 0,
+    reused: u64 = 0,
+    removed: u64 = 0,
+    candidates: u64 = 0,
+    unresolved_import: u64 = 0,
+    unsupported_import: u64 = 0,
+    excluded: u64 = 0,
+}
+
+priv struct Diagnostic {
+    dir: str,
+    explain: bool,
+    start: u64,
+    data: Metrics,
+}
+
+priv fn diagnostics(explain: bool, entry: str) -> Diagnostic needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let dir = std.sys.Env.var("VENA_TRACE_DIR") ?? ""
+    if !dir.is_empty() {
+        let cwd = std.path.resolve(".") ?? ""
+        let dest = std.path.resolve(dir) ?? ""
+        if !dir.starts_with("/") || cwd.is_empty() || dest.is_empty() || is_within(dest, cwd) {
+            dir = ""
+        }
+    }
+    let start = if explain || !dir.is_empty() { std.sys.Clock.now() } else { 0u64 }
+    Diagnostic { dir: move dir, explain: explain, start: start, data: Metrics { entry_point: entry.clone() } }
+}
+
+priv fn finish_diagnostic(mut diag: Diagnostic) -> str needs { TraceSink, std.sys.Clock } {
+    if !diag.explain && diag.dir.is_empty() { return "" }
+    diag.data.duration_ns = std.sys.Clock.now() - diag.start
+    let record = std.json.encode(diag.data)
+    if !diag.dir.is_empty() {
+        let _ = TraceSink.append(std.bytes.of_str(diag.dir), std.bytes.of_str(record))
+    }
+    record
+}

@@ -97,13 +97,27 @@ priv fn collect(mut graph: Graph, file: PathInput, src: str) -> bool needs { GoP
 }
 
 /// Resolve against the supplied manifest, including when a previously absent module appears.
-priv fn matches(def: Definition, site: Call, files: Set<str>) -> bool {
+priv fn matches(def: Definition, site: Call, files: Set<str>, mut data: Metrics) -> bool {
     if def.name != site.name { return false }
-    if def.visibility == "go" { return site.path.ends_with(".go") }
-    if site.spec.is_empty() { return site.path == def.path }
-    if def.visibility != "export" { return false }
-    let resolved = resolve_module(site.path, site.spec, files) ?? return false
-    resolved == std.path.normalize(def.path)
+    data.candidates += 1
+    if def.visibility == "go" {
+        if site.path.ends_with(".go") { return true }
+    } else if site.spec.is_empty() {
+        if site.path == def.path { return true }
+    } else if def.visibility == "export" {
+        let spec = site.spec
+        if !supported_import(spec) {
+            data.unsupported_import += 1
+            return false
+        }
+        let resolved = resolve_module(site.path, spec, files) ?? {
+            data.unresolved_import += 1
+            return false
+        }
+        if resolved == std.path.normalize(def.path) { return true }
+    }
+    data.excluded += 1
+    false
 }
 
 priv struct Answer {
@@ -113,7 +127,7 @@ priv struct Answer {
     snapshot: str = "",
 }
 
-priv fn callers(graph: Graph, files: Set<str>, target: str) -> Answer {
+priv fn callers(graph: Graph, files: Set<str>, target: str, mut data: Metrics) -> Answer {
     let n: u64 = 0
     let selected: u64 = 0
     for i in 0..graph.definitions.len() {
@@ -125,7 +139,7 @@ priv fn callers(graph: Graph, files: Set<str>, target: str) -> Answer {
     if n != 1 { return Answer { count: n, hits: [] } }
     let hits: Vec<Location> = []
     for site in graph.calls {
-        if matches(graph.definitions[selected], site, files) {
+        if matches(graph.definitions[selected], site, files, mut data) {
             hits.push(site.hit.clone())
         }
     }
@@ -139,26 +153,29 @@ priv fn ordered_answer(move hits: Vec<Location>) -> Answer {
     Answer { count: 1, hits: move lines }
 }
 
-priv fn report(answer: Answer, target: str) -> u8 needs { std.sys.Stdio } {
+priv fn report(answer: Answer, target: str, mut data: Metrics) -> u8 needs { std.sys.Stdio } {
     let n = answer.count
     if n != 1 {
+        data.outcome = if n == 0 { "TARGET_NOT_FOUND" } else { "AMBIGUOUS_TARGET" }
         std.sys.Stdio.eprintln("expected one definition of $target, found $n")
         return 3
     }
     std.sys.Stdio.eprintln("syntax candidates only: local bindings and types are not fully resolved")
     for hit in answer.hits {
         std.sys.Stdio.write_out(std.bytes.of_str("$hit\n")) ?? return 1
+        data.result_count += 1
+        data.response_bytes += hit.len() + 1
     }
     0
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] FILE ... | vena callers NAME (--db DB | --cache DIR | FILE ...)")
+    std.sys.Stdio.eprintln("usage: vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] FILE ... [--explain] | vena callers NAME (--db DB | --cache DIR | FILE ...) [--explain]")
     2
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, GoParser, WebParser, Publication } {
+    provide { std.sys.Host, GoParser, WebParser, Publication, TraceSink } {
         let args = std.os.args()
         if args.is_empty() { return usage() }
         if args[0] == "mcp" {
@@ -166,40 +183,60 @@ pub fn main() -> u8 {
             let scope = index_scope(args[1], args[2]) ?? return usage()
             return serve(scope)
         }
-        if args[0] == "index" {
+        if args[0] != "index" && args[0] != "callers" { return usage() }
+        let explain = args[args.len() - 1] == "--explain"
+        if explain { let _ = args.pop() ?? return usage() }
+        if args.len() < 3 { return usage() }
+        let diag = diagnostics(explain, "cli")
+        let code = if args[0] == "index" {
             if args.len() < 4 { return usage() }
             let scope = index_scope(args[1], args[2]) ?? return usage()
-            return try { refresh(args, scope)? } catch { e => {
+            diag.data.operation = "index"
+            diag.data.snapshot_state = "unpublished"
+            try { refresh(args, scope, mut diag.data)? } catch { e => {
+                diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
                 std.sys.Stdio.eprintln("index failed: $e")
                 1
             } }
+        } else { run_callers(args, mut diag) }
+        if code == 2 { return code }
+        if code != 0 && diag.data.outcome == "ok" {
+            diag.data.outcome = "INPUT_OR_IO_ERROR"
         }
-        if args[0] != "callers" || args.len() < 3 { return usage() }
-        if args[2] == "--db" || args[2] == "--cache" {
-            if args.len() != 4 || args[3].is_empty() { return usage() }
-            let scope = index_scope(args[2], args[3]) ?? return usage()
-            return try { cached(scope, args[1])? } catch { e => {
-                std.sys.Stdio.eprintln("cannot read index: $e")
-                1
-            } }
-        }
-        let graph = empty_graph()
-        let files: Set<str> = Set.new()
-        let inputs: Vec<PathInput> = []
-        let code = validate_inputs(args, 2, mut files, mut inputs)
-        if code != 0 { return code }
-        for i in 0..inputs.len() {
-            let path = inputs[i].display.clone()
-            let key = inputs[i].key.clone()
-            let src = std.sys.Fs.read_text(key) ?? {
-                std.sys.Stdio.eprintln("cannot read $path")
-                return 1
-            }
-            if !collect(mut graph, inputs[i], src) {
-                std.sys.Stdio.eprintln("parse failure, mixed packages or node limit exceeded: $path")
-                return 1
-            }
-        }
-        report(callers(graph, files, args[1]), args[1])
+        let record = finish_diagnostic(mut diag)
+        if explain { std.sys.Stdio.eprintln(record) }
+        code
     }
+}
+
+priv fn run_callers(args: Vec<str>, mut diag: Diagnostic) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, GoParser, WebParser } {
+    if args[2] == "--db" || args[2] == "--cache" {
+        if args.len() != 4 || args[3].is_empty() { return usage() }
+        let scope = index_scope(args[2], args[3]) ?? return usage()
+        diag.data.snapshot_state = "unchecked"
+        return try { cached(scope, args[1], mut diag)? } catch { e => {
+            diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
+            std.sys.Stdio.eprintln("cannot read index: $e")
+            1
+        } }
+    }
+    let graph = empty_graph()
+    let files: Set<str> = Set.new()
+    let inputs: Vec<PathInput> = []
+    let code = validate_inputs(args, 2, mut files, mut inputs)
+    if code != 0 { return code }
+    for i in 0..inputs.len() {
+        let path = inputs[i].display.clone()
+        let key = inputs[i].key.clone()
+        let src = std.sys.Fs.read_text(key) ?? {
+            std.sys.Stdio.eprintln("cannot read $path")
+            return 1
+        }
+        if !collect(mut graph, inputs[i], src) {
+            std.sys.Stdio.eprintln("parse failure, mixed packages or node limit exceeded: $path")
+            return 1
+        }
+    }
+    let answer = callers(graph, files, args[1], mut diag.data)
+    report(answer, args[1], mut diag.data)
 }

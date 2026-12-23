@@ -65,7 +65,7 @@ priv extern service Publication {
 }
 
 /// Each invocation supplies the entire desired file set. Closing before COMMIT rolls back.
-priv fn refresh(args: Vec<str>, scope: IndexScope) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser, Publication } fails { bsqlite.Error } {
+priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser, Publication } fails { bsqlite.Error } {
     let full = args[3] == "--full"
     let first: u64 = if full { 4 } else { 3 }
     if args.len() <= first || supported(scope.path) { return usage() }
@@ -82,12 +82,13 @@ priv fn refresh(args: Vec<str>, scope: IndexScope) -> u8 needs { std.sys.Fs, std
     let path = scope.path
     let fd = Publication.begin(path)
     if fd < 0 {
+        data.outcome = if fd == -2 { "INDEX_BUSY" } else { "STAGING_FAILED" }
         if fd == -2 { std.sys.Stdio.eprintln("INDEX_BUSY") }
         else { std.sys.Stdio.eprintln("cannot prepare private index copy") }
         return 1
     }
     let stats = ""
-    let status = try { stage("$path.next", scope.root, inputs, paths, full, mut stats)? } catch {
+    let status = try { stage("$path.next", scope.root, inputs, paths, full, mut stats, mut data)? } catch {
         err => {
             let _ = Publication.finish(path, fd, 0)
             fail err
@@ -95,16 +96,19 @@ priv fn refresh(args: Vec<str>, scope: IndexScope) -> u8 needs { std.sys.Fs, std
     }
     let publish: i32 = if status == 0 { 1 } else { 0 }
     if Publication.finish(path, fd, publish) != 0 {
+        data.outcome = "PUBLICATION_FAILED"
         std.sys.Stdio.eprintln("index publication failed")
         return 1
     }
     if status != 0 { return status }
+    data.snapshot_state = "published"
+    data.response_bytes = stats.len()
     std.sys.Stdio.write_out(std.bytes.of_str(stats)) ?? return 1
     0
 }
 
 /// Close the database before the writer publishes or discards the staging file.
-priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, full: bool, mut stats: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser } fails { bsqlite.Error } {
+priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, full: bool, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
     setup(mut db, full)?
@@ -143,6 +147,7 @@ priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, 
         let graph = empty_graph()
         let input = PathInput { key: path.clone(), display: move display }
         if !collect(mut graph, input, src) {
+            data.outcome = "EXTRACTION_FAILED"
             std.sys.Stdio.eprintln("parse failure or node limit exceeded: $path")
             return 1
         }
@@ -152,6 +157,7 @@ priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, 
     }
     let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
     if packages.len() > 1 {
+        data.outcome = "MIXED_PACKAGES"
         std.sys.Stdio.eprintln("mixed Go packages")
         return 1
     }
@@ -161,18 +167,24 @@ priv fn stage(db_path: str, root: str, inputs: Vec<PathInput>, paths: Set<str>, 
     let _ = db.exec("DELETE FROM vena_snapshot")?
     let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
     let _ = db.exec("COMMIT")?
+    data.reused = reused
+    data.parsed = parsed
+    data.removed = removed
     stats = "parsed=$parsed reused=$reused removed=$removed\n"
     0
 }
 
-priv fn lookup_snapshot(scope: IndexScope, target: str, strict: bool) -> Option<Answer> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn lookup_snapshot(scope: IndexScope, target: str, strict: bool, expected: Option<str>, mut diag: Diagnostic) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     // A rename between open and bsqlite's inode check produces Busy.
     // Retry the whole read on a new descriptor, never a partial result.
-    for _ in 0..4 {
+    for retry in 0..4 {
+        if retry > 0 {
+            diag.data = Metrics { entry_point: diag.data.entry_point.clone(), snapshot_state: "unchecked", retries: retry }
+        }
         if !scope.root.is_empty() && (std.path.resolve(".") ?? "") != scope.root {
             return .None
         }
-        let attempt = try { read_generation(scope, target, strict)? }
+        let attempt = try { read_generation(scope, target, strict, expected, mut diag)? }
         match attempt {
             .Ok(answer) => return move answer,
             .Err(e) => { if !(e is .Busy) { fail e } },
@@ -181,7 +193,7 @@ priv fn lookup_snapshot(scope: IndexScope, target: str, strict: bool) -> Option<
     fail .Busy
 }
 
-priv fn read_generation(scope: IndexScope, target: str, strict: bool) -> Option<Answer> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: Option<str>, mut diag: Diagnostic) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
@@ -193,6 +205,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool) -> Option<
         if !scope.root.is_empty() && text_cell(state, 0, 1)? != scope.root { return .None }
         text_cell(state, 0, 0)?
     } else { "" }
+    let start = if diag.start != 0 { std.sys.Clock.now() } else { 0u64 }
     let manifest = db.query("SELECT path, digest FROM vena_files")?
     for i in 0..manifest.len() {
         let file = text_cell(manifest, i, 0)?
@@ -203,6 +216,13 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool) -> Option<
             if text_cell(manifest, i, 1)? != "v3.1:$hash" { return .None }
         }
         files.insert(std.path.normalize(file))
+    }
+    if start != 0 { diag.data.manifest_ns = std.sys.Clock.now() - start }
+    // Disk drift takes precedence. A stale client must never scan another generation.
+    if expected is .Some(previous) {
+        if previous != token {
+            return .Some(Answer { count: 0, hits: [], snapshot: move token })
+        }
     }
     let defs_sql = if strict {
         "SELECT path, visibility FROM vena_defs WHERE name = ? LIMIT 2"
@@ -238,7 +258,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool) -> Option<
             }
             let hit = Location { display: move display, line: line.to_u32(), owner: text_cell(page, i, 5)? }
             let site = Call { path: move site_path, name: target.clone(), spec: text_cell(page, i, 2)?, hit: move hit }
-            if matches(def, site, files) {
+            if matches(def, site, files, mut diag.data) {
                 if strict {
                     payload += site.hit.display.len() + site.hit.owner.len()
                     if hits.len() >= MCP_MAX_HITS || payload > MCP_MAX_DATA {
@@ -255,11 +275,13 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool) -> Option<
     .Some(move answer)
 }
 
-priv fn cached(scope: IndexScope, target: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { bsqlite.Error } {
-    let answer = lookup_snapshot(scope, target, false)? ?? {
+priv fn cached(scope: IndexScope, target: str, mut diag: Diagnostic) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { bsqlite.Error } {
+    let answer = lookup_snapshot(scope, target, false, .None, mut diag)? ?? {
+        diag.data.snapshot_state = "stale"
+        diag.data.outcome = "OUTSIDE_CHECKOUT"
         std.sys.Stdio.eprintln("snapshot outside checkout")
         return 1
     }
     std.sys.Stdio.eprintln("indexed snapshot only: disk changes are unchecked")
-    report(answer, target)
+    report(answer, target, mut diag.data)
 }
