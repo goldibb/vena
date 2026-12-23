@@ -272,6 +272,32 @@ def inventory_and_safe_reads():
     query("symbol", "nestedLocal", error="STALE_INDEX")
 
 
+def corrupt_page_boundary():
+    write({"x.ts": "function f() {}" + " "*85 + "function f() {}"*20})
+    index()
+    db = next(cache.glob("*.db"))
+    page = query("search", "f", "--limit", "1")
+    assert page["results"][0]["id"].endswith("@9") and page["omitted"] == 20
+    image = db.read_bytes()
+    # Push the first match beyond both the page and the ambiguity choices.
+    with sqlite3.connect(db) as con:
+        assert con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',999) where id like '%@9'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, "--limit", "1", error="INDEX_UNAVAILABLE")
+        query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+        query("search", "f", mode, "--offset", "1", "--snapshot", page["snapshot"], "--limit", "1", error="INDEX_UNAVAILABLE")
+
+    # Keep the first hit in place but displace a later choice.
+    db.write_bytes(image)
+    with sqlite3.connect(db) as con:
+        assert con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',999) where id like '%@109'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, "--limit", "2", error="INDEX_UNAVAILABLE")
+        query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+
+
 def numeric_order():
     write({"x.ts": "function f() {}"+" "*85+"function f() {}", "z.ts": "function saveA() {}",
            "a.ts": "function saveZ() {}", "zz.ts": "function save() {}"})
@@ -463,7 +489,7 @@ def bidi_display():
             assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
 
 
-for scenario in (bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+for scenario in (corrupt_page_boundary, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:

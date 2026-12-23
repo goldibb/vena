@@ -90,7 +90,7 @@ priv struct Page {
     hits: Vec<SearchHit> = [], remaining: u64 = 0, token: str = "", code: str = "", freshness: str = "unchecked",
 }
 
-priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page) -> Option<bsqlite.RowSet> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page, mut total: u64) -> Option<bsqlite.RowSet> needs { std.sys.Fs } fails { bsqlite.Error } {
     if opts.by_id {
         let rows = db.query_params("SELECT id, path, name, declaration FROM graph_symbols WHERE kind = 'function' AND id = ? LIMIT 2", [sql_text(opts.target)])?
         if rows.len() > 1 { fail .Corrupt }
@@ -110,7 +110,7 @@ priv fn page_rows(mut db: bsqlite.Database, opts: SearchOptions, mut page: Page)
     let cell = counts.cell(0, 0) ?? fail .Corrupt
     let count = cell.as_i64() ?? fail .Corrupt
     if count < 0 { fail .Corrupt }
-    let total = count.to_u64()
+    total = count.to_u64()
     if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
     if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
     if opts.offset >= total { return .None }
@@ -163,8 +163,7 @@ priv fn file_declarations(mut db: bsqlite.Database, path: str) -> FileDeclaratio
     move data
 }
 
-priv fn declaration_index(mut db: bsqlite.Database, path: str) -> DeclarationIndex needs { std.sys.Fs } fails { bsqlite.Error } {
-    let data = file_declarations(mut db, path)?
+priv fn declaration_index(move data: FileDeclarations) -> DeclarationIndex fails { bsqlite.Error } {
     let facts = FileFacts { pkg: move data.pkg, conditional: data.conditional, declarations: move data.declarations }
     let positions: Map<u32, u64> = Map.new()
     for i in 0..facts.declarations.len() {
@@ -198,36 +197,55 @@ priv fn checked_hit(rows: bsqlite.RowSet, i: u64, path: str, index: DeclarationI
     move hit
 }
 
-priv fn exact_count(declarations: Vec<Declaration>, name: str) -> u64 {
-    let count: u64 = 0
-    for decl in declarations { if decl.name == name { count += 1 } }
-    count
+// A corrupt sort key outside LIMIT can displace an otherwise valid hit.
+// Check both boundary ranks and the total against the publisher's file facts.
+// Starts are unique per file, so no two valid hits tie on all three fields.
+priv struct Boundary { name: str, path: str, start: u32 }
+
+priv fn boundary(rows: bsqlite.RowSet, i: u64) -> Boundary fails { bsqlite.Error } {
+    let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
+    Boundary { name: decl.name.clone(), path: text_cell(rows, i, 1)?, start: decl.start }
 }
 
-// v1 has no independent name index covering signatures. Validate each
-// file's declaration array once, skipping sites and retaining only counts
-// for files already decoded on the page. A textual filter could hide
-// truncated JSON or a differently escaped name.
-priv fn verify_name(mut db: bsqlite.Database, info: PublicationInfo, name: str, total: u64, selected: Map<str, u64>) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let count: u64 = 0
-    for path in info.digests.keys_view() {
-        if selected.lookup(path) is .Some(n) { count += n }
-        else {
-            let data = file_declarations(mut db, path)?
-            count += exact_count(data.declarations, name)
+priv fn precedes(path: str, decl: Declaration, key: Boundary) -> bool {
+    if decl.name != key.name { return decl.name < key.name }
+    if path != key.path { return path < key.path }
+    decl.start < key.start
+}
+
+priv struct Ranks { first: u64 = 0, last: u64 = 0, total: u64 = 0 }
+
+priv struct Bounds { first: Boundary, last: Boundary }
+
+priv fn count_matches(mut ranks: Ranks, opts: SearchOptions, path: str, data: FileDeclarations, bounds: Option<Bounds>) {
+    for decl in data.declarations {
+        if opts.symbol {
+            if decl.name != opts.target { continue }
+        } else if !decl.name.starts_with(opts.target) { continue }
+        ranks.total += 1
+        if bounds is .Some(keys) {
+            if precedes(path, decl, keys.first) { ranks.first += 1 }
+            if precedes(path, decl, keys.last) { ranks.last += 1 }
         }
-        if count > total { fail .Corrupt }
     }
-    if count != total { fail .Corrupt }
 }
 
 priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
     let page = Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
-    let by_name = opts.symbol && !opts.by_id
-    let selected: Map<str, u64> = Map.new()
-    let rows = page_rows(mut db, opts, mut page)? ?? {
-        if by_name { verify_name(mut db, info, opts.target, 0, selected)? }
+    let total: u64 = 0
+    let ranks = Ranks {}
+    let rows = page_rows(mut db, opts, mut page, mut total)? ?? {
+        if !opts.by_id {
+            for path in info.digests.keys_view() {
+                let data = file_declarations(mut db, path)?
+                count_matches(mut ranks, opts, path, data, .None)
+            }
+            if ranks.total != total { fail .Corrupt }
+        }
         return move page
+    }
+    let bounds: Option<Bounds> = if opts.by_id { .None } else {
+        .Some(Bounds { first: boundary(rows, 0)?, last: boundary(rows, rows.len() - 1)? })
     }
     // Group only the bounded page. Drop each file's declaration index
     // before decoding the next, then emit hits in their original SQL order.
@@ -240,9 +258,12 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         groups.insert(move path, move indices)
     }
     let hits: Map<u64, SearchHit> = Map.new()
-    for path in groups.keys_view() {
-        let index = declaration_index(mut db, path)?
-        if by_name { selected.insert(path.clone(), exact_count(index.facts.declarations, opts.target)) }
+    for path in info.digests.keys_view() {
+        if opts.by_id && !groups.contains(path) { continue }
+        let data = file_declarations(mut db, path)?
+        if !opts.by_id { count_matches(mut ranks, opts, path, data, bounds) }
+        if !groups.contains(path) { continue }
+        let index = declaration_index(move data)?
         let pending: Vec<Declaration> = []
         let indices = groups.get_view(path) ?? fail .Corrupt
         for i in indices.view_of() {
@@ -250,7 +271,8 @@ priv fn collect_page(mut db: bsqlite.Database, opts: SearchOptions, info: Public
         }
         if opts.strict { checks.insert(path.clone(), move pending) }
     }
-    if by_name { verify_name(mut db, info, opts.target, rows.len() + page.remaining, selected)? }
+    if !opts.by_id && (ranks.first != opts.offset || ranks.last + 1 != opts.offset + rows.len() ||
+        ranks.total != total) { fail .Corrupt }
     for i in 0..rows.len() {
         let hit = hits.remove(i) ?? fail .Corrupt
         if hit.id.len() > MAX_KEY_BYTES + 3 {
