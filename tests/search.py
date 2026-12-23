@@ -446,7 +446,24 @@ def oversized_and_invalid_storage():
     assert not db.exists()
 
 
-for scenario in (lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+def bidi_display():
+    controls = [0x202E, 0x061C, 0x200E, 0x200F, *range(0x202A, 0x202E), *range(0x2066, 0x206A)]
+    names = [f"a{chr(code)}b.ts" for code in controls] + ["東京.ts", "東京\u202e語.ts"]
+    write({name: "function show() {}" for name in names})
+    index()
+    hits = query("search", "show")["results"]
+    assert paths(hits) == sorted(names)
+    assert query("symbol", "show", error="AMBIGUOUS_TARGET")["error"]["choices"] == hits
+    normal = run("search", "show", "--cache", cache)
+    ambiguous = run("symbol", "show", "--cache", cache, status=3)
+    assert not normal.stderr and not ambiguous.stdout
+    for output in (normal.stdout.decode(), ambiguous.stderr.decode()):
+        assert "東京.ts" in output and "東京\\u202e語.ts" in output
+        for code in controls:
+            assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
+
+
+for scenario in (bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:
