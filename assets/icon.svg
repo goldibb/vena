@@ -1,4 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#059669"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">V</text>
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="192" height="192" viewBox="0 0 192 192">
+<g transform="matrix(1,0,0,1,0,-512)">
+<g transform="matrix(192,0,0,192,0,512)">
+    <g transform="scale(0.005208333333333333,0.005208333333333333)">
+<path d="M36,67 C36,34 63,8 96,8 C129,8 156,34 156,67 C156,88 143,107 133,125 L103,177 C98.33,185 93.67,185 89,177 L59,125 C49,107 36,88 36,67 Z M96,153 C91,126 91,110 80,96 C77.33,92.67 73.33,90 68,88 C58.67,84.67 52.33,78.33 49,69 C53.67,75 60.33,78.33 69,79 C65,72.33 63,65.33 63,58 C49,50 57,29 72,34 C85,38 84,54 73,59 C74,81 88,83 96,100 C104,83 118,81 119,59 C108,54 107,38 120,34 C135,29 143,50 129,58 C129,65.33 127,72.33 123,79 C131.67,78.33 138.33,75 143,69 C139.67,78.33 133.33,84.67 124,88 C118.67,90 114.67,92.67 112,96 C101,110 101,126 96,153 Z" fill="#dc1f3a" stroke="none" fill-rule="evenodd"/>
+    </g>
+</g>
+</g>
 </svg>
