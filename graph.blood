@@ -1,0 +1,96 @@
+namespace vena
+
+/// Extraction is independent of the manifest. Offsets always refer to the
+/// exact hashed bytes. Zero body offsets denote a declaration without a body.
+@derive(std.Json)
+priv struct Declaration {
+    name: str, visibility: str, start: u32, stop: u32, line: u32,
+    extent: u32, end: u32, body: u32, body_end: u32,
+}
+
+@derive(std.Json)
+priv struct UseSite {
+    spelling: str, role: str, start: u32, stop: u32, line: u32,
+    owner: str = "", owner_start: u32 = 0, gap: str = "", callback: bool = false,
+    spec: str = "", imported: str = "", type_only: bool = false,
+    spec_start: u32 = 0, spec_end: u32 = 0, imported_start: u32 = 0, imported_end: u32 = 0,
+}
+
+@derive(std.Json)
+priv struct FileFacts {
+    pkg: str = "", conditional: bool = false,
+    declarations: Vec<Declaration> = [], sites: Vec<UseSite> = [],
+}
+
+priv fn checked_range(src: str, start: u32, stop: u32) -> bool {
+    start < stop && stop.to_u64() <= src.len() &&
+        src.is_char_boundary(start.to_u64()) && src.is_char_boundary(stop.to_u64())
+}
+
+priv fn valid_decl(src: str, decl: Declaration) -> bool {
+    if web_span(src, decl.start, decl.stop) != .Some(decl.name.clone()) { return false }
+    if !checked_range(src, decl.extent, decl.end) || decl.start < decl.extent || decl.stop > decl.end { return false }
+    if decl.body != 0 || decl.body_end != 0 {
+        if !checked_range(src, decl.body, decl.body_end) || decl.body < decl.stop || decl.body_end > decl.end { return false }
+    }
+    true
+}
+
+priv fn declare(mut facts: FileFacts, src: str, move decl: Declaration) -> bool {
+    if !valid_decl(src, decl) { return false }
+    facts.declarations.push(move decl)
+    true
+}
+
+priv fn conditional_go(path: str, src: str) -> bool {
+    if src.contains("//go:build") || src.contains("// +build") { return true }
+    let parts = path.split("/")
+    let name = parts[parts.len()-1]
+    if name.starts_with("_") || name.starts_with(".") { return true }
+    let tags = name[0..name.len()-3].clone().split("_")
+    let platforms = " test aix android darwin dragonfly freebsd hurd illumos ios js linux netbsd openbsd plan9 solaris wasip1 windows zos 386 amd64 amd64p32 arm arm64 loong64 mips mipsle mips64 mips64le mips64p32 mips64p32le ppc64 ppc64le riscv64 s390x sparc64 wasm "
+    tags.len() > 1 && platforms.contains(" ${tags[tags.len()-1]} ")
+}
+
+/// Exact key, hex encoded for SQLite TEXT. The owner sequence is empty for
+/// the supported top-level subset. The last field is the overload discriminator.
+priv fn symbol_key(path: str, facts: FileFacts, name: str) -> str {
+    let pkg = facts.pkg
+    let kind = if name.is_empty() { "module" } else { "function" }
+    let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
+    let bytes = std.bytes.Bytes.new()
+    let fields = ["symbol-v1", lang, if pkg.is_empty() { path.clone() } else { std.path.parent(path) ?? "." }, pkg.clone(), path.clone(), kind.clone(), name.clone(), ""]
+    for i in 0..fields.len() {
+        if i == 5 { bytes.push_u32_be(0) }
+        bytes.push_u32_be(fields[i].len().to_u32())
+        bytes.push_str(fields[i])
+    }
+    let hex = std.bytes.Bytes.new()
+    for b in bytes.view_of() {
+        hex.push_byte(std.enc.hex_digit_lower(b.to_u64() / 16))
+        hex.push_byte(std.enc.hex_digit_lower(b.to_u64() % 16))
+    }
+    hex.to_str() ?? ""
+}
+
+test "graph spans reject invalid UTF-8 boundaries and empty identifiers" {
+    assert !checked_range("😀", 1, 4)
+    assert !checked_range("😀", 0, 3)
+    assert !checked_range("a", 0, 2)
+    assert !checked_range("a", 1, 1)
+    assert checked_range("😀", 0, 4)
+}
+
+priv fn valid_facts(src: str, facts: FileFacts) -> bool {
+    for decl in facts.declarations {
+        if !valid_decl(src, decl) { return false }
+    }
+    for site in facts.sites {
+        if web_span(src, site.start, site.stop) != .Some(site.spelling.clone()) { return false }
+        if site.role == "import" {
+            if web_span(src, site.imported_start, site.imported_end) != .Some(site.imported.clone()) ||
+                web_span(src, site.spec_start, site.spec_end) != .Some(site.spec.clone()) { return false }
+        }
+    }
+    true
+}

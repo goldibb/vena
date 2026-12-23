@@ -3,7 +3,9 @@
 
 extern const TSLanguage *tree_sitter_go(void);
 
-// Flat records: kind, spelling start/end, one-based row, enclosing node end.
+// Graph extension after the five probe fields: node start, body range, scope flags.
+// A declaration anywhere in the function can make lexical lookup uncertain.
+// Mark the owner even if the use appears first.
 // All offsets refer to the caller's UTF-8 bytes. No native handle escapes.
 int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
     if (len > UINT32_MAX) return -1;
@@ -20,9 +22,18 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
     }
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     size_t pos = 0;
+    uint32_t *owner = NULL;
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *type = ts_node_type(node);
+        if (owner && ts_node_start_byte(node) >= owner[4]) owner = NULL;
+        if (owner && (!strcmp(type, "short_var_declaration") ||
+                      !strcmp(type, "var_spec") || !strcmp(type, "const_spec") ||
+                      !strcmp(type, "type_spec") || !strcmp(type, "type_alias") ||
+                      !strcmp(type, "range_clause") || !strcmp(type, "receive_statement") ||
+                      !strcmp(type, "type_switch_statement") || !strcmp(type, "type_parameter_list")))
+            owner[8] = 1;
+        if (pos && !strcmp(type, "import_spec")) out[8] = 1;
         TSNode name = {0};
         uint32_t kind = 0;
         if (!strcmp(type, "package_clause")) {
@@ -54,15 +65,21 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
             if (!ts_node_is_null(name) && !strcmp(ts_node_type(name), "identifier")) kind = 3;
         }
         if (kind && !ts_node_is_null(name)) {
-            if (cap - pos < 5 || pos > INT32_MAX - 5) {
+            if (cap - pos < 9 || pos > INT32_MAX - 9) {
                 result = -3;
                 break;
             }
+            TSNode body = ts_node_child_by_field_name(node, "body", 4);
+            if (kind == 2) owner = out + pos;
             out[pos++] = kind;
             out[pos++] = ts_node_start_byte(name);
             out[pos++] = ts_node_end_byte(name);
             out[pos++] = ts_node_start_point(name).row + 1;
             out[pos++] = ts_node_end_byte(node);
+            out[pos++] = ts_node_start_byte(node);
+            out[pos++] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
+            out[pos++] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
+            out[pos++] = 0;
         }
         if (!strcmp(type, "func_literal") || !strcmp(type, "method_declaration")) {
             // Skip nested owners outside this probe's scope.

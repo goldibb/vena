@@ -1,0 +1,178 @@
+"""Hand-labelled graph transitions, checked after reopen against a clean image."""
+import json
+import sqlite3
+import os
+
+from stdio_client import start_client, close_client
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+binary = Path(sys.argv[1]).resolve()
+
+
+def index(folder, *args, status=0):
+    proc = subprocess.run([binary, "index", "--cache", folder, *args], cwd=root,
+                          text=True, capture_output=True, timeout=30)
+    assert proc.returncode == status, proc
+    return proc.stdout
+
+
+def read(folder):
+    with sqlite3.connect(next(folder.glob("*.db")).as_uri() + "?mode=ro", uri=True) as db:
+        assert not list(db.execute("pragma foreign_key_check"))
+        db.row_factory = sqlite3.Row
+        return {name: sorted((dict(row) for row in db.execute("select * from graph_" + name)), key=str)
+                for name in ("files", "symbols", "sites", "decisions", "edges", "lookups", "meta")}
+
+
+def check(*args, parsed=None):
+    args = args or ("--discover",)
+    stats = index(cache, *args)
+    if parsed is not None:
+        assert stats.startswith(f"parsed={parsed} "), stats
+    actual = read(cache)
+    fresh = Path(tempfile.mkdtemp(dir=base))
+    index(fresh, "--full", *reversed(args))
+    clean = read(fresh)
+    for name in actual:
+        if name != "meta":
+            assert actual[name] == clean[name], (name, actual[name], clean[name])
+    return actual
+
+
+def calls(state, path):
+    return [d for d in state["decisions"] if d["path"] == path and d["relation"] == "call"]
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    base = Path(tmp).resolve()
+    root, cache = base / "root", base / "cache"
+    root.mkdir()
+    cache.mkdir()
+    api, sibling = root / "api.ts", root / "api.tsx"
+    source = 'import { save as put } from "./api"\nexport function run() { put() }\n'
+    (root / "client.ts").write_text(source)
+    (root / "exact.ts").write_text(source.replace("./api", "./api.ts"))
+    api.write_text("export function save() {}")
+    state = check()
+    site, = [s for s in state["sites"] if s["path"] == "client.ts" and s["role"] == "call"]
+    assert (site["start_byte"], site["end_byte"], site["line_no"]) == (60, 63, 2)
+    assert calls(state, "client.ts")[0]["outcome"] == "bound"
+    proc, timer, send, call = start_client(binary, cache, "--cache", root)
+    try:
+        send("initialize", 1, {"protocolVersion": "2025-11-25"})
+        send("notifications/initialized")
+        old = call("save")["snapshot"]
+        sibling.write_text("export function other() {}")
+        assert call("save", snapshot=old)["error"] == "STALE_INDEX"
+        state = check(parsed=1)
+        assert call("save", snapshot=old)["error"] == "STALE_CONTEXT"
+    finally:
+        close_client(proc, timer)
+    decision, = calls(state, "client.ts")
+    assert (decision["outcome"], decision["reason"]) == ("ambiguous", "module")
+    assert decision["alternatives"] == '["api.ts","api.tsx"]'
+    assert calls(state, "exact.ts")[0]["outcome"] == "bound"
+    assert not any(e["site"] == decision["site"] for e in state["edges"])
+    probes = {r["probe"] for r in state["lookups"] if r["site"] == decision["site"]}
+    assert {"api.ts", "api.tsx"} <= probes
+    sibling.unlink()
+    assert calls(check(parsed=0), "client.ts")[0]["outcome"] == "bound"
+    api.unlink()
+    assert calls(check(parsed=0), "client.ts")[0]["outcome"] == "missing"
+    api.write_text("export function save() {}")
+    restored = check(parsed=1)
+    assert calls(restored, "client.ts")[0]["outcome"] == "bound"
+    assert check(parsed=0)["meta"] == restored["meta"]
+    stamp = api.stat().st_mtime_ns
+    api.write_text("export function send() {}")
+    os.utime(api, ns=(stamp, stamp))
+    assert calls(check(parsed=1), "client.ts")[0]["outcome"] == "missing"
+    api.write_text("function save() {}")
+    assert calls(check(parsed=1), "client.ts")[0]["reason"] == "export"
+    api.write_text("export function save() {}")
+    assert check(parsed=1)["meta"][0]["token"] != restored["meta"][0]["token"]
+    client = root / "client.ts"
+    client.write_text(source.replace("./api", "pkg"))
+    assert calls(check(), "client.ts")[0]["outcome"] == "unsupported"
+    client.write_bytes(("//😀\r\n" + source).encode())
+    valid = check()
+    site, = [s for s in valid["sites"] if s["path"] == "client.ts" and s["role"] == "call"]
+    assert (site["start_byte"], site["end_byte"], site["line_no"]) == (68, 71, 3)
+    db_path = next(cache.glob("*.db"))
+    with sqlite3.connect(db_path) as db:
+        raw, = db.execute("select facts from graph_files where path='client.ts'").fetchone()
+        damaged = json.loads(raw)
+        damaged["sites"][-1]["start"] = 3
+        db.execute("update graph_files set facts=? where path='client.ts'", (json.dumps(damaged),))
+    original = db_path.read_bytes()
+    index(cache, "--discover", status=1)
+    assert db_path.read_bytes() == original
+    with sqlite3.connect(db_path) as db:
+        db.execute("update graph_files set facts=? where path='client.ts'", (raw,))
+    client.write_text("function (")
+    index(cache, "--discover", status=1)
+    assert read(cache) == valid
+    client.write_text(source)
+    sibling.write_text("export function other() {}")
+    rules = root / ".gitignore"
+    rules.write_text("api.tsx\n")
+    assert calls(check(), "client.ts")[0]["outcome"] == "bound"
+    rules.write_text("*\n")
+    empty = check()
+    assert not any(rows for name, rows in empty.items() if name != "meta")
+    assert calls(check("client.ts", "api.ts"), "client.ts")[0]["outcome"] == "bound"
+    for file in root.iterdir():
+        file.unlink()
+
+    for directory in ("a", "b"):
+        (root / directory).mkdir()
+        (root / directory / "f.go").write_text("package p\nfunc F() {}")
+    g = root / "a/g.go"
+    plain = "package p\nfunc G() { F(); F() }"
+    g.write_text(plain)
+    before = check()
+    target, = [s["id"] for s in before["symbols"] if s["path"] == "a/f.go" and s["name"] == "F"]
+    assert [e["target"] for e in before["edges"]] == [target, target]
+    assert sorted(s["start_byte"] for s in before["sites"]) == [21, 26]
+    g.write_text("\n" + plain)
+    after = check(parsed=1)
+    assert sorted(s["start_byte"] for s in after["sites"]) == [22, 27]
+    assert [s["id"] for s in before["symbols"]] == [s["id"] for s in after["symbols"]]
+    for body, reason in [("G(F func()) { F() }", "parameter"),
+                         ("G() { F := func() {}; F() }", "scope")]:
+        g.write_text("package p\nfunc " + body)
+        state = check()
+        assert not state["edges"] and calls(state, "a/g.go")[0]["reason"] == reason
+    g.write_text("package p\nfunc G() { x.F(); F() }")
+    assert len(check()["edges"]) == 1
+    g.write_text(plain)
+    (root / "a/f.go").write_text("package p\nfunc H() {}")
+    state = check()
+    assert [d["outcome"] for d in calls(state, "a/g.go")] == ["missing", "missing"]
+    assert target not in {s["id"] for s in state["symbols"]}
+
+    (root / "card.tsx").write_text("export const Card = () => <div/>")
+    view = root / "view.tsx"
+    render = 'import { Card as C } from "./card"; export function View() { return <C /> }'
+    view.write_text(render)
+    assert sorted(e["relation"] for e in check()["edges"]) == ["import", "jsx", "module"]
+    view.write_text(render.replace("<C />", "C()"))
+    assert sorted(e["relation"] for e in check()["edges"]) == ["call", "import", "module"]
+    view.write_text(render.replace("import", "import type"))
+    assert [e["relation"] for e in check()["edges"]] == ["module"]
+    previous = read(cache)["meta"][0]
+    with sqlite3.connect(db_path) as db:
+        db.execute("update graph_meta set resolver='old'")
+    refreshed = check(parsed=0)["meta"][0]
+    assert refreshed["generation"] == previous["generation"] + 1
+    assert refreshed["token"] != previous["token"]
+    with sqlite3.connect(db_path) as db:
+        db.execute("update graph_files set extractor='old' where path='view.tsx'")
+    check(parsed=1)
+    with sqlite3.connect(db_path) as db:
+        db.execute("update graph_meta set root='foreign'")
+    index(cache, "--discover", status=1)
+print("Graph checks passed")

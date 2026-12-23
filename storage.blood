@@ -13,8 +13,8 @@ priv fn check_format(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fail
     let meta = db.query("SELECT format FROM vena_meta")?
     if meta.len() != 1 { fail .Unsupported }
     let format = text_cell(meta, 0, 0)?
-    if format == "vena-discovery-v1" { return true }
-    if format != "vena-callers-v3" { fail .Unsupported }
+    if format == "vena-graph-discovery-v1" || format == "vena-discovery-v1" { return true }
+    if format != "vena-graph-explicit-v1" && format != "vena-callers-v3" { fail .Unsupported }
     false
 }
 
@@ -67,7 +67,7 @@ priv extern service Publication {
 }
 
 /// Each invocation supplies the entire desired file set. Closing before COMMIT rolls back.
-priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser, Checkout, Publication } fails { bsqlite.Error } {
+priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, GoParser, WebParser, Checkout, Publication } fails { bsqlite.Error } {
     let full = args[3] == "--full"
     let first: u64 = if full { 4 } else { 3 }
     if args.len() <= first || supported(scope.path) { return usage() }
@@ -117,7 +117,7 @@ priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 need
 }
 
 /// Close the database before the writer publishes or discards the staging file.
-priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Set<str>, full: bool, automatic: bool, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, GoParser, WebParser, Checkout } fails { bsqlite.Error } {
+priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Set<str>, full: bool, automatic: bool, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, GoParser, WebParser, Checkout } fails { bsqlite.Error } {
     // Capture inputs only after acquiring the writer lock.
     let sources: Map<str, str> = Map.new()
     if automatic {
@@ -135,7 +135,16 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     }
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
+    let state = GraphState {}
+    if !root.is_empty() { let _ = db.exec("PRAGMA foreign_keys = ON")? }
     setup(mut db, full)?
+    let prior = db.query("SELECT format FROM vena_meta")?
+    let scoped_graph = text_cell(prior, 0, 0)?.starts_with("vena-graph-")
+    if scoped_graph && root.is_empty() { fail .Unsupported }
+    if !root.is_empty() {
+        load_graph(mut db, root, mut state)?
+        if full { state.rebuild = true }
+    }
     let old = db.query("SELECT path, digest FROM vena_files")?
     let previous: Map<str, str> = Map.new()
     let removed: u64 = 0
@@ -151,6 +160,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let parsed: u64 = 0
     let reused: u64 = 0
     let identity: Vec<str> = []
+    let graph_entries: Vec<str> = []
     for file in inputs {
         let path = file.key
         if !automatic && !scoped_input(path, root) { fail .Unsupported }
@@ -167,7 +177,18 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         let display = if root.is_empty() { file.display.clone() } else { std.path.relative(root, path) }
         let entry: Vec<str> = [path.clone(), digest.clone(), display.clone()]
         identity.push(std.json.encode(entry))
-        if !full && previous.lookup(path) == .Some(digest.clone()) {
+        let reusable = root.is_empty() || state.digests.lookup(display) == .Some(hash.clone())
+        if !root.is_empty() {
+            let item: Vec<str> = [display.clone(), hash.clone(), extraction_version(display)]
+            graph_entries.push(std.json.encode(item))
+            state.digests.insert(display.clone(), hash.clone())
+        }
+        if !full && reusable && previous.lookup(path) == .Some(digest.clone()) {
+            if !root.is_empty() {
+                let facts = reuse_facts(mut db, display)?
+                if !valid_facts(src, facts) { fail .Corrupt }
+                state.files.insert(display.clone(), move facts)
+            }
             let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE path = ? AND display <> ?", [sql_text(display), sql_text(path), sql_text(display)])?
             reused += 1
             continue
@@ -181,6 +202,10 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         }
         forget(mut db, path)?
         save_file(mut db, path, digest, graph)?
+        if !root.is_empty() {
+            state.rebuild = true
+            state.files.insert(input.display.clone(), move graph.facts)
+        }
         parsed += 1
     }
     let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
@@ -189,7 +214,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         std.sys.Stdio.eprintln("mixed Go packages")
         return 1
     }
-    let format = if automatic { "vena-discovery-v1" } else { "vena-callers-v3" }
+    let format = if automatic { "vena-graph-discovery-v1" } else if root.is_empty() { "vena-callers-v3" } else { "vena-graph-explicit-v1" }
     let _ = db.exec_params("UPDATE vena_meta SET format = ?", [sql_text(format)])?
     if automatic {
         identity.push("discovery-v1")
@@ -199,6 +224,15 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
     let _ = db.exec("DELETE FROM vena_snapshot")?
     let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
+    if !root.is_empty() {
+        graph_entries.push(format.clone())
+        graph_entries.sort()
+        let manifest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(graph_entries))))
+        publish_graph(mut db, root, state, manifest)?
+        let dangling = db.query("SELECT e.site FROM graph_edges e LEFT JOIN graph_symbols s ON s.id = e.source LEFT JOIN graph_symbols t ON t.id = e.target LEFT JOIN graph_sites u ON u.id = e.site WHERE s.id IS NULL OR t.id IS NULL OR u.id IS NULL LIMIT 1")?
+        if !dangling.is_empty() { fail .Corrupt }
+        if !unchanged_inputs(root, automatic, inputs, state) { fail .Busy }
+    }
     let _ = db.exec("COMMIT")?
     data.reused = reused
     data.parsed = parsed

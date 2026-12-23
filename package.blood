@@ -2,7 +2,7 @@ Package {
     name: "vena"
     toolchain: "0.0.19"
     entry: "vena.main"
-    caps: [.Env, .Fs, .Stdio, .Clock]
+    caps: [.Env, .Fs, .Stdio, .Clock, .Random]
     deps: [Dep { name: "jsonrpc", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]
     ffi: .Some { value: Ffi {
         symbols: ["vena_scan", "vena_external_cache", "vena_go_nodes", "vena_web_nodes", "vena_trace", "vena_begin", "vena_finish"]

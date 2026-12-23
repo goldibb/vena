@@ -42,37 +42,51 @@ priv fn resolve_module(path: str, spec: str, files: Set<str>) -> Option<str> {
 priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { WebParser } {
     let path = file.key
     let buf: Vec<u32> = []
-    for _ in 0..65536 {
+    for _ in 0..98304 {
         buf.push(0)
     }
     let tsx: u32 = if path.ends_with(".tsx") { 1 } else { 0 }
     let count = WebParser.nodes(tsx, std.bytes.of_str(src), mut buf)
-    if count < 0 || count % 8 != 0 || count.to_u64() > buf.len() {
+    if count < 0 || count % 12 != 0 || count.to_u64() > buf.len() {
         return false
     }
-    let size = count.to_u64() / 8
+    let size = count.to_u64() / 12
     let imports: Map<str, Binding> = Map.new()
     for i in 0..size {
-        let j = i * 8
-        if buf[j] > 3 { continue }
+        let j = i * 12
+        if buf[j] > 3 && buf[j] != 7 { continue }
         let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
-        if buf[j] == 3 {
+        if buf[j] == 3 || buf[j] == 7 {
             let spec = web_span(src, buf[j+6], buf[j+7]) ?? continue
             let alias = if buf[j+5] == 0 { name.clone() } else { web_span(src, buf[j+4], buf[j+5]) ?? return false }
+            let renamed = buf[j+5] != 0
+            graph.facts.sites.push(UseSite { spelling: alias.clone(), role: "import",
+                start: if renamed { buf[j+4] } else { buf[j+1] }, stop: if renamed { buf[j+5] } else { buf[j+2] },
+                line: buf[j+3], spec: spec.clone(), imported: name.clone(), type_only: buf[j] == 7,
+                spec_start: buf[j+6], spec_end: buf[j+7], imported_start: buf[j+1], imported_end: buf[j+2] })
+            if buf[j] == 7 { continue }
             imports.insert(move alias, Binding { name: move name, spec: move spec })
         } else {
             let visibility = if buf[j] == 2 { "export" } else { "local" }
+            if !declare(mut graph.facts, src, Declaration {
+                name: name.clone(), visibility: visibility.clone(), start: buf[j+1], stop: buf[j+2], line: buf[j+3],
+                extent: buf[j+8], end: buf[j+4], body: buf[j+9], body_end: buf[j+10]
+            }) { return false }
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })
         }
     }
     let shadow_end: Map<str, u32> = Map.new()
     let owner = ""
     let end: u64 = 0
+    let owner_start: u32 = 0
+    let uncertain = false
     for i in 0..size {
-        let j = i * 8
+        let j = i * 12
         let kind = buf[j]
         let name = web_span(src, buf[j+1], buf[j+2]) ?? return false
         if kind == 1 || kind == 2 {
+            owner_start = buf[j+1]
+            uncertain = buf[j+11] != 0
             owner = move name
             end = buf[j+4].to_u64()
         } else if kind == 6 {
@@ -80,9 +94,15 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             if previous < buf[j+4] {
                 shadow_end.insert(move name, buf[j+4])
             }
-        } else if kind >= 4 && buf[j+1].to_u64() < end {
-            if (shadow_end.lookup(name) ?? 0) > buf[j+1] { continue }
+        } else if kind == 4 || kind == 5 {
             if kind == 5 && name.byte(0) >= 97 && name.byte(0) <= 122 { continue }
+            let nested = buf[j+1].to_u64() < end
+            let shadow = (shadow_end.lookup(name) ?? 0) > buf[j+1]
+            let gap = if shadow { "parameter" } else if !nested || uncertain { "scope" } else { "" }
+            graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
+                start: buf[j+1], stop: buf[j+2], line: buf[j+3], owner: if nested { owner.clone() } else { "" },
+                owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })
+            if !nested || shadow { continue }
             let line = buf[j+3]
             let hit = Location { display: file.display.clone(), line, owner: owner.clone() }
             if imports.get_view(name) is .Some(binding) {

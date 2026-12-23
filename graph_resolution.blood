@@ -1,0 +1,96 @@
+namespace vena
+
+priv struct Target {
+    id: str, exported: bool, executable: bool, conditional: bool,
+}
+
+priv struct Symbols {
+    modules: Map<str, str> = Map.new(),
+    names: Map<str, Vec<Target>> = Map.new(),
+    owners: Map<str, str> = Map.new(),
+}
+
+priv fn name_key(path: str, pkg: str, name: str) -> str {
+    let scope = if pkg.is_empty() { path.clone() } else { std.path.parent(path) ?? "." }
+    let parts: Vec<str> = [scope, pkg.clone(), name.clone()]
+    std.json.encode(parts)
+}
+
+priv struct Decision {
+    outcome: str, reason: str, target: str = "", alternatives: Vec<str> = [],
+    probes: Vec<str> = [], binding: str = "",
+}
+
+priv fn choose_symbol(symbols: Symbols, key: str, external: bool) -> Decision {
+    let reason = if external { "export" } else { "declaration" }
+    let result = Decision { outcome: "missing", reason, probes: [key.clone()] }
+    let .Some(options) = symbols.names.get_view(key) else { return move result }
+    let blocked = ""
+    for item in options.view_of() {
+        if external && !item.exported { continue }
+        result.alternatives.push(item.id.clone())
+        if !item.executable { blocked = "prototype" }
+        if item.conditional { blocked = "build" }
+    }
+    result.alternatives.sort()
+    if !blocked.is_empty() {
+        result.outcome = "unsupported"
+        result.reason = move blocked
+    } else if result.alternatives.len() > 1 {
+        result.outcome = "ambiguous"
+    } else if result.alternatives.len() == 1 {
+        result.outcome = "bound"
+        result.target = result.alternatives[0].clone()
+        result.alternatives.clear()
+    }
+    move result
+}
+
+priv fn module_decision(symbols: Symbols, path: str, spec: str) -> Decision {
+    if !supported_import(spec) || spec.contains("\\") {
+        return Decision { outcome: "unsupported", reason: "specifier" }
+    }
+    let dir = std.path.parent(path) ?? "."
+    let base = std.path.normalize(std.path.join(dir, spec))
+    if base == ".." || base.starts_with("../") || base.ends_with(".go") {
+        return Decision { outcome: "unsupported", reason: "specifier" }
+    }
+    let result = Decision { outcome: "missing", reason: "module", probes: [base.clone()] }
+    if symbols.modules.contains(base) {
+        result.alternatives.push(base.clone())
+    } else if !base.ends_with(".ts") && !base.ends_with(".tsx") {
+        for probe in ["$base.ts", "$base.tsx"] {
+            result.probes.push(probe.clone())
+            if symbols.modules.contains(probe) { result.alternatives.push(probe.clone()) }
+        }
+    }
+    if result.alternatives.len() == 1 {
+        result.outcome = "bound"
+        result.target = symbols.modules.lookup(result.alternatives[0]) ?? ""
+    } else if result.alternatives.len() > 1 {
+        result.outcome = "ambiguous"
+    }
+    move result
+}
+
+priv fn import_decision(symbols: Symbols, site: UseSite, module_result: Decision) -> Decision {
+    if site.type_only { return Decision { outcome: "excluded", reason: "type" } }
+    if module_result.outcome != "bound" { return module_result.clone() }
+    choose_symbol(symbols, name_key(module_result.alternatives[0], "", site.imported), true)
+}
+
+priv fn resolve_use(symbols: Symbols, imports: Map<str, Decision>, path: str, facts: FileFacts, site: UseSite) -> Decision {
+    let key = name_key(path, facts.pkg, site.spelling)
+    if !site.gap.is_empty() {
+        return Decision { outcome: "unsupported", reason: site.gap.clone(), probes: [move key] }
+    }
+    if facts.conditional { return Decision { outcome: "unsupported", reason: "build", probes: [move key] } }
+    if imports.lookup(site.spelling) is .Some(binding) {
+        if symbols.names.contains(key) {
+            return Decision { outcome: "unsupported", reason: "scope", probes: [move key] }
+        }
+        binding.probes.push(move key)
+        return move binding
+    }
+    choose_symbol(symbols, key, false)
+}
