@@ -191,6 +191,16 @@ with tempfile.TemporaryDirectory() as tmp:
     con.close()
     assert query("search", "f", "--limit", "1")["results"][0]["id"].endswith("@9")
     assert query("search", "f")["results"][1]["id"].endswith("@109")
+    image = db.read_bytes()
+    survivor = query("search", "f")["results"][0]
+    for mutation in ("delete from graph_symbols", "update graph_symbols set kind='module'"):
+        with sqlite3.connect(db) as con:
+            assert con.execute(mutation+" where id like '%@109'").rowcount == 1
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+            assert query("symbol", survivor["id"], mode)["results"] == [survivor]
+        db.write_bytes(image)
     write({"x.ts": "function f() {}"})
     index("x.ts", "a.ts")
     old = query("search", "f")
