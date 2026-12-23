@@ -135,8 +135,9 @@ limited page cannot repair it.
    each site's earliest witness. Only call owners enter the next frontier.
    Commit each complete group representative immediately. Until exhaustion
    label counts as lower bounds. Samples are append-only in witness
-   order, never replaced. Mark cycle counts partial on every early stop. Stop at the
-   requested group limit with unknown tail unless exhaustion is proven.
+   order, never replaced. Mark cycle counts partial on every early stop. Stop immediately on admitting the requested number of groups,
+   before any refill or EOF probe. Report an unknown group remainder
+   even if the last group happens to consume the last physical row.
    Advance distance only after completing all streams at this distance.
 3. Never requeue a visited owner or list the seed as a consumer. Record
    self and ancestor edges in the seed summary, with count and first two
@@ -144,11 +145,19 @@ limited page cannot repair it.
    Include the predecessor segment proving ancestry. A cross edge to a
    visited peer proves no recursion. Do not enumerate cycles.
 4. Charge at most 2,000 distinct call states including roots and 10,000
-   inspected adjacency or lookup rows per request across sides and seeds.
-   Charge tentative states once and every logical row including cross-stream matches,
-   lookahead and logical reads served from shared pages. Bound each page
+   logical adjacency or lookup advances per request across sides and seeds.
+   Charge tentative states once. Cross-stream matches, lookahead and
+   cache hits count as ordinary advances. Bound each page
    by the remaining allowance. Apply the per-image fact limits below to single-image reads too.
    Require publisher-verified size counters before decoding. Keep logical charges independent of caching and insertion order.
+   Only an explicit logical cursor advance returning EOF closes a stream.
+   Each advance costs one work step against the same 10,000-step budget,
+   whether it yields a row or EOF. Count rows and EOF steps separately.
+   Debit before advancing. Never charge a buffered head twice. No advance
+   after a work or group stop. Short pages, physical EOF flags, cache
+   contents and incidental prefetch prove nothing. A charged final EOF
+   on step 10,000 can prove exhaustion only if all required streams are
+   closed, all pending heads consumed and no eligible frontier remains.
 5. On interruption keep the ordered prefix, discard any incomplete row and mark cycle counts partial.
    Retain work charges and earlier complete layers. Report the reason,
    affected sides and seeds, and unknown remainder including untouched
@@ -171,6 +180,7 @@ path hops and omission reasons. Never traverse a gap or join sides.
 | Add B → C to the acyclic diamond without D's outgoing edges | B remains direct. No cycle proof from the cross edge. |
 | Reverse insert 102 incoming sites including starts 9, 100 and 109 in one path | Numeric order 9 before 100 before 109 across page boundaries. Identical first group after reopen. |
 | Reference stored before higher-priority call, limit one | Call first, unknown tail. Interrupt before first call and require no reference. |
+| One final group in the last required stream at limit one, physical pages 1, 17 and 10,000 | Byte-identical responses including counters, partial cycle status and unknown remainder. No EOF advance after admission. With limit two, require a charged final EOF for completion. At 9,999 prior steps the last row exhausts work with unknown tail. At 9,998 the row and EOF fit exactly. |
 | 10,000 direct callers, limit 20 | First 20 callers in witness order with incomplete counts, including under reversed insertion. |
 | Ambiguous A via B and C to D, B first in outward order | One gap via B retaining both alternatives under either insertion order. Fold 25 identical JSX uses of one endpoint into one reference group with 25 sites and two samples after exhaustion. |
 | First seed has 10,000 distinct self-call sites without EOF evidence, second seed has a caller | No consumer groups. First seed records 10,000 distinct self-edges with partial cycle count and first two proofs. Second seed unvisited. Repeat with 10,001 sites, reversed insertion and pages 1, 17 and 10,000. Same prefix and charges. |
