@@ -18,14 +18,37 @@ static bool token(TSNode n, const char *key) {
     return false;
 }
 
+enum { WEB_SCOPE_END = 4, WEB_BODY_START = 9, WEB_FLAGS = 11, WEB_WIDTH = 12 };
+enum { WEB_UNCERTAIN = 1, WEB_CALLBACK = 2 };
+
+static bool skipped_binding(TSNode n) {
+    return is(n, "class_declaration") || is(n, "abstract_class_declaration") ||
+           is(n, "generator_function_declaration");
+}
+
+static bool runtime_function(TSNode n) {
+    return is(n, "function_declaration") || is(n, "arrow_function") ||
+           is(n, "function_expression");
+}
+
+// A skipped declaration can still shadow a value in the enclosing function.
+static bool uncertain_scope(TSNode n, bool recorded) {
+    if (is(n, "required_parameter") || is(n, "optional_parameter"))
+        return !recorded && runtime_function(ts_node_parent(ts_node_parent(n)));
+    return skipped_binding(n) || is(n, "variable_declarator") || is(n, "catch_clause") ||
+           is(n, "function_declaration") || is(n, "function_signature") ||
+           is(n, "enum_declaration") || is(n, "for_in_statement") ||
+           is(n, "internal_module") || is(n, "module") || is(n, "import_alias") ||
+           is(n, "import_statement") || is(n, "ambient_declaration");
+}
+
 // Classes, generators and nested declarations are outside the supported subset:
 // their bodies resolve names through untracked parameters and local
 // declarations, so calls recorded there would be false callers. Arrow
 // functions, including JSX callbacks, stay supported.
 static bool skip_subtree(TSNode n) {
-    if (is(n, "method_definition") || is(n, "class") || is(n, "class_declaration") ||
-        is(n, "abstract_class_declaration") || is(n, "generator_function") ||
-        is(n, "generator_function_declaration")) return true;
+    if (is(n, "method_definition") || is(n, "class") || is(n, "generator_function") ||
+        skipped_binding(n)) return true;
     if (is(n, "function_declaration")) {
         TSNode parent = ts_node_parent(n);
         return !is(parent, "program") && !is(parent, "export_statement");
@@ -63,8 +86,7 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
         if (is(n, "function_signature")) tag += 7;
     } else if (is(n, "required_parameter") || is(n, "optional_parameter")) {
         scope = ts_node_parent(ts_node_parent(n));
-        if (!is(scope, "function_declaration") && !is(scope, "arrow_function") &&
-            !is(scope, "function_expression")) return true;
+        if (!runtime_function(scope)) return true;
         TSNode pattern = field(n, "pattern");
         name = pattern;
         if (is(pattern, "rest_pattern")) {
@@ -91,22 +113,22 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
     } else return true;
     if (!graph && tag >= 7) return true;
     if (!is(name, "identifier")) return true;
-    if (cap - *used < 12) return false;
+    if (cap - *used < WEB_WIDTH) return false;
     uint32_t *r = out + *used;
     r[0] = tag;
     r[1] = ts_node_start_byte(name);
     r[2] = ts_node_end_byte(name);
     r[3] = ts_node_start_point(ts_node_is_null(alias) ? name : alias).row + 1;
-    r[4] = ts_node_is_null(alias) ? ts_node_end_byte(scope) : ts_node_start_byte(alias);
+    r[WEB_SCOPE_END] = ts_node_is_null(alias) ? ts_node_end_byte(scope) : ts_node_start_byte(alias);
     r[5] = ts_node_is_null(alias) ? 0 : ts_node_end_byte(alias);
     r[6] = ts_node_is_null(source) ? 0 : ts_node_start_byte(source) + 1;
     r[7] = ts_node_is_null(source) ? 0 : ts_node_end_byte(source) - 1;
     TSNode body = is(n, "variable_declarator") ? field(n, "value") : field(n, "body");
     r[8] = ts_node_start_byte(scope);
-    r[9] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
+    r[WEB_BODY_START] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
     r[10] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
-    r[11] = 0;
-    *used += 12;
+    r[WEB_FLAGS] = 0;
+    *used += WEB_WIDTH;
     return true;
 }
 
@@ -125,15 +147,15 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
     }
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     size_t used = 0;
-    if (graph_limit > cap / 12) goto finish;
-    size_t probe_left = cap / 12 - graph_limit;
+    if (graph_limit > cap / WEB_WIDTH) goto finish;
+    size_t probe_left = cap / WEB_WIDTH - graph_limit;
     size_t graph_left = graph_limit;
     uint32_t *owner = NULL;
     uint32_t callback_end = 0;
     for (;;) {
         TSNode current = ts_tree_cursor_current_node(&cursor);
         uint32_t start = ts_node_start_byte(current);
-        if (owner && start >= owner[4]) owner = NULL;
+        if (owner && start >= owner[WEB_SCOPE_END]) owner = NULL;
         size_t before = used;
         if (!record(current, graph_limit != 0, out, cap, &used)) {
             result = -3;
@@ -147,16 +169,11 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
         if (before != used && out[before] <= 2) {
             owner = out + before;
         } else if (owner) {
-            if (is(current, "variable_declarator") || is(current, "catch_clause") ||
-                is(current, "function_declaration") || is(current, "class_declaration") ||
-                is(current, "enum_declaration") || is(current, "for_in_statement") ||
-                is(current, "generator_function_declaration") ||
-                ((is(current, "required_parameter") || is(current, "optional_parameter")) &&
-                 before == used)) owner[11] = 1;
+            if (uncertain_scope(current, before != used)) owner[WEB_FLAGS] = WEB_UNCERTAIN;
             if ((is(current, "arrow_function") || is(current, "function_expression")) &&
-                start != owner[9] && start >= callback_end)
+                start != owner[WEB_BODY_START] && start >= callback_end)
                 callback_end = ts_node_end_byte(current);
-            if (before != used && start < callback_end) out[before + 11] = 2;
+            if (before != used && start < callback_end) out[before + WEB_FLAGS] = WEB_CALLBACK;
         }
         if (!skip_subtree(current) && ts_tree_cursor_goto_first_child(&cursor)) continue;
         while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
