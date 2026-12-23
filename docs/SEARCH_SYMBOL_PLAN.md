@@ -152,11 +152,15 @@ change the storage format. Gemini Neon raised the cost as finding P2 on
   `offset + limit` rows. With 200,000 synthetic matches, peak RSS was 19 MB at
   offset 0 and 203 MB at offset 150,000. Strict Discovery also holds all
   accepted sources at once, up to its 64 MiB total. Strict explicit indexes
-  hold one source at a time.
+  hold one source at a time, as raw bytes and as decoded text, so the peak is
+  about twice the largest file. A file that grew to 200 MiB after indexing
+  peaked at 425 MB before `STALE_INDEX`. Files above 1 GiB are refused by size
+  before they are read.
 - **Depth limit.** The engine refuses to retain more than 128 MiB of sorted
   rows. A deep offset can reach that before the matches end, even when it came
   from `nextOffset`, and returns `RESULT_TOO_LARGE`. In the same index offset
-  199,999 failed. The threshold depends on path and name lengths.
+  199,999 failed. The threshold depends on path and name lengths. An offset at
+  or past the end sorts nothing and still succeeds empty.
 - **When to revisit.** A separate optimization stage may change the storage
   format. It follows the merge of this slice and Graph Extensions into `main`
   and precedes connecting Context. Its target is a search under 100 ms with

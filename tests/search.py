@@ -436,6 +436,39 @@ def page_limits():
     assert 0 < len(page["results"]) == page["nextOffset"] == 90-page["omitted"] < 90
 
 
+def deep_offsets():
+    files, each, width = 70, 100, 5000
+    write({f"{i:02}.ts": "function a() {}" for i in range(files)})
+    index()
+    db = next(cache.glob("*.db"))
+    # Long names reach the engine's 128 MiB sort limit with few rows. Keys follow
+    # the publisher framing, and the manifest does not cover facts.
+    with sqlite3.connect(db) as con:
+        con.execute("delete from graph_symbols where kind='function'")
+        for i in range(files):
+            path, decls = f"{i:02}.ts", []
+            for j in range(each):
+                name, start = f"deep{i:02}{j:02}".ljust(width, "x"), 9+j*(width+20)
+                stop = start+width
+                decls.append(dict(name=name, visibility="local", start=start, stop=stop, line=1,
+                                  extent=start-9, end=stop+5, body=stop+3, body_end=stop+5))
+                fields = [f.encode() for f in ("symbol-v1", "ts", path, "", path, "function", name, "")]
+                framed = [len(f).to_bytes(4, "big")+f for f in fields]
+                key = b"".join(framed[:5]+[bytes(4)]+framed[5:]).hex()
+                con.execute("insert into graph_symbols values (?,?,?,'function',?)", (key, path, name, json.dumps(decls[-1])))
+            facts = json.dumps(dict(pkg="", conditional=False, declarations=decls, sites=[]))
+            con.execute("update graph_files set facts=? where path=?", (facts, path))
+    con.close()
+    total = files*each
+    first = query("search", "deep", "--limit", "1", "--snapshot-only")
+    assert first["omitted"] == total-1 and first["results"][0]["name"].startswith("deep0000x")
+    page = ("--limit", "1", "--snapshot-only", "--snapshot", first["snapshot"], "--offset")
+    query("search", "deep", *page, str(total-1), error="RESULT_TOO_LARGE")
+    for offset in (total, 2147483647):
+        beyond = query("search", "deep", *page, str(offset))
+        assert not beyond["results"] and beyond["omitted"] == 0 and beyond["nextOffset"] is None
+
+
 def grouping_and_signatures():
     write({"left.ts": "function fanA() {} function fanC() {}", "right.ts": "function fanB() {}"})
     index("right.ts", "left.ts")
@@ -518,7 +551,7 @@ def bidi_display():
 
 
 for scenario in (corrupt_page_boundary, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
-                 concurrent_publication, page_limits, grouping_and_signatures,
+                 concurrent_publication, page_limits, deep_offsets, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()

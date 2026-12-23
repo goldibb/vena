@@ -241,12 +241,16 @@ priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publicati
     let count = cell.as_i64() ?? fail .Corrupt
     if count < 0 { fail .Corrupt }
     let total = count.to_u64()
-    // Binary ordering places an exact match before its proper extensions.
-    // Ask the engine to order numeric JSON starts before applying the page.
-    let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
-    let selected = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
-    let rows = symbol_rows(selected, info)?
     let available = if opts.offset < total { total - opts.offset } else { 0 }
+    let rows: Vec<SymbolRow> = []
+    // Past the end there is nothing to sort, however many rows match.
+    if available > 0 {
+        // Binary ordering places an exact match before its proper extensions.
+        // Ask the engine to order numeric JSON starts before applying the page.
+        let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
+        let selected = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
+        rows = symbol_rows(selected, info)?
+    }
     if rows.len() != std.num.min(available, opts.limit) || !in_order(rows) { fail .Corrupt }
     page.remaining = available - rows.len()
     if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
