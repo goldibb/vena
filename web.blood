@@ -4,7 +4,7 @@ priv const WEB_WIDTH: u64 = 12
 priv const WEB_RECORDS: u64 = 8192
 
 priv extern service WebParser {
-    fn nodes(tsx: u32, src: [u8], mut out: [u32]) -> i32 = "vena_web_nodes"
+    fn nodes(tsx: u32, graph_limit: u32, src: [u8], mut out: [u32]) -> i32 = "vena_web_nodes"
 }
 
 priv struct Binding {
@@ -49,9 +49,10 @@ priv struct ParameterScope {
 /// Collect bindings before uses so imports may follow their call sites.
 priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { WebParser } {
     let path = file.key
-    let buf = Vec.filled(WEB_RECORDS * WEB_WIDTH, 0u32)
+    let extra = if graph.scoped { WEB_RECORDS } else { 0 }
+    let buf = Vec.filled((WEB_RECORDS + extra) * WEB_WIDTH, 0u32)
     let tsx: u32 = if path.ends_with(".tsx") { 1 } else { 0 }
-    let count = WebParser.nodes(tsx, std.bytes.of_str(src), mut buf)
+    let count = WebParser.nodes(tsx, extra.to_u32(), std.bytes.of_str(src), mut buf)
     if count < 0 || count.to_u64() % WEB_WIDTH != 0 || count.to_u64() > buf.len() {
         return false
     }
@@ -126,7 +127,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
                 next_scope += 1
             }
             let shadow = (lexical_end.lookup(name) ?? 0) > buf[j+1]
-            let gap = if shadow { "parameter" } else if !nested || uncertain || escaped_end > buf[j+1] { "scope" } else { "" }
+            let gap = if shadow { "parameter" } else if !nested || uncertain || name.contains("\\") || escaped_end > buf[j+1] { "scope" } else { "" }
             graph.facts.sites.push(UseSite { spelling: name.clone(), role: if kind == 4 { "call" } else { "jsx" },
                 start: buf[j+1], stop: buf[j+2], line: buf[j+3], owner: if nested { owner.clone() } else { "" },
                 owner_start: if nested { owner_start } else { 0 }, gap: move gap, callback: buf[j+11] == 2 })

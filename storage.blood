@@ -194,6 +194,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             continue
         }
         let graph = empty_graph()
+        graph.scoped = !root.is_empty()
         let input = PathInput { key: path.clone(), display: move display }
         if !collect(mut graph, input, src) {
             data.outcome = "EXTRACTION_FAILED"

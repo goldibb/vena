@@ -221,6 +221,10 @@ with tempfile.TemporaryDirectory() as tmp:
         overload.write_text("function F() {} function G(" + parameter + ": () => void) { F() }")
         decision, = calls(check(), "overload.ts")
         assert decision["outcome"] == expected, decision
+    for escaped in (r"\u0046", r"\u{46}"):
+        overload.write_text(f"function {escaped}() {{}} function G(F: () => void) {{ {escaped}() }}")
+        decision, = calls(check(), "overload.ts")
+        assert (decision["outcome"], decision["reason"]) == ("unsupported", "scope")
     overload.unlink()
     for filename, expected in [("f_linux.generated.go", "unsupported"), ("f.generated.go", "bound")]:
         generated = root / "a" / filename
@@ -250,4 +254,20 @@ with tempfile.TemporaryDirectory() as tmp:
     with sqlite3.connect(db_path) as db:
         db.execute("update graph_meta set root='foreign'")
     index(cache, "--discover", status=1)
+
+    # One package (Go only), one function and enough parameters to fill
+    # the original probe budget. Graph-only imports have a separate budget.
+    for suffix, count, header, annotation in [
+        ("ts", 8191, 'import type { T } from "./types"; function F(', ""),
+        ("go", 13105, 'package p\nimport "fmt"\nfunc F(', " int"),
+    ]:
+        path = root / ("limit." + suffix)
+        fresh_cache = Path(tempfile.mkdtemp(dir=base))
+        params = ",".join(f"x{i}{annotation}" for i in range(count))
+        for extra in ("", ",overflow" + annotation):
+            path.write_text(header + params + extra + ") {}")
+            for args in (["callers", "F", path], ["index", "--db", base / "manual.db", path],
+                         ["index", "--cache", fresh_cache, path]):
+                result = subprocess.run([binary, *args], cwd=root, capture_output=True, timeout=30)
+                assert result.returncode == int(bool(extra)), result
 print("Graph checks passed")

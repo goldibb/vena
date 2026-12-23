@@ -7,7 +7,7 @@ priv const GO_CONDITIONAL: u32 = 2
 priv const GO_RECORDS: u64 = 13107
 
 priv extern service GoParser {
-    fn nodes(src: [u8], mut out: [u32]) -> i32 = "vena_go_nodes"
+    fn nodes(graph_limit: u32, src: [u8], mut out: [u32]) -> i32 = "vena_go_nodes"
 }
 
 priv struct Definition {
@@ -41,6 +41,7 @@ priv struct Graph {
     package_name: str,
     definitions: Vec<Definition>,
     calls: Vec<Call>,
+    scoped: bool = false,
     facts: FileFacts = FileFacts {},
 }
 
@@ -51,8 +52,9 @@ priv fn empty_graph() -> Graph {
 /// Index direct, unqualified call candidates in a single Go package.
 priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { GoParser } {
     let path = file.key
-    let buf = Vec.filled(GO_RECORDS * GO_WIDTH, 0u32)
-    let count = GoParser.nodes(std.bytes.of_str(src), mut buf)
+    let extra = if graph.scoped { GO_RECORDS } else { 0 }
+    let buf = Vec.filled((GO_RECORDS + extra) * GO_WIDTH, 0u32)
+    let count = GoParser.nodes(extra.to_u32(), std.bytes.of_str(src), mut buf)
     if count < 0 || count.to_u64() < GO_WIDTH || count.to_u64() % GO_WIDTH != 0 || count.to_u64() > buf.len() || buf[0] != 1 {
         return false
     }

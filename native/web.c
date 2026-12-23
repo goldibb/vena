@@ -36,7 +36,7 @@ static bool skip_subtree(TSNode n) {
 // Emit only top-level callable bindings, named imports and bare uses.
 // Layout: tag, name range, row, alias range / declaration end, module range,
 // declaration start, implementation range, scope flags. Tag 7 is type-only, 8/9 local/exported prototypes.
-static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
+static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used) {
     TSNode name = {0}, alias = {0}, source = {0};
     uint32_t tag;
     TSNode scope = n;
@@ -89,6 +89,7 @@ static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
         name = field(n, "name");
         tag = 5;
     } else return true;
+    if (!graph && tag >= 7) return true;
     if (!is(name, "identifier")) return true;
     if (cap - *used < 12) return false;
     uint32_t *r = out + *used;
@@ -109,7 +110,7 @@ static bool record(TSNode n, uint32_t *out, size_t cap, size_t *used) {
     return true;
 }
 
-int32_t vena_web_nodes(uint32_t tsx, const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
+int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
     if (len > UINT32_MAX || cap > INT32_MAX) return -1;
     TSParser *parser = ts_parser_new();
     TSTree *tree = NULL;
@@ -124,6 +125,9 @@ int32_t vena_web_nodes(uint32_t tsx, const uint8_t *src, size_t len, uint32_t *o
     }
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     size_t used = 0;
+    if (graph_limit > cap / 12) goto finish;
+    size_t probe_left = cap / 12 - graph_limit;
+    size_t graph_left = graph_limit;
     uint32_t *owner = NULL;
     uint32_t callback_end = 0;
     for (;;) {
@@ -131,9 +135,14 @@ int32_t vena_web_nodes(uint32_t tsx, const uint8_t *src, size_t len, uint32_t *o
         uint32_t start = ts_node_start_byte(current);
         if (owner && start >= owner[4]) owner = NULL;
         size_t before = used;
-        if (!record(current, out, cap, &used)) {
+        if (!record(current, graph_limit != 0, out, cap, &used)) {
             result = -3;
             break;
+        }
+        if (before != used) {
+            size_t *left = out[before] >= 7 ? &graph_left : &probe_left;
+            if (!*left) { result = -3; break; }
+            --*left;
         }
         if (before != used && out[before] <= 2) {
             owner = out + before;

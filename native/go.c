@@ -15,7 +15,7 @@ enum { GO_DOT_IMPORT = 1, GO_CONDITIONAL = 2 };
 // A declaration anywhere in the function can make lexical lookup uncertain.
 // Mark the owner even if the use appears first.
 // All offsets refer to the caller's UTF-8 bytes. No native handle escapes.
-int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
+int32_t vena_go_nodes(uint32_t graph_limit, const uint8_t *src, size_t len, uint32_t *out, size_t cap) {
     if (len > UINT32_MAX) return -1;
     TSParser *parser = ts_parser_new();
     TSTree *tree = NULL;
@@ -30,6 +30,9 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
     }
     TSTreeCursor cursor = ts_tree_cursor_new(root);
     size_t pos = 0;
+    if (graph_limit > cap / 9) goto finish;
+    size_t probe_left = cap / 9 - graph_limit;
+    size_t graph_left = graph_limit;
     uint32_t *owner = NULL;
     bool build_constraint = false;
     for (;;) {
@@ -54,7 +57,7 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
                 if (directive(p, end, "+build")) build_constraint = true;
             }
         }
-        if (pos && !strcmp(type, "import_spec")) {
+        if (graph_limit && pos && !strcmp(type, "import_spec")) {
             // An unprofiled cgo import conditions declarations as well as uses.
             TSNode path = ts_node_child_by_field_name(node, "path", 4);
             name = ts_node_child_by_field_name(node, "name", 4);
@@ -100,10 +103,12 @@ int32_t vena_go_nodes(const uint8_t *src, size_t len, uint32_t *out, size_t cap)
             if (!ts_node_is_null(name) && !strcmp(ts_node_type(name), "identifier")) kind = 3;
         }
         if (kind && !ts_node_is_null(name)) {
-            if (cap - pos < 9 || pos > INT32_MAX - 9) {
+            size_t *left = kind >= 5 ? &graph_left : &probe_left;
+            if (!*left || cap - pos < 9 || pos > INT32_MAX - 9) {
                 result = -3;
                 break;
             }
+            --*left;
             TSNode body = ts_node_child_by_field_name(node, "body", 4);
             if (kind == 2) owner = out + pos;
             out[pos++] = kind;
