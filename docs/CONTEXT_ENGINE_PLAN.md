@@ -393,7 +393,7 @@ external review turnaround, dependencies, production rollout and tokenizer
 work. Reprice after proving bounded seeks and measuring RSS.
 
 Owner decisions remain on site ranking, the budget-one schema exception,
-task names and source authorization. The current publisher cannot satisfy
-the proposed reader yet. Ordered access, extraction fidelity, codec parity,
-work limits and memory use need runtime evidence. This revision proposes
+task names and source authorization. [Graph extensions](GRAPH_EXTENSIONS.md)
+deliver the publisher part, stage 3. The reader does not exist. Codec parity,
+its work limits and memory use need runtime evidence. This revision proposes
 resolutions only. It carries no new review verdict or implementation approval.

@@ -42,10 +42,10 @@ priv fn charge(mut p: Preparation, size: u64, copies: u64) {
     if size > p.largest { p.largest = size }
 }
 
-priv const STREAM_COVERAGE: str = "CREATE TABLE graph_coverage(ref INTEGER PRIMARY KEY, endpoint TEXT NOT NULL UNIQUE, summary TEXT NOT NULL)"
+priv const STREAM_COVERAGE: str = "CREATE TABLE graph_coverage(ref INTEGER PRIMARY KEY, endpoint TEXT NOT NULL UNIQUE, summary TEXT NOT NULL, digest TEXT NOT NULL)"
 priv const STREAM_SEALS: str = "CREATE TABLE graph_seals(ref INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, digest TEXT NOT NULL)"
 priv const STREAM_TABLE: str = "CREATE TABLE graph_streams(seq INTEGER PRIMARY KEY, digest TEXT NOT NULL, entry TEXT NOT NULL)"
-priv const STREAM_INDEX: str = "CREATE UNIQUE INDEX graph_stream_unique ON graph_streams(digest)"
+priv const STREAM_INDEX: str = "CREATE UNIQUE INDEX graph_stream_unique ON graph_streams(entry)"
 priv const STREAM_LIMITS: str = "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL)"
 
 priv fn extension_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -70,11 +70,15 @@ priv fn stream_key(tag: str, endpoint: str) -> str {
 /// A stored row with the names its references stand for.
 priv struct StreamEntry { row: StreamRow, endpoint: str, path: str, peer: str }
 
-// The unique index covers this digest, not a second copy of every row. It
-// includes the names, so an altered directory cannot relabel a row.
-priv fn entry_digest(encoded: str, entry: StreamEntry) -> str {
-    let parts: Vec<str> = [encoded.clone(), entry.endpoint.clone(), entry.path.clone(), entry.peer.clone()]
+/// Digest of a list of texts. The JSON array keeps their borders.
+priv fn text_digest(parts: Vec<str>) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
+}
+
+// Bind a row to its position and names. A moved row could otherwise lead a
+// search past a stream, and an altered directory could relabel it.
+priv fn entry_digest(seq: u64, encoded: str, entry: StreamEntry) -> str {
+    text_digest(["$seq", encoded.clone(), entry.endpoint.clone(), entry.path.clone(), entry.peer.clone()])
 }
 
 priv fn named_entry(row: StreamRow, symbols: Directory, files: Directory) -> StreamEntry {
@@ -85,7 +89,7 @@ priv fn named_entry(row: StreamRow, symbols: Directory, files: Directory) -> Str
 
 priv fn insert_entry(mut db: bsqlite.Database, seq: u64, entry: StreamEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
     let encoded = std.json.encode(entry.row)
-    let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?, ?)", [.Int(seq.to_i64()), sql_text(entry_digest(encoded, entry)), sql_text(encoded)])?
+    let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?, ?)", [.Int(seq.to_i64()), sql_text(entry_digest(seq, encoded, entry)), sql_text(encoded)])?
 }
 
 priv fn publish_streams(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -170,7 +174,7 @@ priv fn stream_at(mut db: bsqlite.Database, seq: u64) -> StreamEntry needs { std
     let path = text_by_ref(mut db, "SELECT path FROM graph_seals WHERE ref = ?", row.file)?
     let peer = text_by_ref(mut db, symbol, row.peer)?
     let entry = StreamEntry { row: move row, endpoint: move endpoint, path: move path, peer: move peer }
-    if text_cell(rows, 0, 1)? != entry_digest(encoded, entry) { fail .Corrupt }
+    if text_cell(rows, 0, 1)? != entry_digest(seq, encoded, entry) { fail .Corrupt }
     move entry
 }
 

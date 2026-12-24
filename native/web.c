@@ -87,9 +87,9 @@ static bool declares(uint32_t tag) {
     return tag == 1 || tag == 2 || tag == 8 || tag == 9;
 }
 
-// An export list, a default expression, an export assignment or an exported
-// alias can expose any local binding, also from inside a namespace. An empty
-// list only marks the file as a module.
+// An export list, a default expression, an export assignment, a global
+// namespace name or an exported alias can expose any local binding, also from
+// inside a namespace. An empty list only marks the file as a module.
 static bool exports_indirectly(TSNode n) {
     if (!is(n, "export_statement") || !ts_node_is_null(field(n, "source"))) return false;
     TSNode declaration = field(n, "declaration");

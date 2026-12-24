@@ -30,7 +30,7 @@ def image(folder):
 
 def streams(result):
     """Replace the references in every stream row by the names they stand for."""
-    symbols = {ref: endpoint for ref, endpoint, _ in result["coverage"]} | {0: ""}
+    symbols = {ref: endpoint for ref, endpoint, *_ in result["coverage"]} | {0: ""}
     files = {ref: path for ref, path, _ in result["seals"]}
     rows = [json.loads(row[-1]) for row in result["streams"]]
     for row in rows:
@@ -129,7 +129,7 @@ class RebuildTest(GraphCase):
 
     def test_incomplete_extension_is_rebuilt(self):
         for statements in (
-            ("DROP INDEX graph_stream_unique", "CREATE INDEX graph_stream_unique ON graph_streams(entry)"),
+            ("DROP INDEX graph_stream_unique", "CREATE INDEX graph_stream_unique ON graph_streams(digest)"),
             ("DROP TABLE graph_coverage",),
             ("DELETE FROM graph_preparation",),
             ("DELETE FROM graph_coverage",),
@@ -221,7 +221,7 @@ class CoverageTest(GraphCase):
             ("go/y.go", "d"): ((0, 1, 0, 0, 0), none, none),
         }
         self.assertEqual(set(self.ids), set(expected))
-        summaries = {endpoint: summary for _, endpoint, summary in self.result["coverage"]}
+        summaries = {endpoint: summary for _, endpoint, summary, _ in self.result["coverage"]}
         self.assertEqual(len(summaries), len(self.result["symbols"]))
         for symbol, keys in self.ids.items():
             for key in keys:
@@ -302,6 +302,11 @@ class AdapterTest(GraphCase):
                    "export import h = f;\n")
         self.write("nested.ts", "function f() { return 1; }\nnamespace f { export const x = 2; }\n"
                    "export namespace N { export import g = f; }\n")
+        # Without an export list every declaration of an ambient module is exported.
+        self.write("ambient.d.ts", "declare function f(): void;\nexport declare function g(): void;\n")
+        self.write("style.d.css.ts", "declare function f(): void;\nexport declare function g(): void;\n")
+        self.write("umd.d.ts", "declare function f(): void;\nexport as namespace Foo;\n")
+        self.write("a.d.tsx", "function f() {}\n")
         self.write("import.ts", "function f() {}\nimport h = N.x;\n")
         self.write("inline.ts", "function f() {}\nexport default function d() {}\n")
         self.write("other.ts", 'function f() {}\nexport { x } from "./clause";\nexport * from "./clause";\nexport {};\n')
@@ -311,6 +316,10 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.exposures("assign.ts"), {"f": "unknown"})
         self.assertEqual(self.exposures("alias.ts"), {"f": "unknown", "g": "unknown"})
         self.assertEqual(self.exposures("nested.ts"), {"f": "unknown"})
+        self.assertEqual(self.exposures("ambient.d.ts"), {"f": "unknown", "g": "export"})
+        self.assertEqual(self.exposures("style.d.css.ts"), {"f": "unknown", "g": "export"})
+        self.assertEqual(self.exposures("umd.d.ts"), {"f": "unknown"})
+        self.assertEqual(self.exposures("a.d.tsx"), {"f": "local"})
         self.assertEqual(self.exposures("import.ts"), {"f": "local"})
         self.assertEqual(self.exposures("inline.ts"), {"f": "local", "d": "default"})
         self.assertEqual(self.exposures("other.ts"), {"f": "local"})

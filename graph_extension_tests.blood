@@ -362,6 +362,34 @@ test "extension readers refuse a stream whose reference moved" {
     }
 }
 
+test "extension readers refuse rows and summaries that trade places" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        publish_rows(mut db, [sample_row("incoming", 1, 9), sample_row("incoming", 2, 9), sample_row("incoming", 3, 9)])?
+        let item = Coverage {}
+        item.outgoing.missing = 1
+        let _ = db.exec_params("UPDATE graph_coverage SET summary = ? WHERE endpoint = 'A'", [sql_text(std.json.encode(item))])?
+        assert (try graph_coverage(mut db, "A")) is .Err(.Corrupt)
+        // A summary does not fit another symbol, even with its digest.
+        let plain = std.json.encode(graph_coverage(mut db, "B")?)
+        let _ = db.exec_params("UPDATE graph_coverage SET summary = ?, digest = ? WHERE endpoint = 'C'", [sql_text(plain), sql_text(coverage_digest("B", plain))])?
+        assert (try graph_coverage(mut db, "C")) is .Err(.Corrupt)
+        // The table holds one copy of a row, whatever its position.
+        let again = try { db.exec("INSERT INTO graph_streams SELECT 4, 'digest', entry FROM graph_streams WHERE seq = 1")? }
+        assert again is .Err(.Constraint)
+        for sql in ["UPDATE graph_streams SET seq = 9 WHERE seq = 1", "UPDATE graph_streams SET seq = 1 WHERE seq = 2",
+            "UPDATE graph_streams SET seq = 2 WHERE seq = 9"] { let _ = db.exec(sql)? }
+        for name in ["A", "B"] {
+            let first = try {
+                let cursor = open_stream(mut db, "incoming", name)?
+                advance_stream(mut db, mut cursor)?
+            }
+            assert first is .Err(.Corrupt)
+        }
+    }
+}
+
 test "extension rows need their own names and canonical text" {
     provide { std.sys.Host } {
         for sql in ["UPDATE graph_coverage SET endpoint = 'FF' WHERE ref = 6", "UPDATE graph_coverage SET endpoint = 'EE' WHERE ref = 5",
@@ -380,7 +408,7 @@ test "extension rows need their own names and canonical text" {
         raw_streams(mut db, [sample_row("incoming", 6, 9)])?
         let entry = stream_at(mut db, 1)?
         let spaced = "${std.json.encode(entry.row)} "
-        let _ = db.exec_params("UPDATE graph_streams SET entry = ?, digest = ?", [sql_text(spaced), sql_text(entry_digest(spaced, entry))])?
+        let _ = db.exec_params("UPDATE graph_streams SET entry = ?, digest = ?", [sql_text(spaced), sql_text(entry_digest(1, spaced, entry))])?
         assert (try stream_at(mut db, 1)) is .Err(.Corrupt)
     }
 }
@@ -401,6 +429,11 @@ test "extension counters must match the stored rows" {
     }
 }
 
+// Give symbol "F" a summary with a matching digest.
+priv fn replace_summary(mut db: bsqlite.Database, summary: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE graph_coverage SET summary = ?, digest = ? WHERE endpoint = 'F'", [sql_text(summary), sql_text(coverage_digest("F", summary))])?
+}
+
 test "extension coverage rejects malformed summaries" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
@@ -410,7 +443,7 @@ test "extension coverage rejects malformed summaries" {
         item.outgoing.missing = 5
         item.incoming.missing = 5
         item.shared.missing = 5
-        let _ = db.exec_params("UPDATE graph_coverage SET summary = ? WHERE endpoint = 'F'", [sql_text(std.json.encode(item))])?
+        replace_summary(mut db, std.json.encode(item))?
         assert graph_coverage(mut db, "F")?.shared.missing == 5
         assert (try graph_coverage(mut db, "G")) is .Err(.Corrupt)
         item.incoming.missing = 4
@@ -418,7 +451,7 @@ test "extension coverage rejects malformed summaries" {
         item.incoming.missing = 5
         item.outgoing.missing = 4
         for summary in ["{}", "{\"bogus\":1}", short, std.json.encode(item)] {
-            let _ = db.exec_params("UPDATE graph_coverage SET summary = ?", [sql_text(summary)])?
+            replace_summary(mut db, summary)?
             assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
         }
         let _ = db.exec("DROP INDEX graph_stream_unique")?

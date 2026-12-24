@@ -73,12 +73,15 @@ Exposure is the language visibility.
 |---|---|
 | export | Go name starting with Lu, or an inline web `export` |
 | default | Inline web `export default` declaration |
-| local | Not exported in Go. In a web file, not exported inline and none of the forms below occur |
-| unknown | The web file has an export list, a default expression, `export =` or an exported import alias. Any of them may expose the binding, also from inside a namespace |
+| local | Not exported in Go. In a web file, not exported inline and nothing below applies |
+| unknown | The web file has an export list, a default expression, `export =`, `export as namespace` or an exported import alias, also inside a namespace. Any of them may expose the binding. So may a declaration file such as a.d.ts, where a module can export every declaration implicitly |
 
 A re-export with a source and an empty `export {}` do not affect local
 bindings. Exposure describes the binding, not its value: a function copied
-into another exported variable or a CommonJS export stays local. The older visibility field still serves Search and callers.
+into another exported variable or a CommonJS export stays local. So does a
+top-level name of a script without imports or exports, although other scripts
+of the same program can see it. The older visibility field still serves Search
+and callers.
 
 ## Lines
 
@@ -96,10 +99,10 @@ Extraction outside graph mode never publishes line ranges.
 ## Coverage
 
 Coverage is partial even for indexed leaves. It counts unresolved calls by
-outcome, and every import, module and JSX relation as other_roles. An
-unresolved use also counts once for each symbol it lists as an alternative.
-An ambiguous module specifier lists the module symbols. Directional counts
-overlap by the shared counts.
+outcome, and every import, module and JSX relation as other_roles. A digest
+binds each summary to its symbol. An unresolved use also counts once for each
+symbol it lists as an alternative. An ambiguous module specifier lists the
+module symbols. Directional counts overlap by the shared counts.
 
 ## Cursors
 
@@ -122,11 +125,12 @@ Rows follow the global Blood tuple order, including numeric offsets. The site
 ID is not stored, because it is path, start, stop and role joined by colons.
 Each advance returns one complete row or EOF. The cursor is private to the
 transaction and only a logical advance counts as inspection. The unique index
-covers a SHA-256 digest of the canonical row and the names behind it. A cursor
-seeks by those names, never by a ref from the directory, so an altered name or
-ref fails with Corrupt instead of relabeling or hiding rows. Readers check schema, counters, digest,
-canonical form and order on the rows they visit. They do not audit
-unrelated rows.
+covers the canonical row. A SHA-256 digest binds the row to its position and
+to the names behind it. A cursor seeks by those names, never by a ref from the
+directory. A moved row or an altered name or ref therefore fails with Corrupt
+instead of relabeling or hiding rows. Readers check schema, counters, digest,
+canonical form and order on the rows they visit. They do not audit unrelated
+rows.
 
 ## Native records
 

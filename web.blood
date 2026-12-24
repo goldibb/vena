@@ -45,6 +45,12 @@ priv struct ParameterScope {
     start: u32, stop: u32, spelling: str,
 }
 
+/// TypeScript's rule for declaration files, such as a.d.ts and a.d.css.ts.
+priv fn declaration_file(path: str) -> bool {
+    let parts = path.split("/")
+    path.ends_with(".ts") && parts[parts.len()-1].contains(".d.")
+}
+
 /// Collect bindings before uses so imports may follow their call sites.
 priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { WebParser } {
     let path = file.key
@@ -56,6 +62,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
         return false
     }
     let size = count.to_u64() / WEB_WIDTH
+    let ambient = declaration_file(path)
     let imports: Map<str, Binding> = Map.new()
     let scopes: Vec<ParameterScope> = []
     for i in 0..size {
@@ -79,11 +86,14 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             if buf[j+NODE_KIND] == 7 { continue }
             imports.insert(move alias, Binding { name: move name, spec: move spec })
         } else {
+            let exposure = exposure_name(buf[j+WEB_EXPOSURE])
+            // An ambient module can export a declaration without saying so.
+            if ambient && exposure == "local" { exposure = "unknown" }
             let visibility = if buf[j+NODE_KIND] == 2 || buf[j+NODE_KIND] == 9 { "export" } else { "local" }
             if !declare(mut graph.facts, src, Declaration {
                 name: name.clone(), visibility: visibility.clone(), start: buf[j+NODE_NAME_START], stop: buf[j+NODE_NAME_END], line: buf[j+NODE_LINE],
                 extent: buf[j+WEB_SCOPE_START], end: buf[j+WEB_SCOPE_END], body: buf[j+WEB_BODY_START], body_end: buf[j+WEB_BODY_END],
-                signature_end: buf[j+WEB_SIGNATURE_END], implementation: buf[j+WEB_IMPLEMENTATION], exposure: exposure_name(buf[j+WEB_EXPOSURE])
+                signature_end: buf[j+WEB_SIGNATURE_END], implementation: buf[j+WEB_IMPLEMENTATION], exposure: move exposure
             }) { return false }
             if buf[j+NODE_KIND] >= 8 { continue }
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })

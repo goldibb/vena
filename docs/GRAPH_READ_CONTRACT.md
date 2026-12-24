@@ -2,9 +2,10 @@
 
 This is the delivery contract for [Search and Symbol](SEARCH_SYMBOL_PLAN.md)
 and a design constraint for [Context](CONTEXT_ENGINE_PLAN.md) and
-[Impact](IMPACT_ANALYSIS_PLAN.md). Only the publisher exists at baseline
-`86d990c`. The latter two consumers remain research. The
-[review](CONTEXT_IMPACT_REVIEW.md) records issues in their original drafts.
+[Impact](IMPACT_ANALYSIS_PLAN.md). Baseline `86d990c` had only the publisher.
+Search and Symbol read the graph now. Context and Impact have no reader yet.
+The [review](CONTEXT_IMPACT_REVIEW.md) records issues in their original
+drafts.
 
 ## First failing case
 

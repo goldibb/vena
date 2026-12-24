@@ -91,18 +91,22 @@ priv fn count_incoming(mut ext: Extension, owner: u32, target: u32, relation: st
 
 priv fn write_extension(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in 0..ext.coverage.len() {
-        let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?, ?)", [.Int(i.to_i64() + 1), sql_text(ext.symbols.names[i]), sql_text(std.json.encode(ext.coverage[i]))])?
+        let id = ext.symbols.names[i]
+        let summary = std.json.encode(ext.coverage[i])
+        let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?, ?, ?)", [.Int(i.to_i64() + 1), sql_text(id), sql_text(summary), sql_text(coverage_digest(id, summary))])?
     }
     if !within_limits(ext.p) { ext.rows.clear() }
     publish_streams(mut db, mut ext)?
 }
 
+priv fn coverage_digest(id: str, summary: str) -> str { text_digest([id.clone(), summary.clone()]) }
+
 priv fn graph_coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
     if !valid_schema(mut db)? { fail .Corrupt }
-    let rows = db.query_params("SELECT summary FROM graph_coverage WHERE endpoint = ?", [sql_text(id)])?
+    let rows = db.query_params("SELECT summary, digest FROM graph_coverage WHERE endpoint = ?", [sql_text(id)])?
     if rows.len() != 1 { fail .Corrupt }
     let encoded = text_cell(rows, 0, 0)?
-    if encoded.len() > 1024 { fail .Corrupt }
+    if encoded.len() > 1024 || text_cell(rows, 0, 1)? != coverage_digest(id, encoded) { fail .Corrupt }
     let item = std.json.decode<Coverage>(encoded) ?? fail .Corrupt
     if std.json.encode(item) != encoded || !covers(item.incoming, item.shared) || !covers(item.outgoing, item.shared) { fail .Corrupt }
     move item
