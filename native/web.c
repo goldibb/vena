@@ -88,11 +88,10 @@ static bool declares(uint32_t tag) {
 }
 
 // An export list, a default expression, an export assignment or an exported
-// alias can expose any local binding. An empty list only marks the file as a
-// module.
+// alias can expose any local binding, also from inside a namespace. An empty
+// list only marks the file as a module.
 static bool exports_indirectly(TSNode n) {
-    if (!is(n, "export_statement") || !is(ts_node_parent(n), "program") ||
-        !ts_node_is_null(field(n, "source"))) return false;
+    if (!is(n, "export_statement") || !ts_node_is_null(field(n, "source"))) return false;
     TSNode declaration = field(n, "declaration");
     if (!ts_node_is_null(declaration)) return is(declaration, "import_alias");
     TSNode list = child_of_type(n, "export_clause");

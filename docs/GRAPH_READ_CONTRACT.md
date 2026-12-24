@@ -81,7 +81,8 @@ AMBIGUOUS_TARGET. Use Search IDs unchanged with separate snapshot fields.
 
 Reserve 6–10 person-days once across both designs for verified components,
 visibility, lexical boundaries, rebuild, ordered tagged adjacency and lookup
-cursors, gap summaries and publisher-verified size counters. Both enforce
+cursors, gap summaries and publisher-verified size counters.
+[Graph extensions](GRAPH_EXTENSIONS.md) implement them. Both enforce
 Discovery limits and per image 100,000 declarations, 250,000 site decisions,
 500,000 total probe, alternative and binding steps, 1 MiB per encoded fact
 and 64 MiB total facts before decoding. Count duplicates. Fail overflow

@@ -54,12 +54,15 @@ static struct Line *measure_lines(const uint8_t *src, size_t len, size_t count) 
     return lines;
 }
 
+// Everything the grammars call a declaration, plus the nodes that bind or
+// expose names without being called one.
 static bool is_declaration(TSNode node, const char *type) {
     if (!ts_node_is_named(node)) return false;
     size_t len = strlen(type);
     return (len > 12 && !strcmp(type + len - 12, "_declaration")) ||
            !strcmp(type, "variable_declarator") || !strcmp(type, "function_signature") ||
-           !strcmp(type, "method_definition") || !strcmp(type, "internal_module") || !strcmp(type, "module");
+           !strcmp(type, "method_definition") || !strcmp(type, "internal_module") || !strcmp(type, "module") ||
+           !strcmp(type, "import_alias") || !strcmp(type, "import_statement") || !strcmp(type, "export_statement");
 }
 
 // Whole templates are opaque, including interpolations. Other multiline tokens

@@ -337,6 +337,31 @@ test "extension cursors reject disordered and malformed rows" {
     }
 }
 
+test "extension readers refuse a stream whose reference moved" {
+    provide { std.sys.Host } {
+        // Lose the rank of "B", or trade it with "D", which has no rows. A search
+        // for the stored rank would pass by the rows of "B" and report none.
+        for sql in ["UPDATE graph_coverage SET ref = 99 WHERE ref = 2",
+            "UPDATE graph_coverage SET ref = 99 WHERE ref = 2; UPDATE graph_coverage SET ref = 2 WHERE ref = 4; UPDATE graph_coverage SET ref = 4 WHERE ref = 99"] {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let rows: Vec<StreamRow> = []
+            for id in [1u32, 2u32, 3u32, 5u32, 6u32] {
+                for n in [9u32, 19u32, 29u32, 39u32] { rows.push(sample_row("incoming", id, n)) }
+            }
+            publish_rows(mut db, move rows)?
+            let intact = open_stream(mut db, "incoming", "B")?
+            assert advance_stream(mut db, mut intact)? is .Some(_)
+            for part in sql.split("; ") { let _ = db.exec(part)? }
+            let first = try {
+                let cursor = open_stream(mut db, "incoming", "B")?
+                advance_stream(mut db, mut cursor)?
+            }
+            assert first is .Err(.Corrupt)
+        }
+    }
+}
+
 test "extension rows need their own names and canonical text" {
     provide { std.sys.Host } {
         for sql in ["UPDATE graph_coverage SET endpoint = 'FF' WHERE ref = 6", "UPDATE graph_coverage SET endpoint = 'EE' WHERE ref = 5",

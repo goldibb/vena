@@ -61,14 +61,12 @@ The [callers tool](../mcp.blood) retains its own token and limits.
    excerpts out of answers. Missing required proof blocks that operation.
    Unsupported descriptors leave semantic details unknown.
 
-[Declaration facts](../graph.blood) lack separate signature bounds.
-[Web extraction](../native/web.c) can put the entire initializer in the
-body. Require arrow parameters and return annotation through the arrow
-in signature evidence and isolate the expression or block as implementation.
-[Go extraction](../main.blood) marks visibility `go`, while the publisher
-tests for `export`. Require a versioned Unicode Lu check on package function
-names and explicit inline named export evidence for supported TS/TSX.
-Do not infer visibility from the current exported flag alone.
+[Graph extensions](GRAPH_EXTENSIONS.md) publish this evidence. The signature of
+an arrow includes its parameters and return annotation through the arrow, and
+implementation starts at the expression or block. Exposure comes from a
+versioned Unicode Lu check on Go names and from the export forms of a web
+file. Use it with its unknown value. Do not infer visibility from the older
+visibility label.
 
 | Synthetic change | Required classification |
 |---|---|
@@ -381,8 +379,9 @@ missed and unsupported direct and indirect consumers and tests. Reject any
 invented hop. Apply [testing gates](TESTING.md) including M1–M6. Measure
 cursor work and peak RSS per process with retained buffers and retained
 prefixes. Input limits alone cannot establish memory safety. Freeze actual
-wire fields and error reservations before exposure. The current graph lacks ordered cursors, independent signature evidence,
-verified size counters and a supported Go test profile. No runtime, resource,
+wire fields and error reservations before exposure. [Graph extensions](GRAPH_EXTENSIONS.md)
+supply ordered cursors, signature evidence and size counters. A supported Go
+test profile is still missing. No runtime, resource,
 Git reader or independent quality verdict is claimed. Give Astra and Neon
 the same frozen revision and evidence independently for correctness and
 maintainability review. Close and recheck every finding, including minor

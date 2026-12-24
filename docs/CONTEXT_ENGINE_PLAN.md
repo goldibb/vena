@@ -40,13 +40,13 @@ Its [limits](../limits.blood) are 100 hits and 60,000 data bytes.
 [Discovery](DISCOVERY.md) also checks additions on strict reads. Explicit
 lists cannot see unlisted additions.
 
-Scoped indexing also publishes [graph v1](../graph_storage.blood) with
+Scoped indexing also publishes [graph v2](../graph_storage.blood) with
 resolver `syntax-v2`. It stores declarations, sites, decisions and bound
-edges. Its incoming and outgoing indexes end in relation and textual site
-ID. Neither those indexes nor the path/start site index provides bounded
-numeric adjacency by endpoint. [Declarations](../graph.blood) carry name,
-extent and body ranges. The [web extractor](../native/web.c) treats the
-whole variable initializer as body. Cutting there loses arrow parameters.
+edges. [Graph extensions](GRAPH_EXTENSIONS.md) add what stage 3 below asks for:
+signature and implementation ranges, exposure, safe line ranges, streams in
+numeric order by endpoint, gap summaries and preparation counters. No reader
+uses them yet. The body of a variable is still its whole initializer, so cut a
+signature at signature_end and never at body.
 
 Keep the existing tool, token, limits and [diagnostics](DIAGNOSTICS.md)
 unchanged. Everything below is proposed under the [graph read contract](GRAPH_READ_CONTRACT.md).
@@ -111,10 +111,9 @@ initializer. Missing schema, split characters, reversed or inconsistent
 published ranges are errors. Unsupported forms yield no signature.
 Never scan for braces or reconstruct text from a descriptor.
 
-Require explicit language visibility or unknown. [Go extraction](../main.blood)
-uses `go` and the publisher tests for `export`. Neither establishes Go
-export status. Use Go's Unicode uppercase rule and explicit web export
-facts. Context consumes exact bytes. For future paired analysis require
+Require explicit language visibility or unknown. The older visibility label
+establishes no Go export status. Use the published exposure, which follows
+Go's Unicode uppercase rule and explicit web export facts. Context consumes exact bytes. For future paired analysis require
 versioned component digests or exact buffers for byte changes and supported
 descriptors for parameter claims. No such inference belongs in selection.
 

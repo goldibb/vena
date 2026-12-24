@@ -26,8 +26,9 @@ tables did not change, so `callers` and MCP still read a v1 cache before its
 first refresh. Search and symbol read v2 only and answer INDEX_UNAVAILABLE
 until then. A refresh also rebuilds from source if an extension table,
 its uniqueness constraint or any of its rows is missing. The file seal
-rejects accidental changes to reused facts and keeps the live cache. Recover
-with `--full`. A seal is not a defense against hostile replacement.
+rejects accidental changes to reused facts and keeps the live cache. A refresh
+counts extension rows but does not read them. Recover from a changed row or
+seal with `--full`. A seal is not a defense against hostile replacement.
 Resolver and symbol IDs are unchanged. Opening, freshness and token checks
 belong to the outer reader. No live Context, Impact or transport changes are
 included.
@@ -72,11 +73,12 @@ Exposure is the language visibility.
 |---|---|
 | export | Go name starting with Lu, or an inline web `export` |
 | default | Inline web `export default` declaration |
-| local | Not exported in Go, or no ES export form in the web file can expose it. CommonJS assignments are not inspected |
-| unknown | The web file has an export list, a default expression or `export =` that may expose the binding |
+| local | Not exported in Go. In a web file, not exported inline and none of the forms below occur |
+| unknown | The web file has an export list, a default expression, `export =` or an exported import alias. Any of them may expose the binding, also from inside a namespace |
 
 A re-export with a source and an empty `export {}` do not affect local
-bindings. The older visibility field still serves Search and callers.
+bindings. Exposure describes the binding, not its value: a function copied
+into another exported variable or a CommonJS export stays local. The older visibility field still serves Search and callers.
 
 ## Lines
 
@@ -86,7 +88,8 @@ A zero line_end withholds it. The adapter withholds a line that
 - cuts a multiline token, template or template type,
 - is shared by two module statements,
 - holds anything but whitespace outside the owner of the site, or
-- for a use at module scope, touches a declaration that does not contain it.
+- for a use at module scope, touches a declaration, import or export that does
+  not contain it.
 
 Extraction outside graph mode never publishes line ranges.
 
@@ -119,8 +122,9 @@ Rows follow the global Blood tuple order, including numeric offsets. The site
 ID is not stored, because it is path, start, stop and role joined by colons.
 Each advance returns one complete row or EOF. The cursor is private to the
 transaction and only a logical advance counts as inspection. The unique index
-covers a SHA-256 digest of the canonical row and the names behind it, so an
-altered name cannot relabel a row. Readers check schema, counters, digest,
+covers a SHA-256 digest of the canonical row and the names behind it. A cursor
+seeks by those names, never by a ref from the directory, so an altered name or
+ref fails with Corrupt instead of relabeling or hiding rows. Readers check schema, counters, digest,
 canonical form and order on the rows they visit. They do not audit
 unrelated rows.
 

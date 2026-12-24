@@ -276,13 +276,16 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.lines("type.ts"), [("g", None)])
 
     def test_module_lines(self):
-        safe = ("f();\n", "f(); // c\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n")
+        safe = ("f();\n", "f(); // c\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n",
+                "export const x = f();\n", "export default f();\n", "namespace N { export const x = f(); }\n")
         shared = ("const x = f(), sib = () => 1;\n", "export const sib = () => 1, x = f();\n", "const big = () => {\n  return 2;\n}, y = f();\n",
                   "namespace N { f(); function inner() {} }\n", "if (true) { f(); function inner() {} }\n",
                   "f(); class C {}\n", "{ class C {} f(); }\n", "f(); 1;\n",
                   "const z = f(`${\nf()}`);\n", "const x = f(), sib = () => {\n return 1;\n};\n",
                   "const o = { m() { return 1 }, x: f() };\n", "namespace N { function h(): void; f(); }\n",
-                  "{ namespace N {} f(); }\n", "{ module M {} f(); }\n")
+                  "{ namespace N {} f(); }\n", "{ module M {} f(); }\n",
+                  "namespace N { import h = M.x; f(); }\n", "declare module 'm' { import h from 'h'; f(); }\n",
+                  "declare module 'm' { export { h }; f(); }\n")
         for i, text in enumerate(safe + shared):
             self.write(f"m{i}.ts", text)
         self.refresh()
@@ -297,6 +300,8 @@ class AdapterTest(GraphCase):
         self.write("assign.ts", "function f() {}\nexport = f;\n")
         self.write("alias.ts", "function f() { return 1; }\nfunction g() {}\nnamespace f { export const x = 2; }\n"
                    "export import h = f;\n")
+        self.write("nested.ts", "function f() { return 1; }\nnamespace f { export const x = 2; }\n"
+                   "export namespace N { export import g = f; }\n")
         self.write("import.ts", "function f() {}\nimport h = N.x;\n")
         self.write("inline.ts", "function f() {}\nexport default function d() {}\n")
         self.write("other.ts", 'function f() {}\nexport { x } from "./clause";\nexport * from "./clause";\nexport {};\n')
@@ -305,6 +310,7 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.exposures("default.tsx"), {"App": "unknown"})
         self.assertEqual(self.exposures("assign.ts"), {"f": "unknown"})
         self.assertEqual(self.exposures("alias.ts"), {"f": "unknown", "g": "unknown"})
+        self.assertEqual(self.exposures("nested.ts"), {"f": "unknown"})
         self.assertEqual(self.exposures("import.ts"), {"f": "local"})
         self.assertEqual(self.exposures("inline.ts"), {"f": "local", "d": "default"})
         self.assertEqual(self.exposures("other.ts"), {"f": "local"})

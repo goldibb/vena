@@ -100,9 +100,9 @@ priv fn publish_streams(mut db: bsqlite.Database, mut ext: Extension) needs { st
     let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?)", [sql_text(std.json.encode(counts))])?
 }
 
-// Endpoint and key select the stream, and exactly one of them is set.
+// Endpoint is a stream key for probes and a symbol ID otherwise.
 priv struct StreamCursor {
-    tag: str, endpoint: u32, key: str, next: u64, last: u64, previous: Option<StreamRow> = .None,
+    tag: str, endpoint: str, next: u64, last: u64, previous: Option<StreamRow> = .None,
 }
 
 // Counters over a limit are a valid record of an image without streams.
@@ -174,31 +174,29 @@ priv fn stream_at(mut db: bsqlite.Database, seq: u64) -> StreamEntry needs { std
     move entry
 }
 
-priv fn before_stream(row: StreamRow, cursor: StreamCursor) -> bool {
-    if row.tag != cursor.tag { return row.tag < cursor.tag }
-    if row.endpoint != cursor.endpoint { return row.endpoint < cursor.endpoint }
-    row.key < cursor.key
+// Compare names, which the digest of the row covers. A reference read from the
+// directory proves nothing and could point past the rows of a symbol.
+priv fn compare_stream(entry: StreamEntry, cursor: StreamCursor) -> Ordering {
+    if entry.row.tag != cursor.tag { return entry.row.tag.cmp(cursor.tag) }
+    if entry.row.tag == "probe" { entry.row.key.cmp(cursor.endpoint) } else { entry.endpoint.cmp(cursor.endpoint) }
 }
 
 // Internal cursors belong to one pinned transaction. Binary search over
-// dense integer primary keys takes at most 20 steps of a few point reads. No
-// OFFSET, secondary planner choice, or missing directory entry can hide a
-// stream. The endpoint is a stream key for probes and a symbol ID otherwise.
+// dense integer primary keys takes at most 20 steps of a few point reads and
+// uses no OFFSET or secondary planner choice. A symbol without rows is still
+// in the directory, so an unknown one cannot pass for a symbol without uses.
 priv fn open_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> StreamCursor needs { std.sys.Fs } fails { bsqlite.Error } {
     if endpoint.is_empty() || !valid_tag(tag) { fail .Corrupt }
     let p = preparation(mut db)?
-    let cursor = StreamCursor { tag: tag.clone(), endpoint: 0, key: "", next: 1, last: p.entries }
-    if tag == "probe" { cursor.key = endpoint.clone() } else {
+    if tag != "probe" {
         let known = db.query_params("SELECT ref FROM graph_coverage WHERE endpoint = ?", [sql_text(endpoint)])?
-        let id = (known.cell(0, 0) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
-        if id < 1 || id > 4294967295 { fail .Corrupt }
-        cursor.endpoint = id.to_u32()
+        if known.len() != 1 { fail .Corrupt }
     }
+    let cursor = StreamCursor { tag: tag.clone(), endpoint: endpoint.clone(), next: 1, last: p.entries }
     let hi = p.entries + 1
     while cursor.next < hi {
         let mid = (cursor.next + hi) / 2
-        let entry = stream_at(mut db, mid)?
-        if before_stream(entry.row, cursor) { cursor.next = mid + 1 } else { hi = mid }
+        if compare_stream(stream_at(mut db, mid)?, cursor) is .Less { cursor.next = mid + 1 } else { hi = mid }
     }
     move cursor
 }
@@ -206,13 +204,12 @@ priv fn open_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> Stream
 priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Option<StreamEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
     if cursor.next > cursor.last { return .None }
     let entry = stream_at(mut db, cursor.next)?
-    if before_stream(entry.row, cursor) { fail .Corrupt }
-    if entry.row.tag != cursor.tag || entry.row.endpoint != cursor.endpoint || entry.row.key != cursor.key {
-        cursor.next = cursor.last + 1
-        return .None
-    }
     if cursor.previous is .Some(prev) {
         if entry.row <= prev { fail .Corrupt }
+    }
+    if !(compare_stream(entry, cursor) is .Equal) {
+        cursor.next = cursor.last + 1
+        return .None
     }
     cursor.previous = .Some(entry.row.clone())
     cursor.next += 1
