@@ -134,6 +134,11 @@ instead of relabeling or hiding rows. Readers check schema, counters, digest,
 canonical form and order on the rows they visit. They do not audit unrelated
 rows.
 
+Owner decision of 2026-12-24: the digests protect the local database against
+accidental damage, such as a crash, a torn write or a bug. A deliberate edit
+that recomputes them is out of scope, because the database can be rebuilt from
+source and whoever can replace it already has access to the user's files.
+
 ## Native records
 
 Slot names in [records.blood](../records.blood) must match the enums in
