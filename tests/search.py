@@ -46,7 +46,7 @@ def query(verb, name, *flags, error=None):
 
 
 def update_manifest(con):
-    # Keep the publisher hashes consistent to isolate duplicate-path validation.
+    # Recompute the publisher hashes so that only the rule under test can refuse.
     def compact(value):
         return json.dumps(value, separators=(",", ":"))
     entries = [compact(row) for row in con.execute("select path,digest,extractor from graph_files")]
@@ -321,6 +321,24 @@ def corrupt_page_boundary():
         query("search", "f", mode, "--offset", "1", "--snapshot", page["snapshot"], "--limit", "2", error="INDEX_UNAVAILABLE")
 
 
+def corrupt_name_index():
+    write({name: "function f() {}" for name in ("a.ts", "b.ts", "c.ts")})
+    index()
+    db = next(cache.glob("*.db"))
+    assert paths(query("search", "f")["results"]) == ["a.ts", "b.ts", "c.ts"]
+    with sqlite3.connect(db) as con:
+        first, second = (row[0] for row in con.execute("select rowid from graph_symbols where name='f' order by path limit 2"))
+    con.close()
+    # A graph_names entry holds a record header, the name and a one-byte rowid.
+    # Pointing b.ts at the row of a.ts keeps the count and both page ends.
+    image, entry = db.read_bytes(), b"\x03\x0f\x01f"
+    assert 1 < first < second < 128 and image.count(entry + bytes([second])) == 1
+    db.write_bytes(image.replace(entry + bytes([second]), entry + bytes([first])))
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, error="INDEX_UNAVAILABLE")
+        query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+
+
 def corrupt_facts_outside_page():
     write({"a.ts": "function f() {}", "b.ts": "function g() {}", "c.ts": "function f() {}", "d.ts": "function f() {}"})
     index()
@@ -580,7 +598,8 @@ def oversized_and_invalid_storage():
     empty = '{"pkg":"","conditional":false,"declarations":[],"sites":[]}'
     added = "insert into graph_files select ?,digest,extractor,? from graph_files where path='x.ts'"
     for sql, *values in [("update graph_meta set generation=0",), ("update graph_meta set instance='short'",),
-                         ("update graph_files set digest='short' where path='x.ts'",)] + [
+                         ("update graph_files set digest='short' where path='x.ts'",),
+                         ("update vena_meta set format='vena-callers-v3'",), ("update vena_meta set format='vena-discovery-v1'",)] + [
                          (added, path, empty) for path in ("/abs.ts", "../up.ts", "a/../b.ts", "note.txt")]:
         with sqlite3.connect(db) as con:
             assert con.execute(sql, values).rowcount == 1
@@ -618,7 +637,7 @@ def bidi_display():
             assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
 
 
-for scenario in (corrupt_page_boundary, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+for scenario in (corrupt_page_boundary, corrupt_name_index, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, deep_offsets, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:
