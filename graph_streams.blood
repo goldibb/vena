@@ -46,7 +46,7 @@ priv const STREAM_COVERAGE: str = "CREATE TABLE graph_coverage(ref INTEGER PRIMA
 priv const STREAM_SEALS: str = "CREATE TABLE graph_seals(ref INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, digest TEXT NOT NULL)"
 priv const STREAM_TABLE: str = "CREATE TABLE graph_streams(seq INTEGER PRIMARY KEY, digest TEXT NOT NULL, entry TEXT NOT NULL)"
 priv const STREAM_INDEX: str = "CREATE UNIQUE INDEX graph_stream_unique ON graph_streams(entry)"
-priv const STREAM_LIMITS: str = "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL)"
+priv const STREAM_LIMITS: str = "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL, digest TEXT NOT NULL)"
 
 priv fn extension_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     for sql in [STREAM_TABLE, STREAM_INDEX, STREAM_LIMITS, STREAM_COVERAGE, STREAM_SEALS] {
@@ -101,8 +101,12 @@ priv fn publish_streams(mut db: bsqlite.Database, mut ext: Extension) needs { st
         counts.entries += 1
         insert_entry(mut db, counts.entries, named_entry(ext.rows[i], ext.symbols, ext.files))?
     }
-    let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?)", [sql_text(std.json.encode(counts))])?
+    let encoded = std.json.encode(counts)
+    let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?, ?)", [sql_text(encoded), sql_text(counters_digest(encoded))])?
 }
+
+// Lowered counters could pass a skipped image off as one without uses.
+priv fn counters_digest(encoded: str) -> str { text_digest([encoded.clone()]) }
 
 // Endpoint is a stream key for probes and a symbol ID otherwise.
 priv struct StreamCursor {
@@ -112,10 +116,10 @@ priv struct StreamCursor {
 // Counters over a limit are a valid record of an image without streams.
 priv fn stored_preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs } fails { bsqlite.Error } {
     if !valid_schema(mut db)? { fail .Corrupt }
-    let counts = db.query("SELECT id, counters FROM graph_preparation LIMIT 2")?
+    let counts = db.query("SELECT id, counters, digest FROM graph_preparation LIMIT 2")?
     if counts.len() != 1 || (counts.cell(0, 0) ?? fail .Corrupt).as_i64() != .Some(1) { fail .Corrupt }
     let encoded = text_cell(counts, 0, 1)?
-    if encoded.len() > 512 { fail .Corrupt }
+    if encoded.len() > 512 || text_cell(counts, 0, 2)? != counters_digest(encoded) { fail .Corrupt }
     let p = std.json.decode<Preparation>(encoded) ?? fail .Corrupt
     if std.json.encode(p) != encoded { fail .Corrupt }
     // A bound decision has two rows. Every other row takes a counted step.

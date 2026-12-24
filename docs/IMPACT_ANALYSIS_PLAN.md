@@ -102,8 +102,9 @@ target field. Match those probes to the dependency, including relevant
 alternatives. A spelling in an unrelated module supplies no evidence.
 Require bounded ordered adjacency and lookup access with continuation
 after the full tuple. Enforce [publication uniqueness](GRAPH_READ_CONTRACT.md).
-Reject repeated published keys within one stream. The current relation
-and textual site indexes cannot supply this order. Validate bounded,
+Reject repeated published keys within one stream. The relation and textual
+site indexes cannot supply this order, but the streams of the
+[graph extensions](GRAPH_EXTENSIONS.md) do. Validate bounded,
 ordered adjacency and reverse lookup capabilities on every input image
 during index validation, before traversal. If either is absent or cannot
 guarantee the required order, return `INDEX_UNAVAILABLE` (CLI exit 4,

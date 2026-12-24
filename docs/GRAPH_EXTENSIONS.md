@@ -55,8 +55,10 @@ about 2,000 in a 260 byte directory, because decisions hold symbol IDs.
 
 Exceeding a limit never fails indexing. The publisher stores the counters and
 coverage with an empty stream table, and callers keep working. Opening a
-cursor then fails with ResourceLimit. Invalid access fails with Corrupt. They
-are meant to map to PREPARATION_LIMIT and INDEX_UNAVAILABLE.
+cursor then fails with ResourceLimit. The counters have a digest, so a lowered
+value fails with Corrupt instead of showing an empty stream. So does any other
+invalid access. The two errors are meant to map to PREPARATION_LIMIT and
+INDEX_UNAVAILABLE.
 
 ## Declarations
 

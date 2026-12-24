@@ -100,6 +100,9 @@ test "extension over a limit publishes coverage but no streams" {
                 let p = stored_preparation(mut db)?
                 assert p.bytes == 67108865 && p.decisions == 1 && p.entries == 0
                 assert row_count(mut db, "streams")? == 0
+                // Lowered counters must not turn a skipped image into an empty one.
+                let _ = db.exec("UPDATE graph_preparation SET counters = replace(counters, '\"bytes\":67108865', '\"bytes\":1')")?
+                assert (try open_stream(mut db, "incoming", "F")) is .Err(.Corrupt)
             }
             assert graph_coverage(mut db, "E")?.partial
         }
@@ -179,13 +182,15 @@ test "extension ordered global prefix and corrupt stream rows" {
             let row = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
             assert row.row.start == 9+i.to_u32()
         }
-        // Row 102 is well formed but no longer matches its unique digest.
+        // Row 102 is well formed but no longer matches its digest.
         let _ = db.exec("UPDATE graph_streams SET entry = replace(entry, '\"start\":110', '\"start\":109') WHERE seq = 102")?
         assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt)
         let _ = db.exec("DELETE FROM graph_streams WHERE seq = 102")?
         assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt)
         // Rows cannot exist next to counters over a limit.
-        let _ = db.exec("UPDATE graph_preparation SET counters = replace(counters, '\"bytes\":0', '\"bytes\":67108865')")?
+        let p = stored_preparation(mut db)?
+        p.bytes = 67108865
+        replace_counters(mut db, std.json.encode(p))?
         assert (try open_stream(mut db, "outgoing", "F")) is .Err(.Corrupt)
     }
 }
@@ -252,7 +257,12 @@ priv fn raw_streams(mut db: bsqlite.Database, rows: Vec<StreamRow>) needs { std.
     let ext = sample_extension(Preparation { decisions: rows.len() })
     for i in 0..rows.len() { insert_entry(mut db, i + 1, named_entry(rows[i], ext.symbols, ext.files))? }
     ext.p.entries = rows.len()
-    let _ = db.exec_params("UPDATE graph_preparation SET counters = ?", [sql_text(std.json.encode(ext.p))])?
+    replace_counters(mut db, std.json.encode(ext.p))?
+}
+
+// Store counters with a matching digest.
+priv fn replace_counters(mut db: bsqlite.Database, counters: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE graph_preparation SET counters = ?, digest = ?", [sql_text(counters), sql_text(counters_digest(counters))])?
 }
 
 test "extension cursors find each stream and latch its end" {
@@ -416,9 +426,7 @@ test "extension rows need their own names and canonical text" {
 test "extension counters must match the stored rows" {
     provide { std.sys.Host } {
         for sql in ["UPDATE graph_streams SET seq = 0 WHERE seq = 1", "UPDATE graph_streams SET seq = 7 WHERE seq = 2",
-            "UPDATE graph_preparation SET id = 2", "UPDATE graph_preparation SET counters = '{\"bytes\":67108865,\"bogus\":1}'",
-            "UPDATE graph_preparation SET counters = replace(counters, '\"entries\":2', '\"entries\":18446744073709551615')",
-            "UPDATE graph_preparation SET counters = replace(counters, '\"decisions\":2', '\"decisions\":0')"] {
+            "UPDATE graph_preparation SET id = 2"] {
             let db = bsqlite.Database.open_memory_rw()?
             defer bsqlite.Database.close(move db)
             raw_streams(mut db, [sample_row("incoming", 6, 9), sample_row("incoming", 6, 109)])?
@@ -426,7 +434,19 @@ test "extension counters must match the stored rows" {
             let _ = db.exec(sql)?
             assert (try preparation(mut db)) is .Err(.Corrupt)
         }
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        raw_streams(mut db, [sample_row("incoming", 6, 9), sample_row("incoming", 6, 109)])?
+        for counters in ["{\"bytes\":67108865,\"bogus\":1}", std.json.encode(Preparation { decisions: 2, entries: 18446744073709551615 }),
+            std.json.encode(Preparation { entries: 2 })] {
+            replace_counters(mut db, counters)?
+            assert (try preparation(mut db)) is .Err(.Corrupt)
+        }
     }
+}
+
+test "extension digests keep the borders of their parts" {
+    assert text_digest(["ab", "c"]) != text_digest(["a", "bc"])
 }
 
 // Give symbol "F" a summary with a matching digest.
