@@ -90,6 +90,11 @@ test "extension over a limit publishes coverage but no streams" {
             let d = Decision { outcome: "bound", reason: "declaration", target: "F" }
             ext.p.bytes = 67108864 - std.json.encode(d).len() + excess
             extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+            if excess == 1 {
+                assert ext.rows.is_empty()
+                // A later fact can cross the limit while rows are still held.
+                ext.rows.push(sample_row("incoming", 6, 9))
+            }
             write_extension(mut db, mut ext)?
             let opened = try { open_stream(mut db, "incoming", "F")? }
             if excess == 0 {
@@ -271,7 +276,7 @@ test "extension cursors find each stream and latch its end" {
         defer bsqlite.Database.close(move db)
         let rows: Vec<StreamRow> = []
         for id in [5u32, 1u32, 3u32] {
-            for tag in ["reference-in", "incoming"] {
+            for tag in ["reference-out", "reference-in", "outgoing", "incoming", "alternative"] {
                 for n in [109u32, 9u32] { rows.push(sample_row(tag, id, n)) }
             }
             for n in [109u32, 9u32] {
@@ -282,7 +287,7 @@ test "extension cursors find each stream and latch its end" {
         }
         publish_rows(mut db, move rows)?
         for id in [1u32, 3u32, 5u32] {
-            for tag in ["reference-in", "incoming", "probe"] {
+            for tag in ["alternative", "incoming", "outgoing", "probe", "reference-in", "reference-out"] {
                 let probe = tag == "probe"
                 let name = ["", "A", "", "C", "", "E"][id.to_u64()].clone()
                 let cursor = open_stream(mut db, tag, if probe { "key$id" } else { name.clone() })?
@@ -305,7 +310,7 @@ test "extension cursors find each stream and latch its end" {
         // Every published symbol is in the directory.
         assert (try open_stream(mut db, "incoming", "AA")) is .Err(.Corrupt)
         assert (try open_stream(mut db, "sideways", "A")) is .Err(.Corrupt)
-        assert (try open_stream(mut db, "incoming", "")) is .Err(.Corrupt)
+        for tag in ["incoming", "probe"] { assert (try open_stream(mut db, tag, "")) is .Err(.Corrupt) }
     }
 }
 
@@ -426,7 +431,7 @@ test "extension rows need their own names and canonical text" {
 test "extension counters must match the stored rows" {
     provide { std.sys.Host } {
         for sql in ["UPDATE graph_streams SET seq = 0 WHERE seq = 1", "UPDATE graph_streams SET seq = 7 WHERE seq = 2",
-            "UPDATE graph_preparation SET id = 2"] {
+            "UPDATE graph_preparation SET id = 2", "INSERT INTO graph_preparation SELECT 2, counters, digest FROM graph_preparation"] {
             let db = bsqlite.Database.open_memory_rw()?
             defer bsqlite.Database.close(move db)
             raw_streams(mut db, [sample_row("incoming", 6, 9), sample_row("incoming", 6, 109)])?
@@ -445,6 +450,50 @@ test "extension counters must match the stored rows" {
     }
 }
 
+test "extension counters keep the largest fact" {
+    let p = Preparation {}
+    charge(mut p, 5, 2)
+    charge(mut p, 3, 1)
+    assert p.largest == 5 && p.bytes == 13
+}
+
+// An image without symbols and files, which is complete.
+priv fn write_empty_image(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    graph_schema(mut db)?
+    let ext = sample_extension(Preparation {})
+    ext.coverage.clear()
+    write_extension(mut db, mut ext)?
+}
+
+test "extension read errors do not pass for lost rows" {
+    let image = provide { std.sys.MemFs } {
+        write_empty_image("/db")?
+        std.sys.Fs.read("/db")?
+    }
+    let errors: u64 = 0
+    let last = false
+    for cut in 1..60u64 {
+        provide { std.sim.SimDisk } {
+            let result = provide { std.sys.SimFs } {
+                std.sys.Fs.write("/db", image)?
+                std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: cut })
+                try {
+                    let db = bsqlite.Database.open_rw("/db")?
+                    defer bsqlite.Database.close(move db)
+                    complete_extension(mut db)?
+                }
+            }
+            match result {
+                .Ok(complete) => { assert complete; last = true },
+                .Err(e) => { assert e is .Io; errors += 1; last = false },
+            }
+        }
+    }
+    assert last && errors > 10
+}
+
 test "extension digests keep the borders of their parts" {
     assert text_digest(["ab", "c"]) != text_digest(["a", "bc"])
 }
@@ -459,21 +508,31 @@ test "extension coverage rejects malformed summaries" {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
         raw_streams(mut db, [])?
-        let item = Coverage {}
-        item.outgoing.missing = 5
-        item.incoming.missing = 5
-        item.shared.missing = 5
-        replace_summary(mut db, std.json.encode(item))?
-        assert graph_coverage(mut db, "F")?.shared.missing == 5
         assert (try graph_coverage(mut db, "G")) is .Err(.Corrupt)
-        item.incoming.missing = 4
-        let short = std.json.encode(item)
-        item.incoming.missing = 5
-        item.outgoing.missing = 4
-        for summary in ["{}", "{\"bogus\":1}", short, std.json.encode(item)] {
+        for summary in ["{}", "{\"bogus\":1}"] {
             replace_summary(mut db, summary)?
             assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
         }
+        // Different counts, so a comparison with another field fails too.
+        let gaps = Gaps { missing: 1, ambiguous: 2, excluded: 3, unsupported: 4, other_roles: 5 }
+        let even = Coverage { incoming: gaps.clone(), outgoing: gaps.clone(), shared: gaps.clone() }
+        replace_summary(mut db, std.json.encode(even))?
+        assert std.json.encode(graph_coverage(mut db, "F")?) == std.json.encode(even)
+        for field in ["\"missing\":1", "\"ambiguous\":2", "\"excluded\":3", "\"unsupported\":4", "\"other_roles\":5"] {
+            let name = field.split(":")[0].clone()
+            let lowered = std.json.encode(gaps).replace(field, "$name:0")
+            assert lowered != std.json.encode(gaps)
+            let fewer = std.json.decode<Gaps>(lowered) ?? fail bsqlite.Error.Corrupt
+            let incoming = even.clone()
+            incoming.incoming = fewer.clone()
+            let outgoing = even.clone()
+            outgoing.outgoing = move fewer
+            for item in [incoming, outgoing] {
+                replace_summary(mut db, std.json.encode(item))?
+                assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
+            }
+        }
+        replace_summary(mut db, std.json.encode(even))?
         let _ = db.exec("DROP INDEX graph_stream_unique")?
         assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
     }
@@ -515,4 +574,16 @@ test "extension steps count probes, alternatives and the binding of each copy" {
     assert ext.p.steps == 12
     // Each alternative and probe is one row, whatever the number of copies.
     assert ext.rows.len() == 5
+}
+
+test "extension lists each alternative once and names the module probes" {
+    let ext = sample_extension(Preparation {})
+    let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
+    let e = Evidence { copies: 1, id: "a:9", path: "a", digest: "hash", owner: "E" }
+    let d = Decision { outcome: "ambiguous", reason: "export", alternatives: ["A", "A"], probes: ["f", "m", "g"], module_start: 1, module_count: 1 }
+    extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+    assert ext.coverage[0].incoming.ambiguous == 1
+    let keys: Vec<str> = []
+    for row in ext.rows { keys.push(row.key.clone()) }
+    assert keys == ["", stream_key("value", "f"), stream_key("module", "m"), stream_key("value", "g")]
 }
