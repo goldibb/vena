@@ -6,7 +6,6 @@ priv struct PublicationInfo {
 
 priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
     let format = check_format(mut db)?
-    if !format.starts_with("vena-graph-") { fail .Unsupported }
     // A page boundary can hide repeated keys. Require the publisher's
     // primary key before relying on ID uniqueness anywhere in this image.
     let schema = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'graph_symbols'")?
@@ -49,7 +48,6 @@ priv fn listed_source(path: str) -> Option<str> needs { Checkout } {
 // The second observation checks selected spans against the same bytes
 // it hashes. Explicit scopes only need one source buffer at a time.
 priv fn observe(root: str, info: PublicationInfo, checks: Map<str, Vec<Declaration>>) -> bool needs { std.sys.Fs, Checkout } fails { bsqlite.Error } {
-    if (std.path.resolve(".") ?? "") != root { return false }
     let sources: Map<str, str> = Map.new()
     if info.automatic {
         let scratch = Metrics {}

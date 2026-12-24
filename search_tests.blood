@@ -18,6 +18,13 @@ test "search charges exact bytes including framing and never splits a hit" {
     let json = fit_page(mut choices, 0)
     assert json.len() <= PAGE_BYTES && choices.hits.len() == 1 && choices.remaining == 1
     assert choices.code == "AMBIGUOUS_TARGET" && next_offset(choices, 0) == "null"
+    // The separator between two hits is charged too.
+    let pair = Page { hits: [budget_hit(0), budget_hit(0)] }
+    let spare = PAGE_BYTES - fit_page(mut pair, 0).len()
+    let full = Page { hits: [budget_hit(0), budget_hit(spare)] }
+    assert fit_page(mut full, 0).len() == PAGE_BYTES && full.hits.len() == 2
+    let excess = Page { hits: [budget_hit(0), budget_hit(spare + 1)] }
+    assert fit_page(mut excess, 0).len() < PAGE_BYTES && excess.hits.len() == 1 && excess.remaining == 1
 }
 
 test "scoped search key and literal prefix boundaries" {
@@ -25,6 +32,9 @@ test "scoped search key and literal prefix boundaries" {
     assert !valid_key("ff@") && !valid_key("ff@0@1") && !valid_key("AB")
     assert prefix_end("café") == "cafê"
     assert safe_text("a\nxyz") == "\"a\\nxyz\""
+    let named = budget_hit(1)
+    named.name = "a\nb"
+    assert search_text(Page { hits: [named] }, 0).contains(" \"a\\nb\" function id:00")
 }
 
 test "search distinguishes engine limits from corruption and internal errors" {
@@ -95,4 +105,41 @@ test "search rejects repeated and reversed rows inside a page" {
     assert !in_order([order_row("f", "a.ts", 109), order_row("f", "a.ts", 9)])
     assert !in_order([order_row("f", "b.ts", 9), order_row("f", "a.ts", 9)])
     assert !in_order([order_row("fa", "a.ts", 9), order_row("f", "a.ts", 9)])
+}
+
+test "search source reads refuse by size before growing the buffer" {
+    provide { Checkout } {
+        let path = "graph_storage.blood"
+        let bytes: Vec<u8> = []
+        let size = scan_bytes(path, 0, 1048576, mut bytes)
+        assert size > 8192 && bytes.len() == size.to_u64()
+        assert scan_bytes(path, 0, bytes.len(), mut bytes) == size
+        // Both versions of a refusal return -2. Only the untouched first
+        // buffer shows that nothing was allocated to reach it.
+        let refused: Vec<u8> = []
+        assert scan_bytes(path, 0, 8192, mut refused) == -2 && refused.len() == 4096
+        assert scan_bytes(path, 0, size.to_u64() - 1, mut refused) == -2 && refused.len() == 4096
+    }
+}
+
+test "search retries a busy read four times and no other failure" {
+    let reads: u64 = 0
+    assert retry_busy() { reads += 1; .Err(.Busy) }.code == "INDEX_BUSY" && reads == 4
+    reads = 0
+    let page = retry_busy() {
+        reads += 1
+        if reads < 4 { .Err(.Busy) } else { .Ok(Page { token: "fourth" }) }
+    }
+    assert reads == 4 && page.code.is_empty() && page.token == "fourth"
+    reads = 0
+    assert retry_busy() { reads += 1; .Err(.Corrupt) }.code == "INDEX_UNAVAILABLE" && reads == 1
+}
+
+test "search observation fails outside the published root" {
+    provide { std.sys.Host, Checkout } {
+        let info = PublicationInfo { token: "test", automatic: false }
+        let checks: Map<str, Vec<Declaration>> = Map.new()
+        assert observe(std.path.resolve(".") ?? "", info, checks)?
+        assert !observe("/elsewhere", info, checks)?
+    }
 }

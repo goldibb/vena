@@ -82,6 +82,11 @@ def lookup_and_refresh():
     con.close()
     for args in [("--db", db), ("--cache", root), ("--cache", b"\xff"), ("--cache", cache, "--offset", "0")]:
         run("symbol", "save", *args, "--json", status=2)
+    # A case-insensitive volume reaches the checkout through another spelling.
+    (root/"inside").mkdir()
+    if (base/"ROOT").exists():
+        run("symbol", "save", "--cache", base/"ROOT"/"inside", status=2)
+    (root/"inside").rmdir()
     page = query("search", "save", "--limit", "1", "--offset", "0")
     assert page["snapshot"] == token and paths(page["results"]) == ["a.ts"]
     assert page["omitted"] == page["nextOffset"] == 1
@@ -221,12 +226,21 @@ def check_corrupt_declarations(db, rows):
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", "save", mode, error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
+    # The renamed row keeps its count and place in the prefix page.
+    with sqlite3.connect(db) as con:
+        assert con.execute("update graph_symbols set name='saveAt' where name='saveAs'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "sav", mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     # Change both stored copies, leaving strict source bytes as the independent oracle.
+    accent, = query("symbol", "café")["results"]
     with sqlite3.connect(db) as con:
         con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',24,'$.stop',29) where name='café'")
         con.execute("update graph_files set facts=json_set(facts,'$.declarations[0].start',24,'$.declarations[0].stop',29) where path='f.ts'")
     con.close()
-    query("symbol", "café", error="INDEX_UNAVAILABLE")
+    for target in ("café", accent["id"]):
+        query("symbol", target, error="INDEX_UNAVAILABLE")
     db.write_bytes(image)
     with sqlite3.connect(db) as con:
         con.execute("update graph_files set facts=json_set(facts,'$.conditional',json('false')) where path='e_linux.go'")
@@ -297,6 +311,15 @@ def corrupt_page_boundary():
         query("search", "f", mode, "--limit", "2", error="INDEX_UNAVAILABLE")
         query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
 
+    # Move the second declaration to the front. The page then ends at the
+    # requested rank but starts one too early.
+    db.write_bytes(image)
+    with sqlite3.connect(db) as con:
+        assert con.execute("update graph_symbols set declaration=json_set(declaration,'$.start',1) where id like '%@109'").rowcount == 1
+    con.close()
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, "--offset", "1", "--snapshot", page["snapshot"], "--limit", "2", error="INDEX_UNAVAILABLE")
+
 
 def corrupt_facts_outside_page():
     write({"a.ts": "function f() {}", "b.ts": "function g() {}", "c.ts": "function f() {}", "d.ts": "function f() {}"})
@@ -314,14 +337,29 @@ def corrupt_facts_outside_page():
     con.close()
     for mode in ("--strict", "--snapshot-only"):
         query("search", "f", mode, *page, "2", error="INDEX_UNAVAILABLE")
-    for field, value in (("line", 0), ("visibility", "bogus"), ("stop", 0), ("name", "")):
+    # Each case breaks one rule for `function g() {}`, whose name is [9,10),
+    # declaration [0,15) and body [13,15).
+    for broken in (dict(line=0), dict(visibility="bogus"), dict(visibility="go"), dict(stop=0), dict(name="", stop=9), dict(stop=11),
+                   dict(extent=10), dict(end=9, body=0, body_end=0), dict(body=9), dict(body=15), dict(body_end=16)):
         db.write_bytes(image)
         with sqlite3.connect(db) as con:
-            con.execute("update graph_files set facts=json_set(facts,?,?) where path='b.ts'", (f"$.declarations[0].{field}", value))
+            for field, value in broken.items():
+                con.execute("update graph_files set facts=json_set(facts,?,?) where path='b.ts'", (f"$.declarations[0].{field}", value))
         con.close()
         for mode in ("--strict", "--snapshot-only"):
             query("search", "f", mode, *page, "2", error="INDEX_UNAVAILABLE")
             query("symbol", "missing", mode, error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
+    write({"p.go": "package p\nfunc g() {}"})
+    index()
+    image = db.read_bytes()
+    for path, field, value in (("p.go", "pkg", ""), ("b.ts", "pkg", "p"), ("p.go", "declarations[0].visibility", "local")):
+        with sqlite3.connect(db) as con:
+            assert con.execute("update graph_files set facts=json_set(facts,?,?) where path=?", (f"$.{field}", value, path)).rowcount == 1
+        con.close()
+        for mode in ("--strict", "--snapshot-only"):
+            query("symbol", "missing", mode, error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
 
 
 def numeric_order():
@@ -496,7 +534,15 @@ def oversized_and_invalid_storage():
     short = query("search", "oversized")
     assert paths(short["results"]) == ["small.ts"] and short["nextOffset"] == short["omitted"] == 1
     query("search", "oversized", "--offset", "1", "--snapshot", short["snapshot"], error="RESULT_TOO_LARGE")
+    x, = query("symbol", "x")["results"]
     image = db.read_bytes()
+    # Identical rows without the primary key no longer promise unique IDs.
+    with sqlite3.connect(db) as con:
+        con.executescript("create table copy as select * from graph_symbols; drop table graph_symbols; alter table copy rename to graph_symbols;")
+    con.close()
+    for target in ("x", x["id"]):
+        query("symbol", target, "--snapshot-only", error="INDEX_UNAVAILABLE")
+    db.write_bytes(image)
     for path, key in [("small.ts", "z"*33000), ("huge.ts", "00"*16500)]:
         with sqlite3.connect(db) as con:
             assert con.execute("update graph_symbols set id=? where path=? and kind='function'", (key, path)).rowcount == 1
@@ -514,13 +560,15 @@ def oversized_and_invalid_storage():
             if table == "graph_files":
                 update_manifest(con)
         con.close()
-        query("symbol", short["results"][0]["id"], "--snapshot-only", error="INDEX_UNAVAILABLE")
+        for hit in (short["results"][0], x):
+            query("symbol", hit["id"], "--snapshot-only", error="INDEX_UNAVAILABLE")
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", "oversized", mode, error="INDEX_UNAVAILABLE")
             query("search", "oversized", "--limit", "1", mode, error="INDEX_UNAVAILABLE")
             query("search", "oversized", mode, error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
     for sql in ("update graph_meta set root='foreign'", "update graph_meta set generation=generation+1",
+                "update graph_meta set manifest=token", "update vena_snapshot set root='foreign'", "update graph_meta set format='vena-graph-v0'",
                 "update graph_meta set resolver='syntax-v1'", "update vena_meta set format='vena-callers-v3'",
                 "update graph_files set extractor='old'", "update graph_symbols set declaration='{' where name='x'"):
         with sqlite3.connect(db) as con:
@@ -528,13 +576,33 @@ def oversized_and_invalid_storage():
         con.close()
         query("symbol", "x", "--snapshot-only", error="INDEX_UNAVAILABLE")
         db.write_bytes(image)
+    # Recompute manifest and token, so that only the named rule can refuse.
+    empty = '{"pkg":"","conditional":false,"declarations":[],"sites":[]}'
+    added = "insert into graph_files select ?,digest,extractor,? from graph_files where path='x.ts'"
+    for sql, *values in [("update graph_meta set generation=0",), ("update graph_meta set instance='short'",),
+                         ("update graph_files set digest='short' where path='x.ts'",)] + [
+                         (added, path, empty) for path in ("/abs.ts", "../up.ts", "a/../b.ts", "note.txt")]:
+        with sqlite3.connect(db) as con:
+            assert con.execute(sql, values).rowcount == 1
+            update_manifest(con)
+        con.close()
+        query("symbol", "x", "--snapshot-only", error="INDEX_UNAVAILABLE")
+        db.write_bytes(image)
+    # The same recomputation without a broken rule stays readable.
+    with sqlite3.connect(db) as con:
+        con.execute(added, ("added.ts", empty))
+        update_manifest(con)
+    con.close()
+    query("symbol", "x", "--snapshot-only")
+    db.write_bytes(image)
     db.unlink()
     query("search", "x", error="INDEX_UNAVAILABLE")
     assert not db.exists()
 
 
 def bidi_display():
-    controls = [0x202E, 0x061C, 0x200E, 0x200F, *range(0x202A, 0x202E), *range(0x2066, 0x206A)]
+    # Bidi controls, then C1 and the Unicode line and paragraph separators.
+    controls = [0x85, 0x9B, 0x2028, 0x2029, 0x202E, 0x061C, 0x200E, 0x200F, *range(0x202A, 0x202E), *range(0x2066, 0x206A)]
     names = [f"a{chr(code)}b.ts" for code in controls] + ["東京.ts", "東京\u202e語.ts"]
     write({name: "function show() {}" for name in names})
     index()

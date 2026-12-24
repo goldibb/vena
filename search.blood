@@ -140,13 +140,11 @@ priv fn file_declarations(mut db: bsqlite.Database, path: str) -> DeclarationInd
 
 priv struct SymbolRow { id: str, path: str, name: str, decl: Declaration }
 
-priv fn symbol_rows(rows: bsqlite.RowSet, info: PublicationInfo) -> Vec<SymbolRow> fails { bsqlite.Error } {
+priv fn symbol_rows(rows: bsqlite.RowSet) -> Vec<SymbolRow> fails { bsqlite.Error } {
     let out: Vec<SymbolRow> = []
     for i in 0..rows.len() {
         let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
-        let row = SymbolRow { id: text_cell(rows, i, 0)?, path: text_cell(rows, i, 1)?, name: text_cell(rows, i, 2)?, decl: move decl }
-        if !info.digests.contains(row.path) { fail .Corrupt }
-        out.push(move row)
+        out.push(SymbolRow { id: text_cell(rows, i, 0)?, path: text_cell(rows, i, 1)?, name: text_cell(rows, i, 2)?, decl: move decl })
     }
     move out
 }
@@ -203,7 +201,7 @@ priv fn result_page(opts: SearchOptions, info: PublicationInfo) -> Page {
 priv fn id_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
     let page = result_page(opts, info)
     let selected = db.query_params("SELECT id, path, name, declaration FROM graph_symbols WHERE kind = 'function' AND id = ? LIMIT 2", [sql_text(opts.target)])?
-    let rows = symbol_rows(selected, info)?
+    let rows = symbol_rows(selected)?
     if rows.is_empty() {
         for path in info.digests.keys_view() {
             let index = file_declarations(mut db, path)?
@@ -249,7 +247,7 @@ priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publicati
         // Ask the engine to order numeric JSON starts before applying the page.
         let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
         let selected = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
-        rows = symbol_rows(selected, info)?
+        rows = symbol_rows(selected)?
     }
     if rows.len() != std.num.min(available, opts.limit) || !in_order(rows) { fail .Corrupt }
     page.remaining = available - rows.len()
@@ -318,10 +316,10 @@ priv fn read_failure(e: bsqlite.Error) -> Page {
     Page { code: "INDEX_UNAVAILABLE" }
 }
 
-priv fn search_page(scope: IndexScope, opts: SearchOptions) -> Page needs { std.sys.Fs, Checkout } {
+// Repeat the whole read on a fresh handle, never a partial result.
+priv fn retry_busy(read: || -> Result<Page, bsqlite.Error>) -> Page {
     for _ in 0..4 {
-        let attempt = try { search_once(scope, opts)? }
-        match attempt {
+        match read() {
             .Ok(page) => return move page,
             .Err(e) => { if !(e is .Busy) { return read_failure(e) } },
         }
