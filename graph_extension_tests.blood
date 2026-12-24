@@ -515,7 +515,7 @@ test "extension coverage rejects malformed summaries" {
         }
         // Different counts, so a comparison with another field fails too.
         let gaps = Gaps { missing: 1, ambiguous: 2, excluded: 3, unsupported: 4, other_roles: 5 }
-        let even = Coverage { incoming: gaps.clone(), outgoing: gaps.clone(), shared: gaps.clone() }
+        let even = Coverage { incoming: gaps, outgoing: gaps, shared: gaps }
         replace_summary(mut db, std.json.encode(even))?
         assert std.json.encode(graph_coverage(mut db, "F")?) == std.json.encode(even)
         for field in ["\"missing\":1", "\"ambiguous\":2", "\"excluded\":3", "\"unsupported\":4", "\"other_roles\":5"] {
@@ -524,9 +524,9 @@ test "extension coverage rejects malformed summaries" {
             assert lowered != std.json.encode(gaps)
             let fewer = std.json.decode<Gaps>(lowered) ?? fail bsqlite.Error.Corrupt
             let incoming = even.clone()
-            incoming.incoming = fewer.clone()
+            incoming.incoming = fewer
             let outgoing = even.clone()
-            outgoing.outgoing = move fewer
+            outgoing.outgoing = fewer
             for item in [incoming, outgoing] {
                 replace_summary(mut db, std.json.encode(item))?
                 assert (try graph_coverage(mut db, "F")) is .Err(.Corrupt)
