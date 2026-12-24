@@ -1,0 +1,114 @@
+namespace vena
+
+priv fn batch_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("PRAGMA foreign_keys = ON")?
+    let _ = db.exec("CREATE TABLE parent(id TEXT PRIMARY KEY)")?
+    let _ = db.exec("CREATE TABLE child(id INTEGER, parent TEXT REFERENCES parent(id))")?
+}
+
+priv fn count_rows(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT count(*) FROM $table")?
+    let cell = rows.cell(0, 0) ?? fail .Corrupt
+    (cell.as_i64() ?? fail .Corrupt).to_u64()
+}
+
+priv fn int_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let value = rows.cell(i, col) ?? fail .Corrupt
+    value.as_i64() ?? fail .Corrupt
+}
+
+test "batch holds a row until it is flushed" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "parent", [sql_text("a")])?
+        assert db.query("SELECT id FROM parent")?.is_empty()
+        flush(mut db, mut batch)?
+        assert db.query("SELECT id FROM parent")?.len() == 1
+        flush(mut db, mut batch)?
+        assert db.query("SELECT id FROM parent")?.len() == 1
+    }
+}
+
+test "batch row limit stores everything at once" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "parent", [sql_text("p")])?
+        let waiting = BATCH_ROWS - 1
+        for i in 0..waiting {
+            add_row(mut db, mut batch, "child", [.Int(i.to_i64()), sql_text("p")])?
+        }
+        assert count_rows(mut db, "parent")? == 0 && count_rows(mut db, "child")? == 0
+        // The next child reaches BATCH_ROWS rows of width 2 and stores everything.
+        add_row(mut db, mut batch, "child", [.Int(waiting.to_i64()), sql_text("p")])?
+        assert count_rows(mut db, "parent")? == 1 && count_rows(mut db, "child")? == BATCH_ROWS
+        // One more child waits again.
+        add_row(mut db, mut batch, "child", [.Int(0), sql_text("p")])?
+        assert count_rows(mut db, "parent")? == 1 && count_rows(mut db, "child")? == BATCH_ROWS
+        flush(mut db, mut batch)?
+        assert count_rows(mut db, "child")? == BATCH_ROWS + 1
+    }
+}
+
+test "batch byte limit stores both and restarts the count" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        let big = std.text.join(Vec.filled(BATCH_BYTES - 1, "x"), "")
+        add_row(mut db, mut batch, "parent", [sql_text(big)])?
+        assert count_rows(mut db, "parent")? == 0
+        // One more byte reaches BATCH_BYTES and stores both parents.
+        add_row(mut db, mut batch, "parent", [sql_text("y")])?
+        assert count_rows(mut db, "parent")? == 2
+        // A third small parent waits: the byte count started again after the flush.
+        add_row(mut db, mut batch, "parent", [sql_text("z")])?
+        assert count_rows(mut db, "parent")? == 2
+        flush(mut db, mut batch)?
+        assert count_rows(mut db, "parent")? == 3
+    }
+}
+
+test "batch values come back unchanged and in order" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "parent", [sql_text("?")])?
+        add_row(mut db, mut batch, "parent", [sql_text("'")])?
+        add_row(mut db, mut batch, "parent", [sql_text("")])?
+        add_row(mut db, mut batch, "child", [.Int(7), sql_text("?")])?
+        add_row(mut db, mut batch, "child", [.Int(42), sql_text("'")])?
+        flush(mut db, mut batch)?
+        let ids = db.query("SELECT id FROM parent ORDER BY rowid")?
+        assert ids.len() == 3
+        assert text_cell(ids, 0, 0)? == "?"
+        assert text_cell(ids, 1, 0)? == "'"
+        assert text_cell(ids, 2, 0)? == ""
+        let rows = db.query("SELECT id, parent FROM child ORDER BY rowid")?
+        assert rows.len() == 2
+        assert int_cell(rows, 0, 0)? == 7
+        assert text_cell(rows, 0, 1)? == "?"
+        assert int_cell(rows, 1, 0)? == 42
+        assert text_cell(rows, 1, 1)? == "'"
+    }
+}
+
+test "batch child without parent fails with constraint" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "child", [.Int(1), sql_text("missing")])?
+        let result = try { flush(mut db, mut batch)? }
+        assert result is .Err(.Constraint)
+    }
+}
