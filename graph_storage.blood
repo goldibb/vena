@@ -95,11 +95,14 @@ priv fn reuse_facts(mut db: bsqlite.Database, path: str) -> FileFacts needs { st
     std.json.decode<FileFacts>(encoded) ?? fail .Corrupt
 }
 
+// Names declared at more than one position. A copy at the same position
+// belongs to the same symbol.
 priv fn duplicate_names(facts: FileFacts) -> Set<str> {
-    let seen: Set<str> = Set.new()
+    let positions: Map<str, u32> = Map.new()
     let duplicate: Set<str> = Set.new()
     for decl in facts.declarations {
-        if !seen.insert(decl.name.clone()) { duplicate.insert(decl.name.clone()) }
+        if (positions.lookup(decl.name) ?? decl.start) != decl.start { duplicate.insert(decl.name.clone()) }
+        positions.insert(decl.name.clone(), decl.start)
     }
     move duplicate
 }
@@ -127,10 +130,19 @@ priv fn add_symbols(mut db: bsqlite.Database, mut p: Preparation, mut symbols: S
         }
     }
     if !gap.is_empty() { symbols.uncertain_modules.insert(path.clone(), move gap) }
-    for decl in facts.declarations {
-        let id = declaration_key(path, facts, duplicate, decl)
+    p.declarations += facts.declarations.len()
+    let positions: Map<u32, u64> = Map.new()
+    for i in 0..facts.declarations.len() {
+        let decl = facts.declarations[i]
         let encoded = std.json.encode(decl)
         charge(mut p, encoded.len(), 1)
+        // Charge every copy, but two declarations cannot share a position.
+        if positions.lookup(decl.start) is .Some(first) {
+            if facts.declarations[first] != decl { fail .Corrupt }
+            continue
+        }
+        positions.insert(decl.start, i)
+        let id = declaration_key(path, facts, duplicate, decl)
         let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, ?, 'function', ?)", [sql_text(id), sql_text(path), sql_text(decl.name), sql_text(encoded)])?
         symbols.owners.insert("$path:${decl.start}", id.clone())
         let key = name_key(path, facts.pkg, decl.name)
@@ -207,21 +219,24 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
         let _ = db.exec("DELETE FROM graph_$table")?
     }
     let symbols = Symbols {}
-    let ext = Extension {}
+    let p = Preparation {}
+    let paths: Vec<str> = []
+    for path in state.files.keys_view() { paths.push(path.clone()) }
+    let files = directory(move paths)
     for path in state.files.keys_view() {
         let facts = state.files.get_view(path) ?? fail .Corrupt
         let digest = state.digests.lookup(path) ?? fail .Corrupt
         let encoded = std.json.encode(facts)
-        let _ = db.exec_params("INSERT INTO graph_seals VALUES (?, ?)", [sql_text(path), sql_text(fact_seal(path, encoded))])?
+        let id = files.refs.lookup(path) ?? fail .Corrupt
+        let _ = db.exec_params("INSERT INTO graph_seals VALUES (?, ?, ?)", [.Int(id.to_i64()), sql_text(path), sql_text(fact_seal(path, encoded))])?
         let _ = db.exec_params("INSERT INTO graph_files VALUES (?, ?, ?, ?)", [
             sql_text(path), sql_text(digest), sql_text(extraction_version(path)), sql_text(encoded)])?
-        let unique = fold_declarations(mut ext.p, facts)?
-        add_symbols(mut db, mut ext.p, mut symbols, path, unique)?
-        ext.coverage.insert(symbols.modules.lookup(path) ?? fail .Corrupt, Coverage {})
+        add_symbols(mut db, mut p, mut symbols, path, facts)?
     }
-    for owner in symbols.owners.keys_view() {
-        ext.coverage.insert(symbols.owners.lookup(owner) ?? fail .Corrupt, Coverage {})
-    }
+    let ids: Vec<str> = []
+    for path in symbols.modules.keys_view() { ids.push(symbols.modules.lookup(path) ?? fail .Corrupt) }
+    for owner in symbols.owners.keys_view() { ids.push(symbols.owners.lookup(owner) ?? fail .Corrupt) }
+    let ext = extension(p, directory(move ids), move files)
     for path in state.files.keys_view() {
         add_sites(mut db, mut ext, symbols, path, state.digests.lookup(path) ?? fail .Corrupt, state.files.get_view(path) ?? fail .Corrupt)?
     }

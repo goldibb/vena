@@ -23,7 +23,8 @@ on another Python. Vena itself gains no runtime dependency.
 
 Graph v2 with extractor12 rebuilds v1 in the staging transaction. The callers
 tables did not change, so `callers` and MCP still read a v1 cache before its
-first refresh. A refresh also rebuilds from source if an extension table,
+first refresh. Search and symbol read v2 only and answer INDEX_UNAVAILABLE
+until then. A refresh also rebuilds from source if an extension table,
 its uniqueness constraint or any of its rows is missing. The file seal
 rejects accidental changes to reused facts and keeps the live cache. Recover
 with `--full`. A seal is not a defense against hostile replacement.
@@ -32,16 +33,24 @@ belong to the outer reader. No live Context, Impact or transport changes are
 included.
 
 Equal raw declarations fold into one symbol, and equal raw sites into one
-site. Conflicting facts at one position abort the publication. Resolution is
-deterministic for each unique site and relation.
+site. Conflicting facts at one position abort the publication. No current
+extractor emits copies, and search refuses facts that repeat a declaration.
+Resolution is deterministic for each unique site and relation.
 
 ### Limits
 
 The publisher counts declarations, decisions and steps, plus the compact JSON
-size of every declaration, site and decision, including raw duplicates. It
-also counts the text held by derived stream rows, with its own 64 MiB limit.
+size of every declaration, site and decision, including raw duplicates. The
+limits are those of the [read contract](GRAPH_READ_CONTRACT.md) and no others.
 Storage envelopes and indexes are not counted. These are logical limits, not
 a measured memory ceiling.
+
+They also bound the streams. A bound decision has two rows and every other
+row takes a counted step, so an image has at most 1,000,000 rows. A row holds
+numbers and short labels. Only probe rows add text, and it repeats text
+already counted in their decisions. In practice the 64 MiB of facts comes
+first. One measured direct call took about 600 bytes with short paths and
+about 2,000 in a 260 byte directory, because decisions hold symbol IDs.
 
 Exceeding a limit never fails indexing. The publisher stores the counters and
 coverage with an empty stream table, and callers keep working. Opening a
@@ -51,8 +60,11 @@ are meant to map to PREPARATION_LIMIT and INDEX_UNAVAILABLE.
 ## Declarations
 
 Components are half-open UTF-8 ranges over the exact source buffer. The
-signature starts at extent and ends at signature_end. The executable starts
-at body and ends at body_end, with two zeros for prototypes.
+signature starts at extent and ends at signature_end. The code that runs
+starts at implementation and ends at body_end. For an arrow or a function
+expression, body starts earlier, at the whole initializer, which is the body
+span that search publishes. Otherwise both starts are equal. A prototype has
+zeros for body, implementation and body_end.
 
 Exposure is the language visibility.
 
@@ -88,7 +100,10 @@ overlap by the shared counts.
 
 ## Cursors
 
-Within one transaction open_stream seeks the first key by tag and endpoint.
+Within one transaction open_stream seeks the first row by tag and endpoint.
+A stored row refers to symbols by ref in graph_coverage and to files by ref in
+graph_seals. A ref is the rank of the name in byte order, so rows sort like
+their names. Readers get the names back with each row.
 
 | Tag | Endpoint | Peer |
 |---|---|---|
@@ -100,11 +115,13 @@ Within one transaction open_stream seeks the first key by tag and endpoint.
 Incoming and outgoing hold direct calls, and the reference tags other bound
 relations. Only unresolved uses have alternative and probe rows.
 
-Rows follow the global Blood tuple order, including numeric offsets. Each
-advance returns one complete row or EOF. The cursor is private to the
+Rows follow the global Blood tuple order, including numeric offsets. The site
+ID is not stored, because it is path, start, stop and role joined by colons.
+Each advance returns one complete row or EOF. The cursor is private to the
 transaction and only a logical advance counts as inspection. The unique index
-covers a SHA-256 digest of the canonical row. Readers check schema, counters,
-digest, canonical form and order on the rows they visit. They do not audit
+covers a SHA-256 digest of the canonical row and the names behind it, so an
+altered name cannot relabel a row. Readers check schema, counters, digest,
+canonical form and order on the rows they visit. They do not audit
 unrelated rows.
 
 ## Native records
@@ -113,11 +130,8 @@ Slot names in [records.blood](../records.blood) must match the enums in
 [graph_ranges.h](../native/graph_ranges.h), [go.c](../native/go.c) and
 [web.c](../native/web.c).
 
-## Integration
+## Search
 
-Search also derives Eq for Declaration, moves the graph_symbols schema into a
-constant and adds manifest, token and declaration key helpers. Keep those with
-the v2 format, extractor12, the extension hooks and the charge in add_symbols.
-Its synthetic Declaration in search_tests.blood needs signature_end 12 and
-exposure local for the function f fixture. The only storage.blood change
-accepts v1 in read_generation. Run both branches' regressions afterwards.
+Search validates every declaration it reads with coherent_decl, which the
+extractors share, and derives symbol IDs with the publisher's declaration_key.
+Its body span, order and refusals did not change with v2.

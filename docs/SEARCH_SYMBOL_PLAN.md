@@ -28,7 +28,7 @@ This slice adds no MCP tools, indexing mode, parser, dependency or graph travers
 | Source | Contract and consequence |
 |---|---|
 | [Scope](../scopes.blood) and [refresh](../storage.blood) | Canonical cwd selects the database under an external cache. Only scoped explicit and discovery indexes publish a graph. Manual databases and direct file scans cannot supply these results. |
-| [Graph storage](../graph_storage.blood) | Require one graph_meta row with format `vena-graph-v1`, resolver `syntax-v2` at integrated graph revision `86d990c` per the [read contract](GRAPH_READ_CONTRACT.md), matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format (`vena-graph-explicit-v1` or `vena-graph-discovery-v1`). graph_files holds relative path, digest, extractor and JSON facts. |
+| [Graph storage](../graph_storage.blood) | Require one graph_meta row with format `vena-graph-v2` ([graph extensions](GRAPH_EXTENSIONS.md)), resolver `syntax-v2` per the [read contract](GRAPH_READ_CONTRACT.md), matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format (`vena-graph-explicit-v1` or `vena-graph-discovery-v1`). graph_files holds relative path, digest, extractor and JSON facts. |
 | [Symbols](../graph_storage.blood) and [declarations](../graph.blood) | graph_symbols has primary key id, path, name, kind and JSON declaration. Exclude synthetic module rows with empty names and empty payloads before decoding. Use function rows directly. Joining edges would lose unreferenced declarations and multiply popular ones. |
 | [Go extraction](../main.blood), [web extraction](../web.blood) and [web scanner](../native/web.c) | Syntax evidence includes Go functions, TS/TSX top-level functions, signatures and supported variable declarators with arrow or function values. Visibility is the stored label (`go`, `local`, `export`). It does not establish accessibility. Read Go package and conditional flag from FileFacts. |
 | [Existing reader](../storage.blood) and [MCP](MCP.md) | Callers reads vena_snapshot.token and legacy tables. Its content token can recur on reversion. Graph publication hashes instance, generation, manifest and resolver into graph_meta.token. Use only this graph token for these two commands. Never accept a callers token as an alternative. |
@@ -138,7 +138,7 @@ change the storage format. Gemini Neon raised the cost as finding P2 on
   stored facts of every indexed file, one at a time, also with
   `--snapshot-only` and for misses. A found ID reads one file's facts. A
   missing ID reads all of them before reporting `TARGET_NOT_FOUND`.
-- **Why.** In `vena-graph-v1` the facts are the only independent evidence that
+- **Why.** In `vena-graph-v2` the facts are the only independent evidence that
   no row is missing and that the page boundaries are right. Checking only the
   files on the page would miss a lost row or a corrupt sort key elsewhere.
 - **Known cost.** Work grows with total facts size, not with the page. Facts

@@ -12,9 +12,16 @@ priv struct Coverage {
     partial: bool = true,
 }
 
+/// Coverage has one summary per symbol, in directory order.
 priv struct Extension {
-    p: Preparation = Preparation {}, rows: Vec<StreamRow> = [],
-    coverage: Map<str, Coverage> = Map.new(),
+    p: Preparation, rows: Vec<StreamRow> = [], symbols: Directory, files: Directory,
+    coverage: Vec<Coverage> = [],
+}
+
+priv fn extension(p: Preparation, move symbols: Directory, move files: Directory) -> Extension {
+    let coverage: Vec<Coverage> = []
+    for _ in 0..symbols.names.len() { coverage.push(Coverage {}) }
+    Extension { p, symbols: move symbols, files: move files, coverage: move coverage }
 }
 
 priv fn count_gap(mut gaps: Gaps, relation: str, outcome: str) {
@@ -25,12 +32,8 @@ priv fn count_gap(mut gaps: Gaps, relation: str, outcome: str) {
     else if outcome == "unsupported" { gaps.unsupported += 1 }
 }
 
-// Count every row, but hold none once the image is over a limit.
-priv fn stream_entry(mut ext: Extension, tag: str, endpoint: str, site: UseSite, e: Evidence, relation: str, peer: str) {
-    let row = StreamRow { tag: tag.clone(), endpoint: endpoint.clone(), path: e.path.clone(),
-        start: site.start, stop: site.stop, role: site.role.clone(), relation: relation.clone(),
-        site: e.id.clone(), peer: peer.clone() }
-    ext.p.derived += row_size(row)
+// Hold no rows once the image is over a limit. Counting goes on.
+priv fn push_row(mut ext: Extension, move row: StreamRow) {
     if within_limits(ext.p) { ext.rows.push(move row) } else { ext.rows.clear() }
 }
 
@@ -39,47 +42,59 @@ priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, e: 
     ext.p.steps += (d.probes.len() + d.alternatives.len()) * e.copies
     if !d.binding.is_empty() { ext.p.steps += e.copies }
     charge(mut ext.p, std.json.encode(d).len(), e.copies)
+    let owner = ext.symbols.refs.lookup(e.owner) ?? fail .Corrupt
+    let row = StreamRow { tag: "", endpoint: 0, key: "", file: ext.files.refs.lookup(e.path) ?? fail .Corrupt,
+        start: site.start, stop: site.stop, role: site.role.clone(), relation: relation.clone(), peer: owner }
     if relation != "call" || d.outcome != "bound" {
-        let owner = ext.coverage.remove(e.owner) ?? Coverage {}
-        count_gap(mut owner.outgoing, relation, d.outcome)
-        ext.coverage.insert(e.owner.clone(), move owner)
+        count_gap(mut ext.coverage[owner.to_u64() - 1].outgoing, relation, d.outcome)
     }
     if d.outcome == "bound" {
         let calls = relation == "call"
-        stream_entry(mut ext, if calls { "incoming" } else { "reference-in" }, d.target, site, e, relation, e.owner)
-        stream_entry(mut ext, if calls { "outgoing" } else { "reference-out" }, e.owner, site, e, relation, d.target)
-        if !calls { count_incoming(mut ext, e, d.target, relation, d) }
+        let target = ext.symbols.refs.lookup(d.target) ?? fail .Corrupt
+        if !calls { count_incoming(mut ext, owner, target, relation, d) }
+        let incoming = row.clone()
+        incoming.tag = if calls { "incoming" } else { "reference-in" }
+        incoming.endpoint = target
+        push_row(mut ext, move incoming)
+        row.tag = if calls { "outgoing" } else { "reference-out" }
+        row.endpoint = owner
+        row.peer = target
+        push_row(mut ext, move row)
         return
     }
-    let seen: Set<str> = Set.new()
+    let seen: Set<u32> = Set.new()
     for alt in d.alternatives {
         // Module alternatives are paths. Publish the module's symbol instead.
         let id = if d.reason == "module" { symbols.modules.lookup(alt) ?? fail .Corrupt } else { alt.clone() }
-        if !seen.insert(id.clone()) { continue }
-        stream_entry(mut ext, "alternative", id, site, e, relation, e.owner)
-        count_incoming(mut ext, e, id, relation, d)
+        let target = ext.symbols.refs.lookup(id) ?? fail .Corrupt
+        if !seen.insert(target) { continue }
+        count_incoming(mut ext, owner, target, relation, d)
+        let choice = row.clone()
+        choice.tag = "alternative"
+        choice.endpoint = target
+        push_row(mut ext, move choice)
     }
     for i in 0..d.probes.len() {
         let module = i >= d.module_start && i - d.module_start < d.module_count
-        let key = stream_key(if module { "module" } else { "value" }, d.probes[i])
-        stream_entry(mut ext, "probe", key, site, e, relation, e.owner)
+        let probe = row.clone()
+        probe.tag = "probe"
+        probe.key = stream_key(if module { "module" } else { "value" }, d.probes[i])
+        push_row(mut ext, move probe)
     }
 }
 
-priv fn count_incoming(mut ext: Extension, e: Evidence, target: str, relation: str, d: Decision) {
-    let item = ext.coverage.remove(target) ?? Coverage {}
-    count_gap(mut item.incoming, relation, d.outcome)
-    if target == e.owner { count_gap(mut item.shared, relation, d.outcome) }
-    ext.coverage.insert(target.clone(), move item)
+priv fn count_incoming(mut ext: Extension, owner: u32, target: u32, relation: str, d: Decision) {
+    let at = target.to_u64() - 1
+    count_gap(mut ext.coverage[at].incoming, relation, d.outcome)
+    if target == owner { count_gap(mut ext.coverage[at].shared, relation, d.outcome) }
 }
 
 priv fn write_extension(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
-    for id in ext.coverage.keys_view() {
-        let item = ext.coverage.get_view(id) ?? fail .Corrupt
-        let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?)", [sql_text(id), sql_text(std.json.encode(item))])?
+    for i in 0..ext.coverage.len() {
+        let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?, ?)", [.Int(i.to_i64() + 1), sql_text(ext.symbols.names[i]), sql_text(std.json.encode(ext.coverage[i]))])?
     }
     if !within_limits(ext.p) { ext.rows.clear() }
-    publish_streams(mut db, mut ext.rows, ext.p)?
+    publish_streams(mut db, mut ext)?
 }
 
 priv fn graph_coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -121,24 +136,4 @@ priv fn site_counts(facts: FileFacts) -> Map<str, u64> fails { bsqlite.Error } {
         counts.insert(move key, n+1)
     }
     move counts
-}
-
-// Equal copies fold into one symbol, and two different declarations cannot
-// share a name position. Charge the copies here and the rest when stored.
-priv fn fold_declarations(mut p: Preparation, facts: FileFacts) -> FileFacts fails { bsqlite.Error } {
-    p.declarations += facts.declarations.len()
-    let folded = facts.clone()
-    folded.declarations = []
-    let first: Map<str, u64> = Map.new()
-    for i in 0..facts.declarations.len() {
-        let key = "${facts.declarations[i].start}"
-        if first.lookup(key) is .Some(j) {
-            if facts.declarations[i] != facts.declarations[j] { fail .Corrupt }
-            charge(mut p, std.json.encode(facts.declarations[i]).len(), 1)
-            continue
-        }
-        first.insert(move key, i)
-        folded.declarations.push(facts.declarations[i].clone())
-    }
-    move folded
 }

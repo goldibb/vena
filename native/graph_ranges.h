@@ -62,11 +62,11 @@ static bool is_declaration(TSNode node, const char *type) {
            !strcmp(type, "method_definition") || !strcmp(type, "internal_module") || !strcmp(type, "module");
 }
 
-// Whole templates are opaque, including interpolations.
+// Whole templates are opaque, including interpolations. Other multiline tokens
+// have no children, or keep their line breaks in a child without any.
 static bool is_opaque(TSNode node, const char *type) {
     return !ts_node_child_count(node) || !strcmp(type, "template_string") ||
-           !strcmp(type, "template_literal_type") || !strcmp(type, "raw_string_literal") ||
-           !strcmp(type, "string") || !strcmp(type, "comment") || !strcmp(type, "jsx_text");
+           !strcmp(type, "template_literal_type");
 }
 
 static void narrow(struct Line *line, uint32_t start, uint32_t end) {

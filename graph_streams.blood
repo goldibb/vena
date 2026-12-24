@@ -1,20 +1,32 @@
 namespace vena
 
-// Field order is the publication order. Peer is the other end of the relation:
-// the source in incoming rows, the target in outgoing rows, and the owner of
-// the site in alternative and probe rows. Keep evidence outside the key.
+// Field order is the publication order. Symbols and files appear by their rank
+// in graph_coverage and graph_seals, so rows sort like the names behind them
+// and do not grow with long paths. Endpoint is zero in probe rows, which have a
+// key instead. Peer is the other end of the relation: the source in incoming
+// rows, the target in outgoing rows, and the owner of the site in alternative
+// and probe rows. The site ID follows from path, start, stop and role.
 @derive(std.Json, std.Eq, std.Ord)
 priv struct StreamRow {
-    tag: str, endpoint: str, path: str, start: u32, stop: u32, role: str,
-    relation: str, site: str, peer: str,
+    tag: str, endpoint: u32, key: str, file: u32, start: u32, stop: u32, role: str,
+    relation: str, peer: u32,
 }
 
-// Bytes and largest measure encoded raw facts. Derived measures the text held
-// by stream rows, which bounds the publisher and the number of entries.
+/// Names in byte order. A reference is the rank of its name, from one.
+priv struct Directory { names: Vec<str> = [], refs: Map<str, u32> = Map.new() }
+
+priv fn directory(move names: Vec<str>) -> Directory {
+    names.sort()
+    let refs: Map<str, u32> = Map.new()
+    for i in 0..names.len() { refs.insert(names[i].clone(), (i + 1).to_u32()) }
+    Directory { names: move names, refs: move refs }
+}
+
+// Bytes and largest measure encoded raw facts.
 @derive(Copy, std.Json)
 priv struct Preparation {
     declarations: u64 = 0, decisions: u64 = 0, steps: u64 = 0,
-    largest: u64 = 0, bytes: u64 = 0, derived: u64 = 0, entries: u64 = 0,
+    largest: u64 = 0, bytes: u64 = 0, entries: u64 = 0,
 }
 
 priv const MAX_FACT: u64 = 1048576
@@ -22,7 +34,7 @@ priv const MAX_IMAGE: u64 = 67108864
 
 priv fn within_limits(p: Preparation) -> bool {
     p.declarations <= 100000 && p.decisions <= 250000 && p.steps <= 500000 &&
-        p.largest <= MAX_FACT && p.bytes <= MAX_IMAGE && p.derived <= MAX_IMAGE
+        p.largest <= MAX_FACT && p.bytes <= MAX_IMAGE
 }
 
 priv fn charge(mut p: Preparation, size: u64, copies: u64) {
@@ -30,8 +42,8 @@ priv fn charge(mut p: Preparation, size: u64, copies: u64) {
     if size > p.largest { p.largest = size }
 }
 
-priv const STREAM_COVERAGE: str = "CREATE TABLE graph_coverage(endpoint TEXT PRIMARY KEY, summary TEXT NOT NULL)"
-priv const STREAM_SEALS: str = "CREATE TABLE graph_seals(path TEXT PRIMARY KEY, digest TEXT NOT NULL)"
+priv const STREAM_COVERAGE: str = "CREATE TABLE graph_coverage(ref INTEGER PRIMARY KEY, endpoint TEXT NOT NULL UNIQUE, summary TEXT NOT NULL)"
+priv const STREAM_SEALS: str = "CREATE TABLE graph_seals(ref INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, digest TEXT NOT NULL)"
 priv const STREAM_TABLE: str = "CREATE TABLE graph_streams(seq INTEGER PRIMARY KEY, digest TEXT NOT NULL, entry TEXT NOT NULL)"
 priv const STREAM_INDEX: str = "CREATE UNIQUE INDEX graph_stream_unique ON graph_streams(digest)"
 priv const STREAM_LIMITS: str = "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL)"
@@ -55,34 +67,42 @@ priv fn stream_key(tag: str, endpoint: str) -> str {
     std.json.encode(parts)
 }
 
-// The unique index covers this digest, not a second copy of every row.
-priv fn entry_digest(encoded: str) -> str {
-    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(encoded)))
+/// A stored row with the names its references stand for.
+priv struct StreamEntry { row: StreamRow, endpoint: str, path: str, peer: str }
+
+// The unique index covers this digest, not a second copy of every row. It
+// includes the names, so an altered directory cannot relabel a row.
+priv fn entry_digest(encoded: str, entry: StreamEntry) -> str {
+    let parts: Vec<str> = [encoded.clone(), entry.endpoint.clone(), entry.path.clone(), entry.peer.clone()]
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
 }
 
-priv fn publish_streams(mut db: bsqlite.Database, mut rows: Vec<StreamRow>, p: Preparation) needs { std.sys.Fs } fails { bsqlite.Error } {
-    rows.sort()
-    let seq: i64 = 0
-    for i in 0..rows.len() {
-        let row = rows[i]
-        if i+1 < rows.len() && row == rows[i+1] { continue }
-        seq += 1
-        let encoded = std.json.encode(row)
-        let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?, ?)", [.Int(seq), sql_text(entry_digest(encoded)), sql_text(encoded)])?
+priv fn named_entry(row: StreamRow, symbols: Directory, files: Directory) -> StreamEntry {
+    let endpoint = if row.endpoint == 0 { "" } else { symbols.names[row.endpoint.to_u64() - 1].clone() }
+    StreamEntry { row: row.clone(), endpoint: move endpoint, path: files.names[row.file.to_u64() - 1].clone(),
+        peer: symbols.names[row.peer.to_u64() - 1].clone() }
+}
+
+priv fn insert_entry(mut db: bsqlite.Database, seq: u64, entry: StreamEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let encoded = std.json.encode(entry.row)
+    let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?, ?)", [.Int(seq.to_i64()), sql_text(entry_digest(encoded, entry)), sql_text(encoded)])?
+}
+
+priv fn publish_streams(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
+    ext.rows.sort()
+    let counts = ext.p
+    counts.entries = 0
+    for i in 0..ext.rows.len() {
+        if i+1 < ext.rows.len() && ext.rows[i] == ext.rows[i+1] { continue }
+        counts.entries += 1
+        insert_entry(mut db, counts.entries, named_entry(ext.rows[i], ext.symbols, ext.files))?
     }
-    let counts = p
-    counts.entries = seq.to_u64()
     let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?)", [sql_text(std.json.encode(counts))])?
 }
 
-// Text payload of a row, without paying for a second encoding.
-priv fn row_size(row: StreamRow) -> u64 {
-    row.tag.len() + row.endpoint.len() + row.path.len() + row.role.len() +
-        row.relation.len() + row.site.len() + row.peer.len()
-}
-
+// Endpoint and key select the stream, and exactly one of them is set.
 priv struct StreamCursor {
-    tag: str, endpoint: str, next: u64, last: u64, previous: Option<StreamRow> = .None,
+    tag: str, endpoint: u32, key: str, next: u64, last: u64, previous: Option<StreamRow> = .None,
 }
 
 // Counters over a limit are a valid record of an image without streams.
@@ -93,8 +113,10 @@ priv fn stored_preparation(mut db: bsqlite.Database) -> Preparation needs { std.
     let encoded = text_cell(counts, 0, 1)?
     if encoded.len() > 512 { fail .Corrupt }
     let p = std.json.decode<Preparation>(encoded) ?? fail .Corrupt
-    // Every row holds at least one byte, so a larger count is damage.
-    if std.json.encode(p) != encoded || p.entries > MAX_IMAGE { fail .Corrupt }
+    if std.json.encode(p) != encoded { fail .Corrupt }
+    // A bound decision has two rows. Every other row takes a counted step.
+    let possible = if within_limits(p) { 2 * p.decisions + p.steps } else { 0 }
+    if p.entries > possible { fail .Corrupt }
     move p
 }
 
@@ -129,46 +151,70 @@ priv fn valid_tag(tag: str) -> bool {
         tag == "alternative" || tag == "probe"
 }
 
-priv fn stream_at(mut db: bsqlite.Database, seq: u64) -> StreamRow needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn text_by_ref(mut db: bsqlite.Database, sql: str, id: u32) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params(sql, [.Int(id.to_i64())])?
+    if rows.len() != 1 { fail .Corrupt }
+    text_cell(rows, 0, 0)?
+}
+
+priv fn stream_at(mut db: bsqlite.Database, seq: u64) -> StreamEntry needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT entry, digest FROM graph_streams WHERE seq = ?", [.Int(seq.to_i64())])?
     let encoded = text_cell(rows, 0, 0)?
     if encoded.len() > MAX_IMAGE { fail .ResourceLimit }
-    if text_cell(rows, 0, 1)? != entry_digest(encoded) { fail .Corrupt }
     let row = std.json.decode<StreamRow>(encoded) ?? fail .Corrupt
     if row.start >= row.stop || std.json.encode(row) != encoded || !valid_tag(row.tag) { fail .Corrupt }
-    if row.endpoint.is_empty() || row.path.is_empty() || row.role.is_empty() || row.relation.is_empty() ||
-        row.site.is_empty() || row.peer.is_empty() { fail .Corrupt }
-    move row
+    let probe = row.tag == "probe"
+    if row.role.is_empty() || row.relation.is_empty() || probe != (row.endpoint == 0) || probe == row.key.is_empty() { fail .Corrupt }
+    let symbol = "SELECT endpoint FROM graph_coverage WHERE ref = ?"
+    let endpoint = if row.endpoint == 0 { "" } else { text_by_ref(mut db, symbol, row.endpoint)? }
+    let path = text_by_ref(mut db, "SELECT path FROM graph_seals WHERE ref = ?", row.file)?
+    let peer = text_by_ref(mut db, symbol, row.peer)?
+    let entry = StreamEntry { row: move row, endpoint: move endpoint, path: move path, peer: move peer }
+    if text_cell(rows, 0, 1)? != entry_digest(encoded, entry) { fail .Corrupt }
+    move entry
+}
+
+priv fn before_stream(row: StreamRow, cursor: StreamCursor) -> bool {
+    if row.tag != cursor.tag { return row.tag < cursor.tag }
+    if row.endpoint != cursor.endpoint { return row.endpoint < cursor.endpoint }
+    row.key < cursor.key
 }
 
 // Internal cursors belong to one pinned transaction. Binary search over
-// dense integer primary keys takes at most 20 point reads. No OFFSET,
-// secondary planner choice, or missing directory entry can hide a stream.
+// dense integer primary keys takes at most 20 steps of a few point reads. No
+// OFFSET, secondary planner choice, or missing directory entry can hide a
+// stream. The endpoint is a stream key for probes and a symbol ID otherwise.
 priv fn open_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> StreamCursor needs { std.sys.Fs } fails { bsqlite.Error } {
     if endpoint.is_empty() || !valid_tag(tag) { fail .Corrupt }
     let p = preparation(mut db)?
-    let lo: u64 = 1
-    let hi = p.entries + 1
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let row = stream_at(mut db, mid)?
-        if row.tag < tag || (row.tag == tag && row.endpoint < endpoint) { lo = mid + 1 } else { hi = mid }
+    let cursor = StreamCursor { tag: tag.clone(), endpoint: 0, key: "", next: 1, last: p.entries }
+    if tag == "probe" { cursor.key = endpoint.clone() } else {
+        let known = db.query_params("SELECT ref FROM graph_coverage WHERE endpoint = ?", [sql_text(endpoint)])?
+        let id = (known.cell(0, 0) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
+        if id < 1 || id > 4294967295 { fail .Corrupt }
+        cursor.endpoint = id.to_u32()
     }
-    StreamCursor { tag: tag.clone(), endpoint: endpoint.clone(), next: lo, last: p.entries }
+    let hi = p.entries + 1
+    while cursor.next < hi {
+        let mid = (cursor.next + hi) / 2
+        let entry = stream_at(mut db, mid)?
+        if before_stream(entry.row, cursor) { cursor.next = mid + 1 } else { hi = mid }
+    }
+    move cursor
 }
 
-priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Option<StreamRow> needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Option<StreamEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
     if cursor.next > cursor.last { return .None }
-    let row = stream_at(mut db, cursor.next)?
-    if row.tag < cursor.tag || (row.tag == cursor.tag && row.endpoint < cursor.endpoint) { fail .Corrupt }
-    if row.tag != cursor.tag || row.endpoint != cursor.endpoint {
+    let entry = stream_at(mut db, cursor.next)?
+    if before_stream(entry.row, cursor) { fail .Corrupt }
+    if entry.row.tag != cursor.tag || entry.row.endpoint != cursor.endpoint || entry.row.key != cursor.key {
         cursor.next = cursor.last + 1
         return .None
     }
     if cursor.previous is .Some(prev) {
-        if row <= prev { fail .Corrupt }
+        if entry.row <= prev { fail .Corrupt }
     }
-    cursor.previous = .Some(row.clone())
+    cursor.previous = .Some(entry.row.clone())
     cursor.next += 1
-    .Some(move row)
+    .Some(move entry)
 }

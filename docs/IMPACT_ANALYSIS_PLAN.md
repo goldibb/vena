@@ -28,7 +28,7 @@ exposure and coverage. These are expected results for a future reader.
 ## Shared read and evidence prerequisites
 
 Follow the [graph read contract](GRAPH_READ_CONTRACT.md). The integrated
-[publisher](../graph_storage.blood) stores `vena-graph-v1` with `syntax-v2`,
+[publisher](../graph_storage.blood) stores `vena-graph-v2` with `syntax-v2`,
 file facts, symbols, sites, decisions, lookup probes and bound edges.
 It replaces rows on publication. A token cannot retrieve a previous image.
 The [callers tool](../mcp.blood) retains its own token and limits.

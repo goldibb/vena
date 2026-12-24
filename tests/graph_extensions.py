@@ -15,7 +15,7 @@ from pathlib import Path
 binary = Path(sys.argv[1]).resolve()
 repository = Path(__file__).resolve().parent.parent
 GAPS = ("missing", "ambiguous", "excluded", "unsupported", "other_roles")
-ORDER = ("tag", "endpoint", "path", "start", "stop", "role", "relation", "site", "peer")
+ORDER = ("tag", "endpoint", "key", "path", "start", "stop", "role", "relation", "site", "peer")
 
 
 def connect(folder):
@@ -26,6 +26,17 @@ def image(folder):
     with connect(folder) as db:
         return {name: sorted(db.execute("SELECT * FROM graph_" + name))
                 for name in ("streams", "preparation", "coverage", "seals", "symbols", "files")}
+
+
+def streams(result):
+    """Replace the references in every stream row by the names they stand for."""
+    symbols = {ref: endpoint for ref, endpoint, _ in result["coverage"]} | {0: ""}
+    files = {ref: path for ref, path, _ in result["seals"]}
+    rows = [json.loads(row[-1]) for row in result["streams"]]
+    for row in rows:
+        row.update(endpoint=symbols[row["endpoint"]], peer=symbols[row["peer"]], path=files[row["file"]])
+        row["site"] = "{path}:{start}:{stop}:{role}".format(**row)
+    return rows
 
 
 class GraphCase(unittest.TestCase):
@@ -97,7 +108,9 @@ class RebuildTest(GraphCase):
         arrow, caller, default = files["web.ts"]["declarations"]
         self.assertEqual((arrow["extent"], arrow["signature_end"], arrow["body"], arrow["implementation"], arrow["body_end"]), (13, 31, 17, 32, 37))
         self.assertEqual((caller["exposure"], default["exposure"]), ("local", "default"))
-        rows = [json.loads(row[-1]) for row in result["streams"]]
+        rows = streams(result)
+        with connect(self.cache) as db:
+            self.assertLessEqual({r["site"] for r in rows}, {key for key, in db.execute("SELECT id FROM graph_sites")})
         tuples = [tuple(row[k] for k in ORDER) for row in rows]
         self.assertEqual(tuples, sorted(set(tuples)))
         self.assertEqual([r["path"] for r in rows if r["tag"] == "incoming" and r["endpoint"] == names["f"]],
@@ -110,7 +123,7 @@ class RebuildTest(GraphCase):
     def test_unchanged_and_edited_input(self):
         self.assertEqual(self.check(0), self.result)
         self.write("web.ts", "export function other() {}")
-        rows = [json.loads(row[-1]) for row in self.check(1)["streams"]]
+        rows = streams(self.check(1))
         self.assertNotIn("incoming", [row["tag"] for row in rows])
         self.assertIn("probe", [row["tag"] for row in rows])
 
@@ -130,10 +143,28 @@ class RebuildTest(GraphCase):
     def test_v1_cache_answers_before_and_after_migration(self):
         before = self.run_vena("callers", "f", "--cache", self.cache)
         self.assertIn("web.ts:3", before)
+        search = ("search", "f", "--cache", self.cache, "--json")
+        found = json.loads(self.run_vena(*search))["results"]
+        self.assertEqual([(hit["path"], hit["bodySpan"]) for hit in found], [("web.ts", [17, 37])])
+        added = ("signature_end", "implementation", "exposure")
+        with connect(self.cache) as db:
+            for path, raw in db.execute("SELECT path, facts FROM graph_files").fetchall():
+                facts = json.loads(raw)
+                facts["declarations"] = [{k: v for k, v in d.items() if k not in added} for d in facts["declarations"]]
+                facts["sites"] = [{k: v for k, v in s.items() if not k.startswith("line_")} for s in facts["sites"]]
+                db.execute("UPDATE graph_files SET facts=? WHERE path=?", (json.dumps(facts, separators=(",", ":")), path))
         self.damage("UPDATE graph_meta SET format='vena-graph-v1'",
+                    "UPDATE graph_files SET extractor=replace(extractor, 'extractor12', 'extractor11')",
+                    "UPDATE graph_symbols SET declaration=json_remove(declaration, '$.signature_end', '$.implementation', '$.exposure')"
+                    " WHERE kind='function'",
                     *("DROP TABLE graph_" + t for t in ("streams", "preparation", "coverage", "seals")))
         self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache), before)
+        # Search needs the facts of its own format and never repairs a cache.
+        for mode in ("--strict", "--snapshot-only"):
+            answer = json.loads(self.run_vena(*search, mode, status=4))
+            self.assertEqual((answer["error"], answer["results"]), ({"code": "INDEX_UNAVAILABLE"}, []))
         self.assertEqual(self.check(3), self.result)
+        self.assertEqual(json.loads(self.run_vena(*search))["results"], found)
 
     def test_changed_facts_stop_the_refresh(self):
         with connect(self.cache) as db:
@@ -190,7 +221,7 @@ class CoverageTest(GraphCase):
             ("go/y.go", "d"): ((0, 1, 0, 0, 0), none, none),
         }
         self.assertEqual(set(self.ids), set(expected))
-        summaries = dict(self.result["coverage"])
+        summaries = {endpoint: summary for _, endpoint, summary in self.result["coverage"]}
         self.assertEqual(len(summaries), len(self.result["symbols"]))
         for symbol, keys in self.ids.items():
             for key in keys:
@@ -201,9 +232,8 @@ class CoverageTest(GraphCase):
 
     def test_stream_rows(self):
         def rows(tag, endpoint):
-            found = [json.loads(row[-1]) for row in self.result["streams"]]
-            return [(r["path"], r["relation"], r["start"], r["peer"]) for r in found
-                    if r["tag"] == tag and r["endpoint"] == endpoint]
+            return [(r["path"], r["relation"], r["start"], r["peer"]) for r in streams(self.result)
+                    if r["tag"] == tag and r["key" if tag == "probe" else "endpoint"] == endpoint]
 
         source = (self.root / "use.ts").read_text()
         key = lambda path, name="": self.ids[path, name][0]
@@ -246,28 +276,36 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.lines("type.ts"), [("g", None)])
 
     def test_module_lines(self):
-        safe = ("f();\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n")
+        safe = ("f();\n", "f(); // c\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n")
         shared = ("const x = f(), sib = () => 1;\n", "export const sib = () => 1, x = f();\n", "const big = () => {\n  return 2;\n}, y = f();\n",
                   "namespace N { f(); function inner() {} }\n", "if (true) { f(); function inner() {} }\n",
-                  "f(); class C {}\n", "{ class C {} f(); }\n", "f(); 1;\n")
+                  "f(); class C {}\n", "{ class C {} f(); }\n", "f(); 1;\n",
+                  "const z = f(`${\nf()}`);\n", "const x = f(), sib = () => {\n return 1;\n};\n",
+                  "const o = { m() { return 1 }, x: f() };\n", "namespace N { function h(): void; f(); }\n",
+                  "{ namespace N {} f(); }\n", "{ module M {} f(); }\n")
         for i, text in enumerate(safe + shared):
             self.write(f"m{i}.ts", text)
         self.refresh()
         for i, text in enumerate(safe + shared):
             with self.subTest(text):
-                published = dict(self.lines(f"m{i}.ts"))
-                self.assertEqual(published["f"], text if text in safe else None)
+                published = {line for name, line in self.lines(f"m{i}.ts") if name == "f"}
+                self.assertEqual(published, {text if text in safe else None})
 
     def test_exposure(self):
         self.write("clause.ts", "function listed() {}\nexport function direct() {}\nexport { listed };\n")
         self.write("default.tsx", "const App = () => 1;\nexport default App;\n")
         self.write("assign.ts", "function f() {}\nexport = f;\n")
+        self.write("alias.ts", "function f() { return 1; }\nfunction g() {}\nnamespace f { export const x = 2; }\n"
+                   "export import h = f;\n")
+        self.write("import.ts", "function f() {}\nimport h = N.x;\n")
         self.write("inline.ts", "function f() {}\nexport default function d() {}\n")
         self.write("other.ts", 'function f() {}\nexport { x } from "./clause";\nexport * from "./clause";\nexport {};\n')
         self.refresh()
         self.assertEqual(self.exposures("clause.ts"), {"listed": "unknown", "direct": "export"})
         self.assertEqual(self.exposures("default.tsx"), {"App": "unknown"})
         self.assertEqual(self.exposures("assign.ts"), {"f": "unknown"})
+        self.assertEqual(self.exposures("alias.ts"), {"f": "unknown", "g": "unknown"})
+        self.assertEqual(self.exposures("import.ts"), {"f": "local"})
         self.assertEqual(self.exposures("inline.ts"), {"f": "local", "d": "default"})
         self.assertEqual(self.exposures("other.ts"), {"f": "local"})
 
@@ -296,6 +334,22 @@ class LimitTest(GraphCase):
         self.assertEqual(self.check(0), result)
         self.write("a.go", "package p\nfunc small() {}\nfunc user() { small() }\n")
         self.assertEqual(len(self.check(1)["streams"]), 2)
+
+    def test_long_paths_keep_their_streams(self):
+        # Every symbol ID holds its hex path twice, so rows that repeat IDs
+        # would need over 64 MiB of text for an image well inside the limits.
+        folder = "/".join(letter * 200 for letter in "abcd")
+        (self.root / folder).mkdir(parents=True)
+        calls = 4500
+        self.write(f"{folder}/a.ts", "function f() {}\nfunction g() {\n" + "f();\n" * calls + "}\n")
+        self.refresh()
+        result = image(self.cache)
+        counts = json.loads(result["preparation"][0][1])
+        self.assertEqual((counts["decisions"], counts["entries"]), (calls, 2 * calls))
+        self.assertLess(counts["bytes"], 33554432)
+        self.assertEqual(len(result["streams"]), 2 * calls)
+        # A row does not grow with the path or the symbol names.
+        self.assertLess(max(len(row[-1]) for row in result["streams"]), 256)
 
 
 class UppercaseTest(unittest.TestCase):
