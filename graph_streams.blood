@@ -87,19 +87,19 @@ priv fn named_entry(row: StreamRow, symbols: Directory, files: Directory) -> Str
         peer: symbols.names[row.peer.to_u64() - 1].clone() }
 }
 
-priv fn insert_entry(mut db: bsqlite.Database, seq: u64, entry: StreamEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn insert_entry(mut db: bsqlite.Database, mut batch: Batch, seq: u64, entry: StreamEntry) needs { std.sys.Fs } fails { bsqlite.Error } {
     let encoded = std.json.encode(entry.row)
-    let _ = db.exec_params("INSERT INTO graph_streams VALUES (?, ?, ?)", [.Int(seq.to_i64()), sql_text(entry_digest(seq, encoded, entry)), sql_text(encoded)])?
+    add_row(mut db, mut batch, "graph_streams", [.Int(seq.to_i64()), sql_text(entry_digest(seq, encoded, entry)), sql_text(encoded)])?
 }
 
-priv fn publish_streams(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn publish_streams(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
     ext.rows.sort()
     let counts = ext.p
     counts.entries = 0
     for i in 0..ext.rows.len() {
         if i+1 < ext.rows.len() && ext.rows[i] == ext.rows[i+1] { continue }
         counts.entries += 1
-        insert_entry(mut db, counts.entries, named_entry(ext.rows[i], ext.symbols, ext.files))?
+        insert_entry(mut db, mut batch, counts.entries, named_entry(ext.rows[i], ext.symbols, ext.files))?
     }
     let encoded = std.json.encode(counts)
     let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?, ?)", [sql_text(encoded), sql_text(counters_digest(encoded))])?

@@ -82,6 +82,7 @@ test "extension over a limit publishes coverage but no streams" {
         for excess in 0..2 {
             let db = bsqlite.Database.open_memory_rw()?
             defer bsqlite.Database.close(move db)
+            let batch = Batch {}
             graph_schema(mut db)?
             sample_seal(mut db)?
             let ext = sample_extension(Preparation {})
@@ -95,7 +96,8 @@ test "extension over a limit publishes coverage but no streams" {
                 // A later fact can cross the limit while rows are still held.
                 ext.rows.push(sample_row("incoming", 6, 9))
             }
-            write_extension(mut db, mut ext)?
+            write_extension(mut db, mut batch, mut ext)?
+            flush(mut db, mut batch)?
             let opened = try { open_stream(mut db, "incoming", "F")? }
             if excess == 0 {
                 assert opened is .Ok(_)
@@ -118,6 +120,7 @@ test "extension folds equal declarations and rejects conflicting ones" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
+        let batch = Batch {}
         graph_schema(mut db)?
         let decl = Declaration { name: "f", visibility: "local", exposure: "local", line: 1, start: 9, stop: 10,
             extent: 0, end: 15, signature_end: 12, implementation: 13, body: 13, body_end: 15 }
@@ -130,14 +133,15 @@ test "extension folds equal declarations and rejects conflicting ones" {
         let facts = FileFacts { declarations: [decl.clone(), decl.clone(), move other] }
         // A copy is no second position, so the symbol ID stays unqualified.
         assert duplicate_names(facts).is_empty()
-        add_symbols(mut db, mut p, mut symbols, "a.ts", facts)?
+        add_symbols(mut db, mut batch, mut p, mut symbols, "a.ts", facts)?
+        flush(mut db, mut batch)?
         assert row_count(mut db, "symbols")? == 3 && symbols.owners.len() == 2
         assert symbols.owners.lookup("a.ts:9") == .Some(symbol_key("a.ts", facts, "f"))
         assert (symbols.names.get_view(name_key("a.ts", "", "f")) ?? fail bsqlite.Error.Corrupt).len() == 1
         assert p.declarations == 3 && p.bytes == 3 * size + 1 && p.largest == size + 1
         let conflict = decl.clone()
         conflict.end = 16
-        assert (try add_symbols(mut db, mut p, mut symbols, "b.ts", FileFacts { declarations: [move decl, move conflict] })) is .Err(.Corrupt)
+        assert (try add_symbols(mut db, mut batch, mut p, mut symbols, "b.ts", FileFacts { declarations: [move decl, move conflict] })) is .Err(.Corrupt)
     }
 }
 
@@ -154,6 +158,7 @@ test "extension folds raw duplicates before coverage but charges every decision"
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
+        let batch = Batch {}
         graph_schema(mut db)?
         let symbols = Symbols {}
         symbols.modules.insert("a", "E")
@@ -161,9 +166,10 @@ test "extension folds raw duplicates before coverage but charges every decision"
         let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
         let facts = FileFacts { sites: [site.clone(), site.clone()] }
         let ext = sample_extension(Preparation {})
-        add_sites(mut db, mut ext, symbols, "a", "hash", facts)?
+        add_sites(mut db, mut batch, mut ext, symbols, "a", "hash", facts)?
         assert ext.p.decisions == 2 && ext.p.steps == 2 && ext.rows.len() == 1
-        write_extension(mut db, mut ext)?
+        write_extension(mut db, mut batch, mut ext)?
+        flush(mut db, mut batch)?
         assert graph_coverage(mut db, "E")?.outgoing.missing == 1
         assert preparation(mut db)?.entries == 1
         let conflict = site.clone()
@@ -271,18 +277,22 @@ priv fn sample_seal(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqli
 
 /// Publish through the sorting writer, with counters that allow the rows.
 priv fn publish_rows(mut db: bsqlite.Database, move rows: Vec<StreamRow>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let batch = Batch {}
     extension_schema(mut db)?
     let ext = sample_extension(Preparation { decisions: rows.len() })
     ext.rows = move rows
     sample_seal(mut db)?
-    write_extension(mut db, mut ext)?
+    write_extension(mut db, mut batch, mut ext)?
+    flush(mut db, mut batch)?
 }
 
 // Write rows in the given order, with digests, past the sorting publisher.
 priv fn raw_streams(mut db: bsqlite.Database, rows: Vec<StreamRow>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let batch = Batch {}
     publish_rows(mut db, [])?
     let ext = sample_extension(Preparation { decisions: rows.len() })
-    for i in 0..rows.len() { insert_entry(mut db, i + 1, named_entry(rows[i], ext.symbols, ext.files))? }
+    for i in 0..rows.len() { insert_entry(mut db, mut batch, i + 1, named_entry(rows[i], ext.symbols, ext.files))? }
+    flush(mut db, mut batch)?
     ext.p.entries = rows.len()
     replace_counters(mut db, std.json.encode(ext.p))?
 }
@@ -483,10 +493,12 @@ test "extension counters keep the largest fact" {
 priv fn write_empty_image(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
+    let batch = Batch {}
     graph_schema(mut db)?
     let ext = sample_extension(Preparation {})
     ext.coverage.clear()
-    write_extension(mut db, mut ext)?
+    write_extension(mut db, mut batch, mut ext)?
+    flush(mut db, mut batch)?
 }
 
 test "extension read errors do not pass for lost rows" {
@@ -564,6 +576,7 @@ test "extension charges every raw copy and folds duplicate imports" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
+        let batch = Batch {}
         graph_schema(mut db)?
         let symbols = Symbols {}
         let files = directory(["b.ts", "a.ts"])
@@ -572,7 +585,8 @@ test "extension charges every raw copy and folds duplicate imports" {
         symbols.names.insert(name_key("b.ts", "", "f"), [Target { id: "F", exported: true, executable: true, conditional: false }])
         let site = UseSite { spelling: "f", role: "import", start: 9, stop: 10, line: 1, spec: "./b", imported: "f" }
         let one = extension(Preparation {}, directory(["A", "B", "F"]), files.clone())
-        add_sites(mut db, mut one, symbols, "a.ts", "hash", FileFacts { sites: [site.clone()] })?
+        add_sites(mut db, mut batch, mut one, symbols, "a.ts", "hash", FileFacts { sites: [site.clone()] })?
+        flush(mut db, mut batch)?
         // Both relations bind. Folding first keeps the import from shadowing itself.
         assert one.p.decisions == 2 && one.rows.len() == 4 && one.p.steps == 7
         assert one.p.largest == std.json.encode(site).len()
@@ -581,7 +595,7 @@ test "extension charges every raw copy and folds duplicate imports" {
         let _ = db.exec("DELETE FROM graph_decisions")?
         let _ = db.exec("DELETE FROM graph_sites")?
         let three = extension(Preparation {}, directory(["A", "B", "F"]), move files)
-        add_sites(mut db, mut three, symbols, "a.ts", "hash", FileFacts { sites: [site.clone(), site.clone(), move site] })?
+        add_sites(mut db, mut batch, mut three, symbols, "a.ts", "hash", FileFacts { sites: [site.clone(), site.clone(), move site] })?
         assert three.rows == one.rows
         assert three.p.decisions == 6 && three.p.steps == 21 && three.p.bytes == 3 * one.p.bytes
         assert three.p.largest == one.p.largest

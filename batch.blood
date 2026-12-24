@@ -1,0 +1,40 @@
+namespace vena
+
+// The engine checks the names of its files before every statement, which
+// costs more than storing a small row. Insert many rows with each one.
+priv const BATCH_ROWS: u64 = 100
+priv const BATCH_BYTES: u64 = 262144
+
+/// Rows waiting for one table.
+priv struct Pending { table: str, width: u64, values: Vec<bsqlite.OwnedVal> = [] }
+
+/// Tables stand in the order of their first row. A row that refers to
+/// another one must be added after it, so its table also comes later.
+priv struct Batch { tables: Vec<Pending> = [], places: Map<str, u64> = Map.new(), bytes: u64 = 0 }
+
+priv fn add_row(mut db: bsqlite.Database, mut batch: Batch, table: str, values: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let at = batch.places.lookup(table) ?? batch.tables.len()
+    if at == batch.tables.len() {
+        batch.places.insert(table.clone(), at)
+        batch.tables.push(Pending { table: table.clone(), width: values.len })
+    }
+    for value in values {
+        if value is .Text(bytes) { batch.bytes += bytes.len() }
+        batch.tables[at].values.push(value.clone())
+    }
+    if batch.tables[at].values.len() >= BATCH_ROWS * values.len || batch.bytes >= BATCH_BYTES { flush(mut db, mut batch)? }
+}
+
+/// Store every waiting row.
+priv fn flush(mut db: bsqlite.Database, mut batch: Batch) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for i in 0..batch.tables.len() {
+        let width = batch.tables[i].width
+        let rows = batch.tables[i].values.len() / width
+        if rows == 0 { continue }
+        let row = "(${std.text.join(Vec.filled(width, "?"), ",")})"
+        let sql = "INSERT INTO ${batch.tables[i].table} VALUES ${std.text.join(Vec.filled(rows, row), ",")}"
+        let _ = db.exec_params(sql, batch.tables[i].values)?
+        batch.tables[i].values.clear()
+    }
+    batch.bytes = 0
+}

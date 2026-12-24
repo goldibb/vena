@@ -45,19 +45,47 @@ priv fn setup(mut db: bsqlite.Database, full: bool) needs { std.sys.Fs } fails {
     let _ = db.exec("CREATE INDEX vena_defs_path ON vena_defs(path)")?
 }
 
-priv fn forget(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("DELETE FROM vena_calls WHERE path = ?", [sql_text(path)])?
-    let _ = db.exec_params("DELETE FROM vena_defs WHERE path = ?", [sql_text(path)])?
-    let _ = db.exec_params("DELETE FROM vena_files WHERE path = ?", [sql_text(path)])?
+// The engine reads the whole table for a write that filters by path. Only
+// SELECT uses the path index, so find the rows first and write by row number.
+priv fn rows_of(mut db: bsqlite.Database, table: str, path: str) -> Vec<bsqlite.OwnedVal> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let found = db.query_params("SELECT rowid FROM vena_$table WHERE path = ?", [sql_text(path)])?
+    let ids: Vec<bsqlite.OwnedVal> = []
+    for i in 0..found.len() { ids.push((found.cell(i, 0) ?? fail .Corrupt).to_owned()) }
+    move ids
 }
 
-priv fn save_file(mut db: bsqlite.Database, path: str, digest: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec_params("INSERT INTO vena_files VALUES (?, ?, ?)", [sql_text(path), sql_text(digest), sql_text(graph.package_name)])?
+priv fn forget(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for table in ["calls", "defs", "files"] {
+        for id in rows_of(mut db, table, path)? {
+            let _ = db.exec_params("DELETE FROM vena_$table WHERE rowid = ?", [id.clone()])?
+        }
+    }
+}
+
+/// Show reused calls under the current spelling of their input. Returns
+/// whether any row had another one.
+priv fn refresh_displays(mut db: bsqlite.Database, displays: Map<str, str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let stored = db.query("SELECT DISTINCT path, display FROM vena_calls")?
+    let changed = false
+    for i in 0..stored.len() {
+        let path = text_cell(stored, i, 0)?
+        let display = displays.lookup(path) ?? continue
+        if text_cell(stored, i, 1)? == display { continue }
+        for id in rows_of(mut db, "calls", path)? {
+            let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE rowid = ?", [sql_text(display), id.clone()])?
+        }
+        changed = true
+    }
+    changed
+}
+
+priv fn save_file(mut db: bsqlite.Database, mut batch: Batch, path: str, digest: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
+    add_row(mut db, mut batch, "vena_files", [sql_text(path), sql_text(digest), sql_text(graph.package_name)])?
     for def in graph.definitions {
-        let _ = db.exec_params("INSERT INTO vena_defs VALUES (?, ?, ?)", [sql_text(path), sql_text(def.name), sql_text(def.visibility)])?
+        add_row(mut db, mut batch, "vena_defs", [sql_text(path), sql_text(def.name), sql_text(def.visibility)])?
     }
     for site in graph.calls {
-        let _ = db.exec_params("INSERT INTO vena_calls VALUES (?, ?, ?, ?, ?, ?)", [sql_text(path), sql_text(site.name), sql_text(site.spec), sql_text(site.hit.display), .Int(site.hit.line.to_i64()), sql_text(site.hit.owner)])?
+        add_row(mut db, mut batch, "vena_calls", [sql_text(path), sql_text(site.name), sql_text(site.spec), sql_text(site.hit.display), .Int(site.hit.line.to_i64()), sql_text(site.hit.owner)])?
     }
 }
 
@@ -97,13 +125,14 @@ priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 need
         return 1
     }
     let stats = ""
-    let status = try { stage("$path.next", scope.root, mut inputs, mut paths, full, automatic, mut stats, mut data)? } catch {
+    let changed = false
+    let status = try { stage("$path.next", scope.root, mut inputs, mut paths, full, automatic, mut changed, mut stats, mut data)? } catch {
         err => {
             let _ = Publication.finish(path, fd, 0)
             fail err
         },
     }
-    let publish: i32 = if status == 0 { 1 } else { 0 }
+    let publish: i32 = if status == 0 && changed { 1 } else { 0 }
     if Publication.finish(path, fd, publish) != 0 {
         data.outcome = "PUBLICATION_FAILED"
         std.sys.Stdio.eprintln("index publication failed")
@@ -117,7 +146,7 @@ priv fn refresh(args: Vec<str>, scope: IndexScope, mut data: Metrics) -> u8 need
 }
 
 /// Close the database before the writer publishes or discards the staging file.
-priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Set<str>, full: bool, automatic: bool, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, GoParser, WebParser, Checkout } fails { bsqlite.Error } {
+priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Set<str>, full: bool, automatic: bool, mut changed: bool, mut stats: str, mut data: Metrics) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Random, GoParser, WebParser, Checkout } fails { bsqlite.Error } {
     // Capture inputs only after acquiring the writer lock.
     let sources: Map<str, str> = Map.new()
     if automatic {
@@ -135,11 +164,13 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     }
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
+    let batch = Batch {}
     let state = GraphState {}
     if !root.is_empty() { let _ = db.exec("PRAGMA foreign_keys = ON")? }
     setup(mut db, full)?
-    let prior = db.query("SELECT format FROM vena_meta")?
-    let scoped_graph = text_cell(prior, 0, 0)?.starts_with("vena-graph-")
+    let meta = db.query("SELECT format FROM vena_meta")?
+    let prior = text_cell(meta, 0, 0)?
+    let scoped_graph = prior.starts_with("vena-graph-")
     if scoped_graph && root.is_empty() { fail .Unsupported }
     if !root.is_empty() {
         load_graph(mut db, root, mut state)?
@@ -158,7 +189,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         }
     }
     let parsed: u64 = 0
-    let reused: u64 = 0
+    let reused: Map<str, str> = Map.new()
     let identity: Vec<str> = []
     let graph_entries: Vec<str> = []
     for file in inputs {
@@ -188,8 +219,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
                 if !valid_facts(src, facts) { fail .Corrupt }
                 state.files.insert(display.clone(), move facts)
             }
-            let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE path = ? AND display <> ?", [sql_text(display), sql_text(path), sql_text(display)])?
-            reused += 1
+            reused.insert(path.clone(), move display)
             continue
         }
         let graph = empty_graph()
@@ -201,13 +231,15 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             return 1
         }
         forget(mut db, path)?
-        save_file(mut db, path, digest, graph)?
+        save_file(mut db, mut batch, path, digest, graph)?
         if !root.is_empty() {
             state.rebuild = true
             state.files.insert(input.display.clone(), move graph.facts)
         }
         parsed += 1
     }
+    flush(mut db, mut batch)?
+    let respelled = refresh_displays(mut db, reused)?
     let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
     if !automatic && packages.len() > 1 {
         data.outcome = "MIXED_PACKAGES"
@@ -215,27 +247,33 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         return 1
     }
     let format = if automatic { "vena-graph-discovery-v1" } else if root.is_empty() { "vena-callers-v3" } else { "vena-graph-explicit-v1" }
-    let _ = db.exec_params("UPDATE vena_meta SET format = ?", [sql_text(format)])?
     if automatic {
         identity.push("discovery-v1")
     }
     identity.sort()
     let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(identity))))
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
-    let _ = db.exec("DELETE FROM vena_snapshot")?
-    let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
+    let snapshot = db.query("SELECT token, root FROM vena_snapshot")?
+    let manifest = if root.is_empty() { "" } else { graph_manifest(mut graph_entries, format) }
+    // Closing the copy unpublished then leaves the index as it is.
+    changed = parsed + removed > 0 || respelled || prior != format || snapshot.len() != 1 ||
+        text_cell(snapshot, 0, 0)? != token || text_cell(snapshot, 0, 1)? != root || state.rebuild || state.previous != manifest
+    if changed {
+        let _ = db.exec_params("UPDATE vena_meta SET format = ?", [sql_text(format)])?
+        let _ = db.exec("DELETE FROM vena_snapshot")?
+        let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
+    }
     if !root.is_empty() {
-        let manifest = graph_manifest(mut graph_entries, format)
-        publish_graph(mut db, root, state, manifest)?
+        publish_graph(mut db, mut batch, root, state, manifest)?
         let dangling = db.query("SELECT e.site FROM graph_edges e LEFT JOIN graph_symbols s ON s.id = e.source LEFT JOIN graph_symbols t ON t.id = e.target LEFT JOIN graph_sites u ON u.id = e.site WHERE s.id IS NULL OR t.id IS NULL OR u.id IS NULL LIMIT 1")?
         if !dangling.is_empty() { fail .Corrupt }
         if !unchanged_inputs(root, automatic, inputs, state) { fail .Busy }
     }
     let _ = db.exec("COMMIT")?
-    data.reused = reused
+    data.reused = reused.len()
     data.parsed = parsed
     data.removed = removed
-    stats = "parsed=$parsed reused=$reused removed=$removed\n"
+    stats = "parsed=$parsed reused=${reused.len()} removed=$removed\n"
     0
 }
 

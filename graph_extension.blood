@@ -89,14 +89,14 @@ priv fn count_incoming(mut ext: Extension, owner: u32, target: u32, relation: st
     if target == owner { count_gap(mut ext.coverage[at].shared, relation, d.outcome) }
 }
 
-priv fn write_extension(mut db: bsqlite.Database, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn write_extension(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in 0..ext.coverage.len() {
         let id = ext.symbols.names[i]
         let summary = std.json.encode(ext.coverage[i])
-        let _ = db.exec_params("INSERT INTO graph_coverage VALUES (?, ?, ?, ?)", [.Int(i.to_i64() + 1), sql_text(id), sql_text(summary), sql_text(coverage_digest(id, summary))])?
+        add_row(mut db, mut batch, "graph_coverage", [.Int(i.to_i64() + 1), sql_text(id), sql_text(summary), sql_text(coverage_digest(id, summary))])?
     }
     if !within_limits(ext.p) { ext.rows.clear() }
-    publish_streams(mut db, mut ext)?
+    publish_streams(mut db, mut batch, mut ext)?
 }
 
 priv fn coverage_digest(id: str, summary: str) -> str { text_digest([id.clone(), summary.clone()]) }
