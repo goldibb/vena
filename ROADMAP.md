@@ -7,7 +7,7 @@ The [concurrency probe](docs/CONCURRENCY_PROBE.md) completed the fifth experimen
 1. **Current foundation** — [local explanations and optional traces](docs/DIAGNOSTICS.md) for indexing and caller queries. Keep normal results stable. Verify stale snapshots, publication failures, retry accounting and checkout isolation with synthetic fixtures.
 2. **[Discovery](docs/DISCOVERY.md) implemented** — build a manifest per worktree with ignore rules and exclusion counters. Explicit file mode remains available.
 3. **[Graph foundations](docs/SYMBOL_GRAPH_PLAN.md) integrated** — scoped indexes persist symbol identities and evidence for Go and web declarations, definitions, references and calls. Distinguish unsupported constructs from ambiguous and missing targets.
-   [Search and Symbol](docs/SEARCH_SYMBOL_PLAN.md) is in implementation review. Its CLI commands are pending integration.
+   [Search and Symbol](docs/SEARCH_SYMBOL_PLAN.md) are integrated as scoped CLI commands. One independent Claude Opus 5.6 review accepted `129ab90` under the temporary single-reviewer rule in [AGENTS.md](AGENTS.md).
 4. **Context prototype and graph extensions** — validate selection on synthetic records while adding verified signature spans, visibility and bounded ordered reads. Impact implementation is deferred.
 5. **Preview and hardening** — align CLI and MCP contracts, verify installation and review a frozen revision. Defer dashboards, agent log ingestion and replay. Comparative benchmarks require a useful MVP and separate approval.
 
@@ -19,7 +19,7 @@ Astra and Neon approved the written [Context](docs/CONTEXT_ENGINE_PLAN.md) and [
 
 | Track | Deliverable | Integration check |
 |---|---|---|
-| Search and Symbol | Scoped CLI queries | Independent acceptance and integrated regressions before graph changes |
+| Search and Symbol | Scoped CLI queries | Integrated at `129ab90`. Graph changes must keep its regressions passing |
 | Context prototype | In-memory Blood selector, stages 1–2 | Preserve both reasons for repeated calls, deterministic output and exact byte limits |
 | Graph extensions | Publisher evidence and ordered cursors | Reconcile with accepted Search code, then check rebuild parity, paging and existing readers |
 | CLI and MCP design | Agent-facing requests, compact responses, errors and disclosure controls | Design review only. Preserve the current single-tool server |
