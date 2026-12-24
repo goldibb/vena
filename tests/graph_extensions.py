@@ -408,21 +408,27 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.exposures("other.ts"), {"f": "local"})
 
     def test_prototype_signature_is_its_whole_node(self):
-        # Without a semicolon the grammar ends the node after a comment on the same line.
+        # Without a semicolon, TypeScript nodes take in the comments that follow. Go nodes never do.
         cases = (
-            ("function g(): void // tail\n", 0, 26),
-            ("declare function g(): void /* c */\n", 8, 34),
-            ("declare function g(): void /* c */;\n", 8, 35),
-            ("function g(): void; // tail\n", 0, 19),
-            ("declare function g(): void; /* c */\n", 8, 27),
-            ("function g(): void\n// next\n", 0, 18),
-            ("declare function g(): void\n/* next */\n", 8, 26))
-        for i, (text, _, _) in enumerate(cases):
-            self.write(f"{i}.ts", text)
+            ("ts", "function g(): void // tail\n", 0, 26),
+            ("ts", "declare function g(): void /* c */\n", 8, 34),
+            ("ts", "declare function g(): void /* c */;\n", 8, 35),
+            ("ts", "function g(): void /* a\n b */\n", 0, 29),
+            ("tsx", "function g(): void /* a\n b */ // c\n", 0, 34),
+            ("ts", "function g(): void /* a */\n/* next */\n", 0, 26),
+            ("ts", "function g(): void; // tail\n", 0, 19),
+            ("ts", "declare function g(): void; /* c */\n", 8, 27),
+            ("ts", "function g(): void\n// next\n", 0, 18),
+            ("ts", "declare function g(): void\n/* next */\n", 8, 26),
+            ("go", "package p\nfunc G() // tail\n", 10, 18),
+            ("go", "package p\nfunc H() int /* c */\n", 10, 22))
+        for i, (suffix, text, _, _) in enumerate(cases):
+            self.write(f"{i}.{suffix}", text)
         self.refresh()
-        for i, (text, start, end) in enumerate(cases):
+        facts = self.facts()
+        for i, (suffix, text, start, end) in enumerate(cases):
             with self.subTest(text):
-                decl, = self.facts()[f"{i}.ts"]["declarations"]
+                decl, = facts[f"{i}.{suffix}"]["declarations"]
                 self.assertEqual((decl["extent"], decl["signature_end"], decl["end"], decl["body"]), (start, end, end, 0))
 
     def test_header_scan_is_linear(self):

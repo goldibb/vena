@@ -69,10 +69,12 @@ expression, body starts earlier, at the whole initializer, which is the body
 span that search publishes. Otherwise both starts are equal. A prototype has
 zeros for body, implementation and body_end.
 
-The signature of a prototype is its whole declaration node. Without a
-semicolon, the grammar ends that node after a comment on the same line, so
-the signature includes the comment. A reader that compares signatures must
-expect an edit of such a comment to change their bytes.
+The signature of a prototype is its whole declaration node. In TypeScript
+and TSX the node ends at its semicolon. Without one, it includes every
+comment that follows before the next line break outside a comment, so a
+block comment that starts there counts with all its lines. An edit of such a
+comment alone changes the bytes of the signature. In Go, a comment after the
+prototype stays outside the signature and does not change it.
 
 Exposure is the language visibility.
 
