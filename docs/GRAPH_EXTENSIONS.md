@@ -69,6 +69,11 @@ expression, body starts earlier, at the whole initializer, which is the body
 span that search publishes. Otherwise both starts are equal. A prototype has
 zeros for body, implementation and body_end.
 
+The signature of a prototype is its whole declaration node. Without a
+semicolon, the grammar ends that node after a comment on the same line, so
+the signature includes the comment. A reader that compares signatures must
+expect an edit of such a comment to change their bytes.
+
 Exposure is the language visibility.
 
 | Value | Meaning |

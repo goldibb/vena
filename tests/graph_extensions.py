@@ -181,6 +181,28 @@ class RebuildTest(GraphCase):
         self.refresh("--full")
         self.assertEqual(image(self.cache), self.result)
 
+    def test_foreign_metadata_stops_the_refresh(self):
+        path = next(self.cache.glob("*.db"))
+        original = path.read_bytes()
+        for sql in ("UPDATE graph_meta SET format='vena-graph-v0'", "UPDATE graph_meta SET root='/other'",
+                    "INSERT INTO graph_meta SELECT * FROM graph_meta"):
+            with self.subTest(sql):
+                path.write_bytes(original)
+                self.damage(sql)
+                damaged = path.read_bytes()
+                self.refresh(status=1)
+                self.assertEqual(path.read_bytes(), damaged)
+                self.assertNotIn("u.ts", self.run_vena("callers", "f", "--cache", self.cache, status=1))
+
+    def test_facts_stay_with_their_file(self):
+        with connect(self.cache) as db:
+            facts = dict(db.execute("SELECT path, facts FROM graph_files"))
+            seals = dict(db.execute("SELECT path, digest FROM graph_seals"))
+            for path, other in (("web.ts", "u.ts"), ("u.ts", "web.ts")):
+                db.execute("UPDATE graph_files SET facts=? WHERE path=?", (facts[other], path))
+                db.execute("UPDATE graph_seals SET digest=? WHERE path=?", (seals[other], path))
+        self.refresh(status=1)
+
 
 class CoverageTest(GraphCase):
     def setUp(self):
@@ -257,6 +279,8 @@ class CoverageTest(GraphCase):
         self.assertEqual(rows("alternative", key("m.ts")), unresolved)
         self.assertEqual(rows("alternative", key("m.tsx")), unresolved)
         self.assertEqual(rows("probe", encode("module", "m.ts")), unresolved)
+        self.assertEqual(rows("probe", encode("module", "lib.ts")), [
+            ("use.ts", "import", named["over"], use), ("use.ts", "call", at["over"], g)])
         self.assertEqual(rows("probe", encode("value", encode("use.ts", "", "nope"))),
                          [("use.ts", "call", at["nope"], g)])
         self.assertEqual(rows("probe", encode("value", encode("lib.ts", "", "over"))), [
@@ -275,9 +299,66 @@ class AdapterTest(GraphCase):
             ("f", " f();\n"), ("f", None), ("f", None), ("g", "function f() { g(); }\n"), ("g", None)])
         self.assertEqual(self.lines("type.ts"), [("g", None)])
 
+    def test_lines_at_owner_bounds(self):
+        # The last use of each file and whether its owner holds the whole line.
+        cases = (
+            ("const h = () => 1, p = () => { g();\n};\n", False),
+            ("const p = () => {\n g(); }, h = () => 1;\n", False),
+            ("const p = () => {\n g(); }; // note\n", False),
+            ("function f() {\n const x = 1; g();\n}\n", True),
+            ("function f() { g(); }\r\n", True),
+            ("\tfunction f() { g(); } \t\n", True),
+            ("package p\nfunc F() { g() } // note\n", False),
+            ("package p\nfunc F() {\n\tx := 1; g(x)\n}\n", True),
+            ("package p\n/* note */ func F() { g() }\n", False),
+            ("package p\nfunc F() { g() }\n", True),
+            ("package p\nfunc F() { g() }", True),
+            ("function f() { g(); }", True))
+        # Each file has its own folder, so two Go files are not one package.
+        paths = [f"{i}/a.{'go' if text.startswith('package') else 'ts'}" for i, (text, _) in enumerate(cases)]
+        for path, (text, _) in zip(paths, cases):
+            self.write(path, text)
+        self.refresh()
+        for path, (text, inside) in zip(paths, cases):
+            with self.subTest(text):
+                line = next(line for line in text.splitlines(keepends=True) if "g(" in line)
+                self.assertEqual(self.lines(path), [("g", line if inside else None)])
+
+    def test_line_numbers_and_import_lines(self):
+        self.write("a.ts", 'import { f } from "./b";\nimport { e } from "./b";\nimport {\n  g } from "./b"; import { h } from "./b";\n')
+        self.write("a.go", "package p\n\nfunc F() {\n\tF()\n}\n")
+        self.refresh()
+        facts = self.facts()
+        numbers = {path: [(s["spelling"], s["line"]) for s in facts[path]["sites"]] for path in facts}
+        self.assertEqual(numbers, {"a.ts": [("f", 1), ("e", 2), ("g", 4), ("h", 4)], "a.go": [("F", 4)]})
+        self.assertEqual(self.lines("a.ts"), [("f", 'import { f } from "./b";\n'), ("e", 'import { e } from "./b";\n'), ("g", None), ("h", None)])
+        self.assertEqual([d["line"] for d in facts["a.go"]["declarations"]], [3])
+
+    def test_many_uses_of_one_line_are_scanned_once(self):
+        self.write("a.ts", "function f() { " + "g(); " * 8000 + "/*" + "x" * 1000000 + "*/ }\n")
+        self.refresh()
+        self.assertEqual(sum(line is not None for _, line in self.lines("a.ts")), 8000)
+        # This refresh only checks the stored facts, in about 0.1 s. A scan per use takes about 7 s.
+        self.refresh(timeout=2)
+
+    def test_duplicate_import_keeps_module_probes(self):
+        self.write("lib.ts", "export function f() {}\n")
+        self.write("dup.ts", 'import { f } from "./lib";\nimport { f } from "./lib";\n')
+        self.refresh()
+        probes = {json.loads(row["key"])[0] for row in streams(image(self.cache))
+                  if row["tag"] == "probe" and row["relation"] == "import"}
+        self.assertEqual(probes, {"module"})
+
+    def test_constrained_file_explains_its_calls(self):
+        self.write("a.go", "//go:build linux\n\npackage p\nfunc F() { F() }\n")
+        self.refresh()
+        with connect(self.cache) as db:
+            self.assertEqual(list(db.execute("SELECT relation, reason FROM graph_decisions")), [("call", "build")])
+
     def test_module_lines(self):
         safe = ("f();\n", "f(); // c\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n",
-                "export const x = f();\n", "export default f();\n", "namespace N { export const x = f(); }\n")
+                "export const x = f();\n", "export default f();\n", "namespace N { export const x = f(); }\n",
+                "module M { export const x = f(); }\n")
         shared = ("const x = f(), sib = () => 1;\n", "export const sib = () => 1, x = f();\n", "const big = () => {\n  return 2;\n}, y = f();\n",
                   "namespace N { f(); function inner() {} }\n", "if (true) { f(); function inner() {} }\n",
                   "f(); class C {}\n", "{ class C {} f(); }\n", "f(); 1;\n",
@@ -325,6 +406,24 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.exposures("import.ts"), {"f": "local"})
         self.assertEqual(self.exposures("inline.ts"), {"f": "local", "d": "default"})
         self.assertEqual(self.exposures("other.ts"), {"f": "local"})
+
+    def test_prototype_signature_is_its_whole_node(self):
+        # Without a semicolon the grammar ends the node after a comment on the same line.
+        cases = (
+            ("function g(): void // tail\n", 0, 26),
+            ("declare function g(): void /* c */\n", 8, 34),
+            ("declare function g(): void /* c */;\n", 8, 35),
+            ("function g(): void; // tail\n", 0, 19),
+            ("declare function g(): void; /* c */\n", 8, 27),
+            ("function g(): void\n// next\n", 0, 18),
+            ("declare function g(): void\n/* next */\n", 8, 26))
+        for i, (text, _, _) in enumerate(cases):
+            self.write(f"{i}.ts", text)
+        self.refresh()
+        for i, (text, start, end) in enumerate(cases):
+            with self.subTest(text):
+                decl, = self.facts()[f"{i}.ts"]["declarations"]
+                self.assertEqual((decl["extent"], decl["signature_end"], decl["end"], decl["body"]), (start, end, end, 0))
 
     def test_header_scan_is_linear(self):
         # A scan that restarts per comment needs close to a minute here.

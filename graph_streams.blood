@@ -145,7 +145,6 @@ priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.F
 
 /// Detect lost rows before a refresh reuses the image. Readers check content.
 priv fn complete_extension(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !valid_schema(mut db)? { return false }
     match try { stored_preparation(mut db)? } {
         .Ok(p) => row_count(mut db, "streams")? == p.entries &&
             row_count(mut db, "coverage")? == row_count(mut db, "symbols")? &&
@@ -168,7 +167,6 @@ priv fn text_by_ref(mut db: bsqlite.Database, sql: str, id: u32) -> str needs { 
 priv fn stream_at(mut db: bsqlite.Database, seq: u64) -> StreamEntry needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT entry, digest FROM graph_streams WHERE seq = ?", [.Int(seq.to_i64())])?
     let encoded = text_cell(rows, 0, 0)?
-    if encoded.len() > MAX_IMAGE { fail .ResourceLimit }
     let row = std.json.decode<StreamRow>(encoded) ?? fail .Corrupt
     if row.start >= row.stop || std.json.encode(row) != encoded || !valid_tag(row.tag) { fail .Corrupt }
     let probe = row.tag == "probe"

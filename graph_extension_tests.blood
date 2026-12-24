@@ -200,6 +200,22 @@ test "extension ordered global prefix and corrupt stream rows" {
     }
 }
 
+test "extension declarations reject ranges that cut a letter or leave the file" {
+    let src = "f(ż)ż{ż}"
+    let decl = Declaration { name: "f", visibility: "local", exposure: "local", line: 1, start: 0, stop: 1,
+        extent: 0, end: 11, signature_end: 7, implementation: 7, body: 7, body_end: 11 }
+    assert valid_decl(src, decl)
+    for bad in 0..5 {
+        let other = decl.clone()
+        if bad == 0 { other.end = 12 }
+        if bad == 1 { other.signature_end = 3 }
+        if bad == 2 { other.body = 6 }
+        if bad == 3 { other.body = 5; other.signature_end = 5; other.implementation = 6 }
+        if bad == 4 { other.body_end = 9 }
+        assert coherent_decl(other) && !valid_decl(src, other)
+    }
+}
+
 test "extension unscoped extraction withholds line ranges" {
     provide { WebParser, GoParser } {
         let web = empty_graph()
@@ -219,17 +235,23 @@ test "extension facts reject a range over several lines" {
     let src = "f();\ng();\n"
     let site = UseSite { spelling: "f", role: "call", start: 0, stop: 1, line: 1, line_start: 0, line_end: 5 }
     assert valid_facts(src, FileFacts { sites: [site.clone(), site.clone()] })
-    site.line_end = 10
-    assert !valid_facts(src, FileFacts { sites: [move site] })
+    // A use can end the file without a line break.
+    let last = UseSite { spelling: "f", role: "jsx", start: 0, stop: 1, line: 1, line_start: 0, line_end: 1 }
+    assert valid_facts("f", FileFacts { sites: [move last] })
+    // Two lines, the next line, an empty range, the middle of a line, and a line before the use.
+    for (start, line_start, line_end) in [(0u32, 0u32, 10u32), (0, 5, 10), (5, 5, 0), (2, 1, 5), (5, 0, 5)] {
+        let other = UseSite { spelling: src[start.to_u64()..start.to_u64()+1].clone(), role: "call", start, stop: start+1, line: 1, line_start, line_end }
+        assert !valid_facts(src, FileFacts { sites: [move other] })
+    }
 }
 
 test "extension Go visibility decodes three and four byte letters" {
     provide { GoParser } {
         let graph = empty_graph()
-        assert index_file(mut graph, PathInput { key: "a.go", display: "a.go" }, "package p\nfunc Ἀ() {}\nfunc ἀ() {}\nfunc 𐐀() {}\nfunc 𐐨() {}\nfunc A() {}\nfunc _A() {}")
+        assert index_file(mut graph, PathInput { key: "a.go", display: "a.go" }, "package p\nfunc Ἀ() {}\nfunc ἀ() {}\nfunc 𐐀() {}\nfunc 𐐨() {}\nfunc A() {}\nfunc _A() {}\nfunc Z() {}\nfunc a() {}\nfunc z() {}")
         let seen: Vec<str> = []
         for d in graph.facts.declarations { seen.push(d.exposure.clone()) }
-        assert seen == ["export", "local", "export", "local", "export", "local"]
+        assert seen == ["export", "local", "export", "local", "export", "local", "export", "local", "local"]
     }
 }
 
@@ -553,6 +575,7 @@ test "extension charges every raw copy and folds duplicate imports" {
         add_sites(mut db, mut one, symbols, "a.ts", "hash", FileFacts { sites: [site.clone()] })?
         // Both relations bind. Folding first keeps the import from shadowing itself.
         assert one.p.decisions == 2 && one.rows.len() == 4 && one.p.steps == 7
+        assert one.p.largest == std.json.encode(site).len()
         let _ = db.exec("DELETE FROM graph_edges")?
         let _ = db.exec("DELETE FROM graph_lookups")?
         let _ = db.exec("DELETE FROM graph_decisions")?
