@@ -408,7 +408,7 @@ class AdapterTest(GraphCase):
         self.assertEqual(self.exposures("other.ts"), {"f": "local"})
 
     def test_prototype_signature_is_its_whole_node(self):
-        # Without a semicolon, TypeScript nodes take in the comments that follow. Go nodes never do.
+        # Without a semicolon, TypeScript nodes take in the comments up to the next line feed. Go nodes never do.
         cases = (
             ("ts", "function g(): void // tail\n", 0, 26),
             ("ts", "declare function g(): void /* c */\n", 8, 34),
