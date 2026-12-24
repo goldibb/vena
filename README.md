@@ -13,7 +13,7 @@ Vena is a local code intelligence tool for developers and AI agents, written in 
 > [!NOTE]
 > **Experimental · macOS on Apple Silicon.** Choose a checkout or supply individual files. Results are syntax-based candidates. An empty result doesn't prove a function is unused.
 
-Scoped indexes now persist an internal syntax graph. Search and symbol lookup are [planned](docs/SEARCH_SYMBOL_PLAN.md). The [Blood parser experiment](experiments/blood-parser/README.md) runs separately.
+Scoped indexes support [function search and symbol lookup](#find-a-function). The [Blood parser experiment](experiments/blood-parser/README.md) runs separately.
 
 ## Quick start
 
@@ -69,6 +69,30 @@ To discover Go, TypeScript and TSX files from the current directory, run `./vena
 
 In explicit mode, refresh with the **complete file list**. Vena reuses unchanged parser results and removes omitted files. Readers can use the previous index while a writer prepares the next one. Each refresh currently copies the database. See [concurrent reads and recovery](docs/CONCURRENCY_PROBE.md).
 
+## Find a function
+
+From the same root, query a scoped explicit or discovery index.
+
+```sh
+./vena search create --cache "$cache" --limit 10 --json
+./vena symbol createProject --cache "$cache"
+```
+
+Search returns exact names first, then literal case-sensitive prefixes. Symbol accepts an exact name or a complete `id:…` from a hit. It returns one declaration or exits 3 with a miss or ordered choices. Every span uses half-open UTF-8 byte offsets. A missing body is `null`. Only indexed functions are covered, including signatures and conditional Go declarations.
+
+For a follow-up, copy the graph `snapshot` and the selected ID or `nextOffset` from JSON. A callers token cannot pin these commands.
+
+```sh
+./vena symbol "$id" --cache "$cache" --snapshot "$token" --json
+./vena search create --cache "$cache" --snapshot "$token" --offset "$next" --json
+```
+
+Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. Memory grows with the offset. If a very deep page returns `RESULT_TOO_LARGE`, use a longer prefix. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
+
+To verify result counts and page boundaries, search and exact name lookup read the stored facts of every indexed file, even in snapshot-only mode. These records include call sites, so the cost grows with calls as well as declarations. Lookup by ID reads one file’s facts for a hit and every file’s before reporting a miss.
+
+Both commands check indexed content twice by default (`--strict`). Discovery also checks membership. Strict reads require regular files with one hard link on the root device. They reject symlinks and paths below a nested `.git` marker, even when explicit indexing accepted those paths. Use `--snapshot-only` for an unchecked read of the current publication. Refresh after `STALE_INDEX`, and restart without the old token after `STALE_CONTEXT`. JSON errors go to stdout except for invalid usage (exit 2). Text errors go to stderr. See the [complete contract](docs/SEARCH_SYMBOL_PLAN.md) for identity, coverage, ordering and exit codes.
+
 ## Connect an agent
 
 Start the local stdio server from the same directory, using the cache from above.
@@ -85,7 +109,7 @@ An MCP client can now call the read-only tool **`vena_callers`** with `{"target"
 | `STALE_CONTEXT` | The index changed. Query again without the old token and review the new results. |
 | `INDEX_BUSY` | Retry after the competing operation finishes. |
 
-MCP checks the contents of indexed files on every call. Cached CLI queries skip that check. For a discovery snapshot, MCP also checks for new eligible files. See the [MCP protocol and limits](docs/MCP.md).
+MCP checks the contents of indexed files on every call. Cached CLI `callers` queries skip that check. For a discovery snapshot, MCP also checks for new eligible files. See the [MCP protocol and limits](docs/MCP.md).
 
 ## Development
 
@@ -117,6 +141,7 @@ python3 tests/concurrency.py ./vena
 python3 tests/discovery.py ./vena
 python3 tests/graph.py ./vena
 python3 tests/graph_extensions.py ./vena
+python3 tests/search.py ./vena
 ```
 
 </details>

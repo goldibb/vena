@@ -128,6 +128,47 @@ function rows. Never diagnose a particular unsupported construct from a miss.
    verified buffers. Reject corrupt data as `INDEX_UNAVAILABLE`. Never skip a
    broken row to manufacture uniqueness or return stale source text.
 
+### Accepted read cost
+
+Owner decision of 2026-12-23. This slice keeps the full check and does not
+change the storage format. Gemini Neon raised the cost as finding P2 on
+`6733883`. The owner accepted it for this stage. Neon has not closed it.
+
+- **What is read.** Every search and every symbol lookup by name decodes the
+  stored facts of every indexed file, one at a time, also with
+  `--snapshot-only` and for misses. A found ID reads one file's facts. A
+  missing ID reads all of them before reporting `TARGET_NOT_FOUND`.
+- **Why.** In `vena-graph-v1` the facts are the only independent evidence that
+  no row is missing and that the page boundaries are right. Checking only the
+  files on the page would miss a lost row or a corrupt sort key elsewhere.
+- **Known cost.** Work grows with total facts size, not with the page. Facts
+  include call sites, which a lookup parses and discards. In one synthetic
+  index of 200 files with 50 calls each, facts held 2,465,000 characters,
+  declarations 47,000 of them, for 139,800 bytes of source.
+- **Freshness cost.** Default strict mode also reads and hashes every indexed
+  source file twice per query, before and after the lookup. The storage format
+  does not affect this work.
+- **Memory.** Fact checks hold one file's record at a time. Sorting retains
+  `offset + limit` rows. With 200,000 synthetic matches, peak RSS was 19 MB at
+  offset 0 and 203 MB at offset 150,000. Strict Discovery also holds all
+  accepted sources at once, up to its 64 MiB total. Strict explicit indexes
+  hold one source at a time, as raw bytes and as decoded text, so the peak is
+  about twice the largest file. A file that grew to 200 MiB after indexing
+  peaked at 425 MB before `STALE_INDEX`. Files above 1 GiB are refused by size
+  before they are read.
+- **Depth limit.** The engine refuses to retain more than 128 MiB of sorted
+  rows. A deep offset can reach that before the matches end, even when it came
+  from `nextOffset`, and returns `RESULT_TOO_LARGE`. In the same index offset
+  199,999 failed. The threshold depends on path and name lengths. An offset at
+  or past the end sorts nothing and still succeeds empty.
+- **When to revisit.** A separate optimization stage may change the storage
+  format. It follows the merge of this slice and Graph Extensions into `main`
+  and precedes connecting Context. Its target is a search under 100 ms with
+  5,000 files, confirmed by measurement. The decision does not say whether
+  that means strict or snapshot-only, so the stage must report both until the
+  owner names one. It also decides which checks belong to a query and which to
+  publication. No design is chosen yet.
+
 ## Output contract
 
 Use the proposed [shared envelope](MCP.md) as one compact UTF-8 JSON object
@@ -174,7 +215,9 @@ If necessary shorten a page or choice list from the tail, update omitted
 and nextOffset where applicable and continue from the actual returned count.
 If fewer than 20 choices fit, use that count for the search continuation.
 If even one required hit cannot fit or its ID exceeds the input cap, refuse
-with RESULT_TOO_LARGE. Never emit a partial object. Output I/O failure can
+with RESULT_TOO_LARGE. The same code reports an offset too deep for the
+engine to sort, see [read cost](#accepted-read-cost). Narrow the query then.
+Never emit a partial object. Output I/O failure can
 prevent error delivery. In text mode print snapshot, freshness, coverage,
 omitted and next offset followed by one escaped `path:line name kind id`
 per hit and the three ranges. Send text errors and choices with available

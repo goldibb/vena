@@ -34,7 +34,7 @@ The baseline includes diagnostics at `ab34d3d` and [Discovery](DISCOVERY.md) at 
   It resolves against the manifest at query time. It lacks declaration
   spans, persistent target IDs, standalone imports and a call/JSX distinction
   in stored rows. A name must select one definition across all inputs.
-- [Cached CLI reads](INDEX_PROBE.md) are unchecked. [MCP](MCP.md) verifies
+- [Cached CLI `callers` reads](INDEX_PROBE.md) are unchecked. [MCP](MCP.md) verifies
   listed files before comparing content tokens. It cannot detect additions
   outside that list. Reverting content can restore a token. The scoped
   [publisher](CONCURRENCY_PROBE.md) uses canonical cwd and staged replacement.

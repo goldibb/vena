@@ -1,5 +1,6 @@
 namespace vena
 
+priv const GRAPH_SYMBOL_SCHEMA: str = "CREATE TABLE graph_symbols(id TEXT PRIMARY KEY, path TEXT REFERENCES graph_files(path), name TEXT, kind TEXT, declaration TEXT)"
 priv const GRAPH_FORMAT: str = "vena-graph-v2"
 // The callers tables are the same in both formats. Only a refresh migrates.
 priv const GRAPH_PREVIOUS: str = "vena-graph-v1"
@@ -8,6 +9,21 @@ priv const GRAPH_EXTRACTOR: str = "id1:discovery1:scanner1:extractor12"
 
 priv fn extraction_version(path: str) -> str {
     if path.ends_with(".go") { "$GRAPH_EXTRACTOR:go-0.25.0" } else { "$GRAPH_EXTRACTOR:web-0.23.2" }
+}
+
+priv fn graph_entry(path: str, digest: str) -> str {
+    let triple: Vec<str> = [path.clone(), digest.clone(), extraction_version(path)]
+    std.json.encode(triple)
+}
+
+priv fn graph_manifest(mut entries: Vec<str>, format: str) -> str {
+    entries.push(format.clone())
+    entries.sort()
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(entries))))
+}
+
+priv fn graph_token(instance: str, generation: u64, manifest: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("$instance:$generation:$manifest:$GRAPH_RESOLVER")))
 }
 
 priv struct GraphState {
@@ -19,7 +35,7 @@ priv fn graph_schema(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     extension_schema(mut db)?
     let _ = db.exec("CREATE TABLE graph_meta(format TEXT, root TEXT, instance TEXT, generation INTEGER, manifest TEXT, resolver TEXT, token TEXT)")?
     let _ = db.exec("CREATE TABLE graph_files(path TEXT PRIMARY KEY, digest TEXT, extractor TEXT, facts TEXT)")?
-    let _ = db.exec("CREATE TABLE graph_symbols(id TEXT PRIMARY KEY, path TEXT REFERENCES graph_files(path), name TEXT, kind TEXT, declaration TEXT)")?
+    let _ = db.exec(GRAPH_SYMBOL_SCHEMA)?
     let _ = db.exec("CREATE TABLE graph_sites(id TEXT PRIMARY KEY, path TEXT REFERENCES graph_files(path), role TEXT, start_byte INTEGER, end_byte INTEGER, line_no INTEGER, owner TEXT REFERENCES graph_symbols(id), evidence TEXT)")?
     let _ = db.exec("CREATE TABLE graph_decisions(site TEXT REFERENCES graph_sites(id), path TEXT, relation TEXT, outcome TEXT, reason TEXT, alternatives TEXT, binding TEXT, provider TEXT, digest TEXT)")?
     let _ = db.exec("CREATE TABLE graph_lookups(probe TEXT, site TEXT REFERENCES graph_sites(id), relation TEXT)")?
@@ -79,6 +95,21 @@ priv fn reuse_facts(mut db: bsqlite.Database, path: str) -> FileFacts needs { st
     std.json.decode<FileFacts>(encoded) ?? fail .Corrupt
 }
 
+priv fn duplicate_names(facts: FileFacts) -> Set<str> {
+    let seen: Set<str> = Set.new()
+    let duplicate: Set<str> = Set.new()
+    for decl in facts.declarations {
+        if !seen.insert(decl.name.clone()) { duplicate.insert(decl.name.clone()) }
+    }
+    move duplicate
+}
+
+priv fn declaration_key(path: str, facts: FileFacts, duplicate: Set<str>, decl: Declaration) -> str {
+    let id = symbol_key(path, facts, decl.name)
+    if duplicate.contains(decl.name) { id.push("@${decl.start}") }
+    move id
+}
+
 priv fn add_symbols(mut db: bsqlite.Database, mut p: Preparation, mut symbols: Symbols, path: str, facts: FileFacts) needs { std.sys.Fs } fails { bsqlite.Error } {
     let module_id = symbol_key(path, facts, "")
     let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, '', 'module', '')", [sql_text(module_id), sql_text(path)])?
@@ -89,18 +120,15 @@ priv fn add_symbols(mut db: bsqlite.Database, mut p: Preparation, mut symbols: S
     for site in facts.sites {
         if site.role == "import" && !site.type_only && site.spelling.contains("\\") { gap = "scope" }
     }
-    let seen: Set<str> = Set.new()
-    let duplicate: Set<str> = Set.new()
+    let duplicate = duplicate_names(facts)
     for decl in facts.declarations {
         if decl.name.contains("\\") && gap != "prototype" {
             gap = if decl.body == 0 { "prototype" } else { "scope" }
         }
-        if !seen.insert(decl.name.clone()) { duplicate.insert(decl.name.clone()) }
     }
     if !gap.is_empty() { symbols.uncertain_modules.insert(path.clone(), move gap) }
     for decl in facts.declarations {
-        let id = symbol_key(path, facts, decl.name)
-        if duplicate.contains(decl.name) { id.push("@${decl.start}") }
+        let id = declaration_key(path, facts, duplicate, decl)
         let encoded = std.json.encode(decl)
         charge(mut p, encoded.len(), 1)
         let _ = db.exec_params("INSERT INTO graph_symbols VALUES (?, ?, ?, 'function', ?)", [sql_text(id), sql_text(path), sql_text(decl.name), sql_text(encoded)])?
@@ -199,7 +227,7 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
     }
     write_extension(mut db, mut ext)?
     let generation = if changed { state.generation + 1 } else { state.generation }
-    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${state.instance}:$generation:$manifest:$GRAPH_RESOLVER")))
+    let token = graph_token(state.instance, generation, manifest)
     let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, ?, ?, ?, ?, ?, ?)", [
         sql_text(GRAPH_FORMAT), sql_text(root), sql_text(state.instance), .Int(generation.to_i64()), sql_text(manifest), sql_text(GRAPH_RESOLVER), sql_text(token)])?
 }

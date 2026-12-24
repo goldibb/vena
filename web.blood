@@ -83,7 +83,7 @@ priv fn index_web(mut graph: Graph, file: PathInput, src: str) -> bool needs { W
             if !declare(mut graph.facts, src, Declaration {
                 name: name.clone(), visibility: visibility.clone(), start: buf[j+NODE_NAME_START], stop: buf[j+NODE_NAME_END], line: buf[j+NODE_LINE],
                 extent: buf[j+WEB_SCOPE_START], end: buf[j+WEB_SCOPE_END], body: buf[j+WEB_BODY_START], body_end: buf[j+WEB_BODY_END],
-                signature_end: buf[j+WEB_SIGNATURE_END], exposure: exposure_name(buf[j+WEB_EXPOSURE])
+                signature_end: buf[j+WEB_SIGNATURE_END], implementation: buf[j+WEB_IMPLEMENTATION], exposure: exposure_name(buf[j+WEB_EXPOSURE])
             }) { return false }
             if buf[j+NODE_KIND] >= 8 { continue }
             graph.definitions.push(Definition { path: path.clone(), name: move name, visibility: move visibility })

@@ -84,7 +84,7 @@ priv fn index_file(mut graph: Graph, file: PathInput, src: str) -> bool needs { 
                 if !declare(mut graph.facts, src, Declaration {
                     name: name.clone(), visibility: "go", start: buf[offset+NODE_NAME_START], stop: buf[offset+NODE_NAME_END], line: buf[offset+NODE_LINE],
                     extent: buf[offset+GO_START], end: buf[offset+GO_END], body: buf[offset+GO_BODY_START], body_end: buf[offset+GO_BODY_END],
-                    signature_end: buf[offset+GO_SIGNATURE_END], exposure: exposure_name(buf[offset+GO_EXPOSURE])
+                    signature_end: buf[offset+GO_SIGNATURE_END], implementation: buf[offset+GO_BODY_START], exposure: exposure_name(buf[offset+GO_EXPOSURE])
                 }) { return false }
                 owner_start = buf[offset+NODE_NAME_START]
                 uncertain = buf[offset+GO_FLAGS] != 0 || (buf[GO_FLAGS] & GO_DOT_IMPORT) != 0
@@ -207,7 +207,7 @@ priv fn report(answer: Answer, target: str, mut data: Metrics) -> u8 needs { std
 }
 
 priv fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] (FILE ... | --discover with --cache) [--explain] | vena callers NAME (--db DB | --cache DIR | FILE ...) [--explain]")
+    std.sys.Stdio.eprintln("usage: vena search QUERY --cache DIR [--limit N] [--offset N] | vena symbol TARGET --cache DIR (both accept [--json] [--strict | --snapshot-only] [--snapshot TOKEN]) | vena mcp (--db DB | --cache DIR) | vena index (--db DB | --cache DIR) [--full] (FILE ... | --discover with --cache) [--explain] | vena callers NAME (--db DB | --cache DIR | FILE ...) [--explain]")
     2
 }
 
@@ -215,6 +215,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, GoParser, WebParser, Publication, Checkout, TraceSink } {
         let args = std.os.args()
         if args.is_empty() { return usage() }
+        if args[0] == "search" || args[0] == "symbol" { return run_search(args) }
         if args[0] == "mcp" {
             if args.len() != 3 { return usage() }
             let scope = index_scope(args[1], args[2]) ?? return usage()

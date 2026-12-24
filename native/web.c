@@ -30,12 +30,12 @@ static bool token(TSNode n, const char *key) {
 }
 
 // SCOPE_END and ALIAS_START share a slot, since only imports have an alias.
-// VALUE is a variable's initializer or a function's body. BODY is always the
-// executable body. In graph mode owner extents fill the line slots until
-// mark_lines replaces them.
+// BODY is a variable's whole initializer or a function's body. IMPLEMENTATION
+// is where the executable part of it starts. In graph mode owner extents fill
+// the line slots until mark_lines replaces them.
 enum { WEB_SCOPE_END = NODE_LINE + 1, WEB_ALIAS_START = WEB_SCOPE_END, WEB_ALIAS_END, WEB_SPEC_START, WEB_SPEC_END,
-       WEB_SCOPE_START, WEB_VALUE_START, WEB_BODY_END, WEB_FLAGS,
-       WEB_SIGNATURE_END, WEB_BODY_START, WEB_EXPOSURE, WEB_LINE_START, WEB_LINE_END, WEB_WIDTH };
+       WEB_SCOPE_START, WEB_BODY_START, WEB_BODY_END, WEB_FLAGS,
+       WEB_SIGNATURE_END, WEB_IMPLEMENTATION, WEB_EXPOSURE, WEB_LINE_START, WEB_LINE_END, WEB_WIDTH };
 enum { WEB_UNCERTAIN = 1, WEB_CALLBACK = 2 };
 
 static bool skipped_binding(TSNode n) {
@@ -163,19 +163,17 @@ static bool record(TSNode n, bool graph, uint32_t *out, size_t cap, size_t *used
     r[WEB_ALIAS_END] = ts_node_is_null(alias) ? 0 : ts_node_end_byte(alias);
     r[WEB_SPEC_START] = ts_node_is_null(source) ? 0 : ts_node_start_byte(source) + 1;
     r[WEB_SPEC_END] = ts_node_is_null(source) ? 0 : ts_node_end_byte(source) - 1;
-    TSNode value = is(n, "variable_declarator") ? field(n, "value") : field(n, "body");
+    TSNode body = is(n, "variable_declarator") ? field(n, "value") : field(n, "body");
     r[WEB_SCOPE_START] = ts_node_start_byte(scope);
-    r[WEB_VALUE_START] = ts_node_is_null(value) ? 0 : ts_node_start_byte(value);
+    r[WEB_BODY_START] = ts_node_is_null(body) ? 0 : ts_node_start_byte(body);
+    r[WEB_BODY_END] = ts_node_is_null(body) ? 0 : ts_node_end_byte(body);
     r[WEB_FLAGS] = 0;
-    r[WEB_SIGNATURE_END] = r[WEB_BODY_START] = r[WEB_BODY_END] = 0;
+    r[WEB_SIGNATURE_END] = r[WEB_IMPLEMENTATION] = 0;
     if (declares(tag)) {
-        TSNode callable = is(n, "variable_declarator") ? value : n;
-        TSNode body = field(callable, "body");
-        r[WEB_SIGNATURE_END] = header_end(callable, body);
-        if (!ts_node_is_null(body)) {
-            r[WEB_BODY_START] = ts_node_start_byte(body);
-            r[WEB_BODY_END] = ts_node_end_byte(body);
-        }
+        TSNode callable = is(n, "variable_declarator") ? body : n;
+        TSNode executable = field(callable, "body");
+        r[WEB_SIGNATURE_END] = header_end(callable, executable);
+        if (!ts_node_is_null(executable)) r[WEB_IMPLEMENTATION] = ts_node_start_byte(executable);
     }
     r[WEB_EXPOSURE] = exposure;
     r[WEB_LINE_START] = r[WEB_LINE_END] = 0;
@@ -228,7 +226,7 @@ int32_t vena_web_nodes(uint32_t tsx, uint32_t graph_limit, const uint8_t *src, s
         } else if (owner) {
             if (uncertain_scope(current, before != used, src)) owner[WEB_FLAGS] = WEB_UNCERTAIN;
             if ((is(current, "arrow_function") || is(current, "function_expression")) &&
-                start != owner[WEB_VALUE_START] && start >= callback_end)
+                start != owner[WEB_BODY_START] && start >= callback_end)
                 callback_end = ts_node_end_byte(current);
             if (before != used && start < callback_end) out[before + WEB_FLAGS] = WEB_CALLBACK;
         }

@@ -1,0 +1,146 @@
+namespace vena
+
+priv fn budget_hit(size: u64) -> SearchHit {
+    SearchHit { id: "id:00", name: "f", language: "ts", path: std.text.repeat("a", size),
+        pkg: "", conditional: false, visibility: "local", line: 1,
+        name_span: [9, 10], declaration_span: [0, 15], body_span: .Some([13, 15]) }
+}
+
+test "search charges exact bytes including framing and never splits a hit" {
+    let probe = Page { hits: [budget_hit(0)] }
+    let room = PAGE_BYTES - fit_page(mut probe, 0).len()
+    let exact = Page { hits: [budget_hit(room)] }
+    assert fit_page(mut exact, 0).len() == PAGE_BYTES
+    let over = Page { hits: [budget_hit(room + 1)] }
+    let result = fit_page(mut over, 0)
+    assert over.code == "RESULT_TOO_LARGE" && over.hits.is_empty() && result.len() < PAGE_BYTES
+    let choices = Page { code: "AMBIGUOUS_TARGET", hits: [budget_hit(20), budget_hit(room)] }
+    let json = fit_page(mut choices, 0)
+    assert json.len() <= PAGE_BYTES && choices.hits.len() == 1 && choices.remaining == 1
+    assert choices.code == "AMBIGUOUS_TARGET" && next_offset(choices, 0) == "null"
+    // The separator between two hits is charged too.
+    let pair = Page { hits: [budget_hit(0), budget_hit(0)] }
+    let spare = PAGE_BYTES - fit_page(mut pair, 0).len()
+    let full = Page { hits: [budget_hit(0), budget_hit(spare)] }
+    assert fit_page(mut full, 0).len() == PAGE_BYTES && full.hits.len() == 2
+    let excess = Page { hits: [budget_hit(0), budget_hit(spare + 1)] }
+    assert fit_page(mut excess, 0).len() < PAGE_BYTES && excess.hits.len() == 1 && excess.remaining == 1
+}
+
+test "scoped search key and literal prefix boundaries" {
+    assert valid_key("00@4294967295") && valid_key("ff@0")
+    assert !valid_key("ff@") && !valid_key("ff@0@1") && !valid_key("AB")
+    assert prefix_end("café") == "cafê"
+    assert safe_text("a\nxyz") == "\"a\\nxyz\""
+    let named = budget_hit(1)
+    named.name = "a\nb"
+    assert search_text(Page { hits: [named] }, 0).contains(" \"a\\nb\" function id:00")
+}
+
+test "search distinguishes engine limits from corruption and internal errors" {
+    assert read_failure(.ResourceLimit).code == "RESULT_TOO_LARGE"
+    assert read_failure(.Corrupt).code == "INDEX_UNAVAILABLE"
+    assert read_failure(.Full).code == "INTERNAL_ERROR"
+    assert read_failure(.Usage).code == "INTERNAL_ERROR"
+    let before = ""
+    before.push_scalar(55295)
+    let after = ""
+    after.push_scalar(57344)
+    assert prefix_end(before) == after
+    let max = ""
+    max.push_scalar(1114111)
+    assert prefix_end(max) == ""
+    assert prefix_end("a$max") == "b"
+}
+
+test "search discards strict misses and ambiguity on the second observation" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        graph_schema(mut db)?
+        let info = PublicationInfo { token: "test", automatic: false }
+        let symbols = Symbols {}
+        let p = Preparation {}
+        let original = "function f() {}"
+        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(original)))
+        for path in ["a.ts", "b.ts"] {
+            let facts = FileFacts { declarations: [Declaration {
+                name: "f", visibility: "local", line: 1, start: 9, stop: 10,
+                extent: 0, end: 15, signature_end: 12, implementation: 13, exposure: "local", body: 13, body_end: 15,
+            }] }
+            info.digests.insert(path.clone(), digest.clone())
+            let _ = db.exec_params("INSERT INTO graph_files VALUES (?, ?, ?, ?)", [
+                sql_text(path), sql_text(digest), sql_text(extraction_version(path)), sql_text(std.json.encode(facts))])?
+            add_symbols(mut db, mut p, mut symbols, path, facts)?
+        }
+        for name in ["missing", "f"] {
+            let opts = SearchOptions { target: name.clone(), symbol: true, by_id: false }
+            let stable = query_publication(mut db, opts, info) { _checks => true }?
+            assert stable.code == (if name == "f" { "AMBIGUOUS_TARGET" } else { "TARGET_NOT_FOUND" })
+            let source = original.clone()
+            let observations: u64 = 0
+            let page = query_publication(mut db, opts, info) { checks =>
+                observations += 1
+                if observations == 2 && name == "f" { assert checks.len() == 2 }
+                let current = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source)))
+                source = "function g() {}"
+                current == digest
+            }?
+            assert observations == 2 && page.code == "STALE_INDEX"
+            assert page.token.is_empty() && page.hits.is_empty() && page.freshness == "stale"
+        }
+    }
+}
+
+priv fn order_row(name: str, path: str, start: u32) -> SymbolRow {
+    SymbolRow {
+        id: "00", path: path.clone(), name: name.clone(),
+        decl: Declaration { name: name.clone(), visibility: "local", line: 1, start: start, stop: start + 1, extent: 0, end: 200, signature_end: 200, implementation: 0, exposure: "local", body: 0, body_end: 0 },
+    }
+}
+
+test "search rejects repeated and reversed rows inside a page" {
+    assert in_order([]) && in_order([order_row("f", "a.ts", 9)])
+    assert in_order([order_row("f", "a.ts", 9), order_row("f", "a.ts", 109), order_row("f", "b.ts", 9), order_row("fa", "a.ts", 9)])
+    assert !in_order([order_row("f", "a.ts", 9), order_row("f", "a.ts", 9)])
+    assert !in_order([order_row("f", "a.ts", 109), order_row("f", "a.ts", 9)])
+    assert !in_order([order_row("f", "b.ts", 9), order_row("f", "a.ts", 9)])
+    assert !in_order([order_row("fa", "a.ts", 9), order_row("f", "a.ts", 9)])
+}
+
+test "search source reads refuse by size before growing the buffer" {
+    provide { Checkout } {
+        let path = "graph_storage.blood"
+        let bytes: Vec<u8> = []
+        let size = scan_bytes(path, 0, 1048576, mut bytes)
+        assert size > 8192 && bytes.len() == size.to_u64()
+        assert scan_bytes(path, 0, bytes.len(), mut bytes) == size
+        // Both versions of a refusal return -2. Only the untouched first
+        // buffer shows that nothing was allocated to reach it.
+        let refused: Vec<u8> = []
+        assert scan_bytes(path, 0, 8192, mut refused) == -2 && refused.len() == 4096
+        assert scan_bytes(path, 0, size.to_u64() - 1, mut refused) == -2 && refused.len() == 4096
+    }
+}
+
+test "search retries a busy read four times and no other failure" {
+    let reads: u64 = 0
+    assert retry_busy() { reads += 1; .Err(.Busy) }.code == "INDEX_BUSY" && reads == 4
+    reads = 0
+    let page = retry_busy() {
+        reads += 1
+        if reads < 4 { .Err(.Busy) } else { .Ok(Page { token: "fourth" }) }
+    }
+    assert reads == 4 && page.code.is_empty() && page.token == "fourth"
+    reads = 0
+    assert retry_busy() { reads += 1; .Err(.Corrupt) }.code == "INDEX_UNAVAILABLE" && reads == 1
+}
+
+test "search observation fails outside the published root" {
+    provide { std.sys.Host, Checkout } {
+        let info = PublicationInfo { token: "test", automatic: false }
+        let checks: Map<str, Vec<Declaration>> = Map.new()
+        assert observe(std.path.resolve(".") ?? "", info, checks)?
+        assert !observe("/elsewhere", info, checks)?
+    }
+}

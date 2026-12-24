@@ -10,14 +10,23 @@ priv struct Manifest {
     bytes: u64 = 0,
 }
 
-priv fn scan_bytes(path: str, listing: i32, mut bytes: Vec<u8>) -> i32 needs { Checkout } {
+priv const DISCOVERY_BUFFER_LIMIT: u64 = 1048576
+
+priv fn scan_bytes(path: str, listing: i32, limit: u64, mut bytes: Vec<u8>) -> i32 needs { Checkout } {
     let size: u64 = 4096
     loop {
         bytes = Vec.filled(size, 0u8)
         let n = Checkout.scan(std.bytes.of_str(path), listing, mut bytes)
         if n >= 0 { bytes.truncate(n.to_u64()) }
-        if n != -2 || size == 1048576 { return n }
-        size *= 2
+        if n != -2 || size >= limit { return n }
+        if listing == 0 {
+            // read_regular reports its no-follow stat in the first four bytes.
+            let needed = std.bytes.load_u32_le(bytes.view_of(), 0).to_u64()
+            if needed > limit { return -2 }
+            // A second resize means the file grew during this observation.
+            if size != 4096 || needed <= size { return -1 }
+            size = needed
+        } else { size = std.num.min(limit, size * 2) }
     }
 }
 
@@ -32,7 +41,7 @@ priv fn sensitive(name: str) -> bool {
 priv fn walk(base: str, depth: u64, mut rules: Vec<IgnoreRule>, mut manifest: Manifest, mut data: Metrics) -> bool needs { Checkout } {
     if depth > 128 { return false }
     let bytes: Vec<u8> = []
-    let n = scan_bytes(base, 1, mut bytes)
+    let n = scan_bytes(base, 1, DISCOVERY_BUFFER_LIMIT, mut bytes)
     if n == -3 {
         data.skip_repository += 1
         return true
@@ -46,7 +55,7 @@ priv fn walk(base: str, depth: u64, mut rules: Vec<IgnoreRule>, mut manifest: Ma
     let prefix = if base.is_empty() { "" } else { "$base/" }
     let inherited = rules.len()
     if has_rules {
-        if scan_bytes("${prefix}.gitignore", 0, mut bytes) < 0 { return false }
+        if scan_bytes("${prefix}.gitignore", 0, DISCOVERY_BUFFER_LIMIT, mut bytes) < 0 { return false }
         let content = std.text.from_utf8(bytes) ?? return false
         if content.contains(zero) { return false }
         add_rules(mut rules, base, content)
@@ -70,7 +79,7 @@ priv fn walk(base: str, depth: u64, mut rules: Vec<IgnoreRule>, mut manifest: Ma
         } else if directory {
             if !walk(path, depth + 1, mut rules, mut manifest, mut data) { return false }
         } else if supported(name) {
-            let count = scan_bytes(path, 0, mut bytes)
+            let count = scan_bytes(path, 0, DISCOVERY_BUFFER_LIMIT, mut bytes)
             if count == -2 {
                 data.skip_oversized += 1
                 continue

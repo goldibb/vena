@@ -1,0 +1,325 @@
+namespace vena
+
+priv const MAX_KEY_BYTES: u64 = 32768
+priv const PAGE_BYTES: u64 = 60000
+
+priv struct SearchOptions {
+    target: str, symbol: bool, by_id: bool, strict: bool = true, json: bool = false,
+    expected: str = "", limit: u64 = 20, offset: u64 = 0,
+}
+
+priv fn lower_hex(s: str) -> bool {
+    for c in s.chars() {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+priv fn valid_digest(s: str) -> bool { s.len() == 64 && lower_hex(s) }
+
+priv fn decimal(s: str, maximum: u64) -> Option<u64> {
+    if s.is_empty() { return .None }
+    for c in s.chars() { if c < 48 || c > 57 { return .None } }
+    let n = std.num.parse_u64(s) ?? return .None
+    if n > maximum { return .None }
+    .Some(n)
+}
+
+priv fn valid_key(key: str) -> bool {
+    let parts = key.split("@")
+    if parts.is_empty() || parts.len() > 2 || parts[0].is_empty() || parts[0].len() % 2 != 0 || !lower_hex(parts[0]) { return false }
+    if parts.len() == 1 { return true }
+    let suffix = parts[1]
+    !(suffix.len() > 1 && suffix.starts_with("0")) && decimal(suffix, 4294967295).is_some()
+}
+
+priv fn search_options(args: Vec<str>) -> Option<SearchOptions> {
+    if args.len() < 4 || args[2] != "--cache" || args[3].starts_with("--") { return .None }
+    let symbol = args[0] == "symbol"
+    let by_id = symbol && args[1].starts_with("id:")
+    let target = if by_id { args[1][3..args[1].len()].clone() } else { args[1].clone() }
+    if by_id {
+        if target.len() > MAX_KEY_BYTES || !valid_key(target) { return .None }
+    } else {
+        if target.is_empty() || target.len() > 256 || target.starts_with("--") { return .None }
+        for c in target.chars() { if c <= 32 || c == 127 { return .None } }
+    }
+    let opts = SearchOptions { target: move target, symbol: symbol, by_id: by_id }
+    let seen: Set<str> = Set.new()
+    let i: u64 = 4
+    while i < args.len() {
+        let flag = args[i]
+        if !seen.insert(flag.clone()) { return .None }
+        i += 1
+        if flag == "--json" { opts.json = true; continue }
+        if flag == "--strict" || flag == "--snapshot-only" {
+            if !seen.insert("mode") { return .None }
+            opts.strict = flag == "--strict"
+            continue
+        }
+        if i == args.len() { return .None }
+        let value = args[i]
+        i += 1
+        if flag == "--snapshot" && valid_digest(value) { opts.expected = value.clone() }
+        else if !symbol && flag == "--limit" { opts.limit = decimal(value, 100) ?? return .None }
+        else if !symbol && flag == "--offset" { opts.offset = decimal(value, 2147483647) ?? return .None }
+        else { return .None }
+    }
+    if opts.limit == 0 || (opts.offset > 0 && opts.expected.is_empty()) { return .None }
+    .Some(move opts)
+}
+
+// The exclusive upper bound skips surrogate code points. A prefix made
+// entirely of maximal scalars has no finite upper bound.
+priv fn prefix_end(prefix: str) -> str {
+    let cut: u64 = 0
+    let next: u32 = 0
+    for (i, c) in prefix.char_indices() {
+        if c < 1114111 {
+            cut = i
+            next = if c == 55295 { 57344 } else { c + 1 }
+        }
+    }
+    if next == 0 { return "" }
+    let end = prefix[0..cut].clone()
+    end.push_scalar(next)
+    move end
+}
+
+priv struct Page {
+    hits: Vec<SearchHit> = [], remaining: u64 = 0, token: str = "", code: str = "", freshness: str = "unchecked",
+}
+
+@derive(std.Json)
+priv struct SearchHit {
+    id: str, name: str, kind: str = "function", language: str, path: str,
+    @std.Json(rename: "package") pkg: str,
+    conditional: bool, visibility: str, line: u32,
+    @std.Json(rename: "nameSpan") name_span: Vec<u32>,
+    @std.Json(rename: "declarationSpan") declaration_span: Vec<u32>,
+    @std.Json(rename: "bodySpan") body_span: Option<Vec<u32>>,
+}
+
+// Ignore the sites array instead of allocating every call and import.
+@derive(std.Json)
+priv struct FileDeclarations {
+    pkg: str, conditional: bool, declarations: Vec<Declaration>,
+}
+
+// One file's validated facts, addressable by the unique identifier start.
+priv struct DeclarationIndex {
+    facts: FileFacts, positions: Map<u32, u64>,
+}
+
+priv fn well_formed(path: str, decl: Declaration) -> bool {
+    let visible = if path.ends_with(".go") { decl.visibility == "go" } else { decl.visibility == "local" || decl.visibility == "export" }
+    visible && decl.line > 0 && coherent_decl(decl)
+}
+
+// Validate every file the same way, also when it contributes no hit.
+// Totals and ranks are only evidence if these facts are sound.
+priv fn file_declarations(mut db: bsqlite.Database, path: str) -> DeclarationIndex needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT facts FROM graph_files WHERE path = ?", [sql_text(path)])?
+    if rows.len() != 1 { fail .Corrupt }
+    let data = std.json.decode<FileDeclarations>(text_cell(rows, 0, 0)?) ?? fail .Corrupt
+    if path.ends_with(".go") {
+        if data.pkg.is_empty() || (conditional_go(path) && !data.conditional) { fail .Corrupt }
+    } else if !data.pkg.is_empty() || data.conditional { fail .Corrupt }
+    let facts = FileFacts { pkg: move data.pkg, conditional: data.conditional, declarations: move data.declarations }
+    let positions: Map<u32, u64> = Map.new()
+    for i in 0..facts.declarations.len() {
+        let start = facts.declarations[i].start
+        if positions.contains(start) || !well_formed(path, facts.declarations[i]) { fail .Corrupt }
+        positions.insert(start, i)
+    }
+    DeclarationIndex { facts: move facts, positions: move positions }
+}
+
+priv struct SymbolRow { id: str, path: str, name: str, decl: Declaration }
+
+priv fn symbol_rows(rows: bsqlite.RowSet) -> Vec<SymbolRow> fails { bsqlite.Error } {
+    let out: Vec<SymbolRow> = []
+    for i in 0..rows.len() {
+        let decl = std.json.decode<Declaration>(text_cell(rows, i, 3)?) ?? fail .Corrupt
+        out.push(SymbolRow { id: text_cell(rows, i, 0)?, path: text_cell(rows, i, 1)?, name: text_cell(rows, i, 2)?, decl: move decl })
+    }
+    move out
+}
+
+// Equality with the validated facts covers every field of the row.
+priv fn checked_hit(row: SymbolRow, index: DeclarationIndex, duplicate: Set<str>) -> SearchHit fails { bsqlite.Error } {
+    let decl = row.decl
+    let facts = index.facts
+    let position = index.positions.lookup(decl.start) ?? fail .Corrupt
+    if row.name != decl.name || facts.declarations[position] != decl || declaration_key(row.path, facts, duplicate, decl) != row.id { fail .Corrupt }
+    SearchHit {
+        id: "id:${row.id}", name: row.name.clone(), path: row.path.clone(), language: symbol_language(row.path), pkg: facts.pkg.clone(),
+        conditional: facts.conditional, visibility: decl.visibility.clone(), line: decl.line,
+        name_span: [decl.start, decl.stop], declaration_span: [decl.extent, decl.end],
+        body_span: if decl.body == 0 { .None } else { .Some([decl.body, decl.body_end]) },
+    }
+}
+
+// Starts are unique per file, so no two declarations tie on all three fields.
+priv fn precedes(path: str, decl: Declaration, row: SymbolRow) -> bool {
+    if decl.name != row.decl.name { return decl.name < row.decl.name }
+    if path != row.path { return path < row.path }
+    decl.start < row.decl.start
+}
+
+priv fn in_order(rows: Vec<SymbolRow>) -> bool {
+    for i in 1..rows.len() { if !precedes(rows[i - 1].path, rows[i - 1].decl, rows[i]) { return false } }
+    true
+}
+
+// Published declarations matching the query, and how many of them sort
+// before the first and last row of the page.
+@derive(Copy)
+priv struct Ranks { first: u64 = 0, last: u64 = 0, total: u64 = 0 }
+
+priv fn count_matches(mut ranks: Ranks, opts: SearchOptions, path: str, facts: FileFacts, rows: Vec<SymbolRow>) {
+    for decl in facts.declarations {
+        if opts.symbol {
+            if decl.name != opts.target { continue }
+        } else if !decl.name.starts_with(opts.target) { continue }
+        ranks.total += 1
+        if rows.is_empty() { continue }
+        if precedes(path, decl, rows[0]) { ranks.first += 1 }
+        if precedes(path, decl, rows[rows.len() - 1]) { ranks.last += 1 }
+    }
+}
+
+priv fn result_page(opts: SearchOptions, info: PublicationInfo) -> Page {
+    Page { token: info.token.clone(), freshness: if opts.strict { "checked" } else { "unchecked" } }
+}
+
+// A hit needs only its own file. Before reporting a miss, make sure that no
+// published declaration owns the ID: its row may be lost or altered.
+priv fn id_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = result_page(opts, info)
+    let selected = db.query_params("SELECT id, path, name, declaration FROM graph_symbols WHERE kind = 'function' AND id = ? LIMIT 2", [sql_text(opts.target)])?
+    let rows = symbol_rows(selected)?
+    if rows.is_empty() {
+        for path in info.digests.keys_view() {
+            let index = file_declarations(mut db, path)?
+            let duplicate = duplicate_names(index.facts)
+            for decl in index.facts.declarations {
+                if declaration_key(path, index.facts, duplicate, decl) == opts.target { fail .Corrupt }
+            }
+        }
+        page.code = "TARGET_NOT_FOUND"
+        return move page
+    }
+    if rows.len() > 1 { fail .Corrupt }
+    let index = file_declarations(mut db, rows[0].path)?
+    page.hits.push(checked_hit(rows[0], index, duplicate_names(index.facts))?)
+    if opts.strict { checks.insert(rows[0].path.clone(), [rows[0].decl.clone()]) }
+    move page
+}
+
+// The page is exact if its rows are published declarations in strict order,
+// its first and last rows hold the requested ranks, and the totals agree.
+// This detects a corrupt sort key outside LIMIT that displaces a valid hit.
+priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
+    let page = result_page(opts, info)
+    let params: Vec<bsqlite.OwnedVal> = [sql_text(opts.target)]
+    let predicate = if opts.symbol { "name = ?" } else {
+        let upper = prefix_end(opts.target)
+        if upper.is_empty() { "name >= ?" } else {
+            params.push(sql_text(upper))
+            "name >= ? AND name < ?"
+        }
+    }
+    let source = "FROM graph_symbols WHERE kind = 'function' AND $predicate"
+    let counts = db.query_params("SELECT count(*) $source", params.view_of())?
+    let cell = counts.cell(0, 0) ?? fail .Corrupt
+    let count = cell.as_i64() ?? fail .Corrupt
+    if count < 0 { fail .Corrupt }
+    let total = count.to_u64()
+    let available = if opts.offset < total { total - opts.offset } else { 0 }
+    let rows: Vec<SymbolRow> = []
+    // Past the end there is nothing to sort, however many rows match.
+    if available > 0 {
+        // Binary ordering places an exact match before its proper extensions.
+        // Ask the engine to order numeric JSON starts before applying the page.
+        let order = "ORDER BY name, path, json_extract(declaration, '$.start'), id"
+        let selected = db.query_params("SELECT id, path, name, declaration $source $order LIMIT ${opts.limit} OFFSET ${opts.offset}", params.view_of())?
+        rows = symbol_rows(selected)?
+    }
+    if rows.len() != std.num.min(available, opts.limit) || !in_order(rows) { fail .Corrupt }
+    page.remaining = available - rows.len()
+    if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
+    if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
+
+    // Group only the bounded page. Drop each file's facts before decoding
+    // the next, then emit hits in their original SQL order.
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..rows.len() {
+        let indices = groups.remove(rows[i].path) ?? []
+        indices.push(i)
+        groups.insert(rows[i].path.clone(), move indices)
+    }
+    let ranks = Ranks {}
+    let hits: Map<u64, SearchHit> = Map.new()
+    for path in info.digests.keys_view() {
+        let index = file_declarations(mut db, path)?
+        count_matches(mut ranks, opts, path, index.facts, rows)
+        let indices = groups.get_view(path) ?? continue
+        let duplicate = duplicate_names(index.facts)
+        let pending: Vec<Declaration> = []
+        for i in indices.view_of() {
+            hits.insert(i, checked_hit(rows[i], index, duplicate)?)
+            pending.push(rows[i].decl.clone())
+        }
+        if opts.strict { checks.insert(path.clone(), move pending) }
+    }
+    if ranks.total != total { fail .Corrupt }
+    if !rows.is_empty() && (ranks.first != opts.offset || ranks.last + 1 != opts.offset + rows.len()) { fail .Corrupt }
+    for i in 0..rows.len() {
+        let hit = hits.remove(i) ?? fail .Corrupt
+        if hit.id.len() > MAX_KEY_BYTES + 3 {
+            if page.hits.is_empty() { return Page { code: "RESULT_TOO_LARGE" } }
+            page.remaining += rows.len() - i
+            break
+        }
+        page.hits.push(move hit)
+    }
+    move page
+}
+
+priv fn search_once(scope: IndexScope, opts: SearchOptions) -> Page needs { std.sys.Fs, Checkout } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(scope.path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    let info = read_publication(mut db, scope.root)?
+    query_publication(mut db, opts, info) { checks => observe(scope.root, info, checks)? }?
+}
+
+priv fn query_publication(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo,
+    fresh: |Map<str, Vec<Declaration>>| -> bool fails E) -> Page needs { std.sys.Fs } fails { bsqlite.Error, E } {
+    let checks: Map<str, Vec<Declaration>> = Map.new()
+    if opts.strict && !fresh(checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
+    let page = if !opts.expected.is_empty() && opts.expected != info.token {
+        Page { code: "STALE_CONTEXT", token: info.token.clone() }
+    } else if opts.by_id { id_page(mut db, opts, info, mut checks)? }
+    else { name_page(mut db, opts, info, mut checks)? }
+    if opts.strict && !fresh(checks)? { return Page { code: "STALE_INDEX", freshness: "stale" } }
+    move page
+}
+
+priv fn read_failure(e: bsqlite.Error) -> Page {
+    if e is .ResourceLimit { return Page { code: "RESULT_TOO_LARGE" } }
+    if e is .Full || e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
+    Page { code: "INDEX_UNAVAILABLE" }
+}
+
+// Repeat the whole read on a fresh handle, never a partial result.
+priv fn retry_busy(read: || -> Result<Page, bsqlite.Error>) -> Page {
+    for _ in 0..4 {
+        match read() {
+            .Ok(page) => return move page,
+            .Err(e) => { if !(e is .Busy) { return read_failure(e) } },
+        }
+    }
+    Page { code: "INDEX_BUSY" }
+}

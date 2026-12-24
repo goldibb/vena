@@ -55,7 +55,15 @@ static int32_t read_regular(int dir, const char *name, dev_t device, uint8_t *ou
     struct stat st;
     if (fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
         st.st_nlink != 1 || st.st_dev != device) return -1;
-    if (st.st_size > (off_t)cap) return -2;
+    // A short file buffer carries the required capacity, saturated at
+    // UINT32_MAX. Never open or read an oversized file to measure it.
+    if (st.st_size > (off_t)cap) {
+        uint32_t needed = st.st_size > UINT32_MAX ? UINT32_MAX : (uint32_t)st.st_size;
+        if (cap >= 4) {
+            for (unsigned i = 0; i < 4; ++i) out[i] = (uint8_t)(needed >> (8 * i));
+        }
+        return -2;
+    }
     int fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) return -1;
     struct stat actual;

@@ -25,10 +25,11 @@ priv const WEB_ALIAS_END: u64 = 5
 priv const WEB_SPEC_START: u64 = 6
 priv const WEB_SPEC_END: u64 = 7
 priv const WEB_SCOPE_START: u64 = 8
+priv const WEB_BODY_START: u64 = 9
 priv const WEB_BODY_END: u64 = 10
 priv const WEB_FLAGS: u64 = 11
 priv const WEB_SIGNATURE_END: u64 = 12
-priv const WEB_BODY_START: u64 = 13
+priv const WEB_IMPLEMENTATION: u64 = 13
 priv const WEB_EXPOSURE: u64 = 14
 priv const WEB_LINE_START: u64 = 15
 priv const WEB_LINE_END: u64 = 16
@@ -43,4 +44,8 @@ priv fn exposure_name(code: u32) -> str {
         3 => "unknown",
         _ => "",
     }
+}
+
+priv fn known_exposure(name: str) -> bool {
+    name == "local" || name == "export" || name == "default" || name == "unknown"
 }

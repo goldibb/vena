@@ -95,7 +95,7 @@ class RebuildTest(GraphCase):
         self.assertEqual((upper["extent"], upper["signature_end"], upper["exposure"]), (10, 32, "export"))
         self.assertEqual(lower["exposure"], "local")
         arrow, caller, default = files["web.ts"]["declarations"]
-        self.assertEqual((arrow["extent"], arrow["signature_end"], arrow["body"], arrow["body_end"]), (13, 31, 32, 37))
+        self.assertEqual((arrow["extent"], arrow["signature_end"], arrow["body"], arrow["implementation"], arrow["body_end"]), (13, 31, 17, 32, 37))
         self.assertEqual((caller["exposure"], default["exposure"]), ("local", "default"))
         rows = [json.loads(row[-1]) for row in result["streams"]]
         tuples = [tuple(row[k] for k in ORDER) for row in rows]

@@ -7,7 +7,7 @@ test "extension signatures distinguish expressions from initializers" {
         let src = "export const f = (x: number) => x + 1;"
         assert index_web(mut graph, PathInput { key: "a.ts", display: "a.ts" }, src)
         let d = graph.facts.declarations[0]
-        assert d.extent == 13 && d.signature_end == 31 && d.body == 32
+        assert d.extent == 13 && d.signature_end == 31 && d.body == 17 && d.implementation == 32 && d.body_end == 37
         assert d.exposure == "export"
         let bad = d.clone()
         bad.signature_end = 33
@@ -116,7 +116,7 @@ test "extension over a limit publishes coverage but no streams" {
 
 test "extension folds equal declarations and rejects conflicting ones" {
     let decl = Declaration { name: "f", visibility: "local", exposure: "local", line: 1, start: 9, stop: 10,
-        extent: 0, end: 15, signature_end: 12, body: 13, body_end: 15 }
+        extent: 0, end: 15, signature_end: 12, implementation: 13, body: 13, body_end: 15 }
     let later = decl.clone()
     later.start = 20
     let p = Preparation {}

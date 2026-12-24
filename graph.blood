@@ -2,11 +2,13 @@ namespace vena
 
 /// Extraction is independent of the manifest. Offsets always refer to the
 /// exact hashed bytes. Zero body offsets denote a declaration without a body.
+/// Body is the initializer of a variable. Implementation starts the part of
+/// it that runs, so an arrow keeps its parameters in the signature.
 @derive(std.Json, std.Eq)
 priv struct Declaration {
     name: str, visibility: str, start: u32, stop: u32, line: u32,
     extent: u32, end: u32, body: u32, body_end: u32,
-    signature_end: u32, exposure: str,
+    signature_end: u32, implementation: u32, exposure: str,
 }
 
 @derive(std.Json, std.Eq)
@@ -29,16 +31,19 @@ priv fn checked_range(src: str, start: u32, stop: u32) -> bool {
         src.is_char_boundary(start.to_u64()) && src.is_char_boundary(stop.to_u64())
 }
 
+// Rules that hold for the record alone. Readers apply them to every fact.
+priv fn coherent_decl(decl: Declaration) -> bool {
+    if decl.extent > decl.start || decl.start >= decl.stop || decl.stop > decl.signature_end { return false }
+    if (decl.stop - decl.start).to_u64() != decl.name.len() || !known_exposure(decl.exposure) { return false }
+    if decl.body == 0 { return decl.body_end == 0 && decl.implementation == 0 && decl.signature_end == decl.end }
+    decl.stop <= decl.body && decl.body <= decl.implementation && decl.signature_end <= decl.implementation &&
+        decl.implementation < decl.body_end && decl.body_end <= decl.end
+}
+
 priv fn valid_decl(src: str, decl: Declaration) -> bool {
-    if web_span(src, decl.start, decl.stop) != .Some(decl.name.clone()) { return false }
-    if !checked_range(src, decl.extent, decl.end) || decl.start < decl.extent || decl.stop > decl.end { return false }
-    if !checked_range(src, decl.extent, decl.signature_end) || decl.signature_end < decl.stop { return false }
-    if decl.exposure != "export" && decl.exposure != "local" && decl.exposure != "default" && decl.exposure != "unknown" { return false }
-    if decl.body == 0 && decl.signature_end != decl.end { return false }
-    if decl.body != 0 || decl.body_end != 0 {
-        if !checked_range(src, decl.body, decl.body_end) || decl.body < decl.signature_end || decl.body_end > decl.end { return false }
-    }
-    true
+    coherent_decl(decl) && web_span(src, decl.start, decl.stop) == .Some(decl.name.clone()) &&
+        checked_range(src, decl.extent, decl.end) && checked_range(src, decl.extent, decl.signature_end) &&
+        (decl.body == 0 || (checked_range(src, decl.body, decl.body_end) && checked_range(src, decl.implementation, decl.body_end)))
 }
 
 priv fn declare(mut facts: FileFacts, src: str, move decl: Declaration) -> bool {
@@ -57,12 +62,14 @@ priv fn conditional_go(path: str) -> bool {
     tags.len() > 1 && platforms.contains(" ${tags[tags.len()-1]} ")
 }
 
+priv fn symbol_language(path: str) -> str { if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" } }
+
 /// Exact key, hex encoded for SQLite TEXT. The owner sequence is empty for
 /// the supported top-level subset. The last field is the overload discriminator.
 priv fn symbol_key(path: str, facts: FileFacts, name: str) -> str {
     let pkg = facts.pkg
     let kind = if name.is_empty() { "module" } else { "function" }
-    let lang = if path.ends_with(".go") { "go" } else if path.ends_with(".tsx") { "tsx" } else { "ts" }
+    let lang = symbol_language(path)
     let bytes = std.bytes.Bytes.new()
     let fields = ["symbol-v1", lang, if pkg.is_empty() { path.clone() } else { std.path.parent(path) ?? "." }, pkg.clone(), path.clone(), kind.clone(), name.clone(), ""]
     for i in 0..fields.len() {
