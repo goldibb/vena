@@ -25,7 +25,8 @@ The tables are described in the [index format](INDEX_FORMAT.md). A refresh also
 rebuilds from source if a graph table, an index or a row of a file, symbol,
 summary or stream is missing. The seals of a file reject accidental changes to
 reused facts and keep the live cache. A refresh counts stream rows but does
-not read them. Recover from a changed row or seal with `--full`. A seal is not a defense against hostile replacement.
+not read them. Recover from a changed row or seal with `--full`. A seal is not
+a defense against hostile replacement.
 Resolver and symbol IDs are unchanged. Opening, freshness and token checks
 belong to the outer reader. No live Context, Impact or transport changes are
 included.
