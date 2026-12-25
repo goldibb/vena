@@ -41,13 +41,13 @@ priv fn push_row(mut ext: Extension, move row: StreamRow) {
     if within_limits(ext.p) { ext.rows.push(move row) } else { ext.rows.clear() }
 }
 
-priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, e: Evidence, relation: str, d: Decision) fails { bsqlite.Error } {
-    ext.p.decisions += e.copies
-    ext.p.steps += (d.probes.len() + d.alternatives.len()) * e.copies
-    if !d.binding.is_empty() { ext.p.steps += e.copies }
-    charge(mut ext.p, std.json.encode(d).len(), e.copies)
-    let owner = ext.syms.lookup(e.owner) ?? fail .Corrupt
-    let row = StreamRow { tag: "", endpoint: 0, key: "", file: ext.files.lookup(e.path) ?? fail .Corrupt,
+priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, refs: SiteRefs, relation: str, d: Decision) fails { bsqlite.Error } {
+    ext.p.decisions += refs.copies
+    ext.p.steps += (d.probes.len() + d.alternatives.len()) * refs.copies
+    if !d.binding.is_empty() { ext.p.steps += refs.copies }
+    charge(mut ext.p, std.json.encode(d).len(), refs.copies)
+    let owner = refs.owner
+    let row = StreamRow { tag: "", endpoint: 0, key: "", file: refs.file,
         start: site.start, stop: site.stop, role: site.role.clone(), relation: relation.clone(), peer: owner }
     if relation != "call" || d.outcome != "bound" {
         count_gap(mut ext.coverage[owner.to_u64() - 1].outgoing, relation, d.outcome)

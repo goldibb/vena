@@ -1,10 +1,10 @@
 namespace vena
 
 /// Which sort keys to count: those from lo up to but not including hi, and
-/// among them those before the first and before the last row of a page.
-priv struct KeyRange { lo: Vec<u8> = [], hi: Vec<u8> = [], first: Vec<u8> = [], last: Vec<u8> = [] }
+/// among them those before the last row of a page.
+priv struct KeyRange { lo: Vec<u8> = [], hi: Vec<u8> = [], last: Vec<u8> = [] }
 
-priv struct KeyScan { digest: str, symbols: u64 = 0, matches: u64 = 0, before_first: u64 = 0, before_last: u64 = 0 }
+priv struct KeyScan { digest: str, symbols: u64 = 0, matches: u64 = 0, before_last: u64 = 0 }
 
 /// Read the sort key of every symbol from the table, not from the sort index.
 /// Keys end with a fixed length after a zero byte, so the digest of all keys
@@ -26,7 +26,6 @@ priv fn read_keys(mut db: bsqlite.Database, mut keys: bsqlite.Statement, range: 
         scan.symbols += 1
         if key_before(key, range.lo.view_of()) || !key_before(key, range.hi.view_of()) { continue }
         scan.matches += 1
-        if key_before(key, range.first.view_of()) { scan.before_first += 1 }
         if key_before(key, range.last.view_of()) { scan.before_last += 1 }
     }
     scan.digest = std.enc.hex_32(hash.finish())

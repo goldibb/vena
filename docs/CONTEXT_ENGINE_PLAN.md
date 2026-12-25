@@ -31,7 +31,7 @@ network, parser or command execution capability. It never writes an index.
 ## Current boundary
 
 [CLI dispatch and scan facts](../main.blood) support indexing, callers and
-stdio MCP. [Storage](../storage.blood) resolves v3 candidates at query time.
+stdio MCP. [Storage](../storage.blood) resolves v4 candidates at query time.
 The stored path, line and owner cannot identify two same-line byte ranges
 or recover a declaration extent. Cached CLI callers skip disk verification.
 [The server](../mcp.blood) advertises only `vena_callers`, verifies the

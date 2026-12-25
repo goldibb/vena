@@ -193,13 +193,13 @@ priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publicati
     }
     if rows.len() != std.num.min(available, opts.limit) { fail .Corrupt }
     if !rows.is_empty() {
-        range.first = rows[0].key.clone()
         range.last = rows[rows.len() - 1].key.clone()
     }
     let scan = proven_keys(mut db, info, range)?
     if scan.matches != total { fail .Corrupt }
-    // The keys ascend, so the first and the last place prove all places between.
-    if !rows.is_empty() && (scan.before_first != opts.offset || scan.before_last != opts.offset + rows.len() - 1) { fail .Corrupt }
+    // The engine refuses a repeated key. So the place of the last row proves that
+    // none is missing before it, on this page or on an earlier one.
+    if !rows.is_empty() && scan.before_last != opts.offset + rows.len() - 1 { fail .Corrupt }
     page.remaining = available - rows.len()
     if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
     if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }

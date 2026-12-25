@@ -39,7 +39,7 @@ priv fn is_current_format(format: str) -> bool { format == FORMAT_CALLERS || for
 /// Whether an index of this format, current or older, belongs to a cache.
 priv fn is_scoped_format(format: str) -> bool { format.starts_with("vena-graph-") || format.starts_with("vena-discovery-") }
 
-// As GRAPH_ORPHANS, for callers tables that a refresh has loaded anew.
+// As GRAPH_ORPHANS, for the callers tables.
 priv const CALLER_ORPHANS: [str; 2] = [
     "vena_defs c LEFT JOIN vena_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
     "vena_calls c LEFT JOIN vena_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
@@ -217,6 +217,8 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let batch = Batch {}
     let state = GraphState { rebuild: full }
     let prepared = setup(mut db, full, !root.is_empty())?
+    // Rows of a lost file would otherwise stay, or pass for those of a new file with its number.
+    if !prepared.created && !prepared.rebuild { prepared.rebuild = has_orphans(mut db, CALLER_ORPHANS)? }
     let meta = db.query("SELECT format FROM vena_meta")?
     let prior = text_cell(meta, 0, 0)?
     if !root.is_empty() {
@@ -228,7 +230,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let high: i64 = 0
     if prepared.rebuild {
         for i in 0..old.len() {
-            if !paths.contains(text_cell(old, i, 1)?) { removed += 1 }
+            if !paths.contains(readable(old, i, 1)? ?? "") { removed += 1 }
         }
         drop_callers(mut db)?
         create_callers(mut db)?
@@ -266,8 +268,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
         let digest = "v3.1:$hash"
         let display = if root.is_empty() { file.display.clone() } else { std.path.relative(root, path) }
-        let entry: Vec<str> = [path.clone(), digest.clone(), display.clone()]
-        identity.push(std.json.encode(entry))
+        identity.push(input_identity(path, digest, display))
         let reusable = root.is_empty() || state.digests.lookup(display) == .Some(hash.clone())
         if !root.is_empty() {
             graph_entries.push(graph_entry(display, hash))
@@ -317,11 +318,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         }
     }
     let format = if automatic { FORMAT_DISCOVERY } else if root.is_empty() { FORMAT_CALLERS } else { FORMAT_EXPLICIT }
-    if automatic {
-        identity.push("discovery-v1")
-    }
-    identity.sort()
-    let token = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(identity))))
+    let token = input_token(mut identity, automatic)
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
     let snapshot = db.query("SELECT token, root FROM vena_snapshot")?
     let manifest = if root.is_empty() { "" } else { graph_manifest(mut graph_entries, format) }
@@ -367,8 +364,20 @@ priv fn lookup_snapshot(scope: IndexScope, target: str, strict: bool, expected: 
     fail .Busy
 }
 
-/// One indexed file. A damaged display fails only if a hit shows it.
-priv struct FileRow { path: str, display: Option<str> }
+priv fn input_identity(path: str, digest: str, display: str) -> str {
+    let entry: Vec<str> = [path.clone(), digest.clone(), display.clone()]
+    std.json.encode(entry)
+}
+
+/// The token of the callers tables: a digest of the list of files.
+priv fn input_token(mut identity: Vec<str>, automatic: bool) -> str {
+    if automatic { identity.push("discovery-v1") }
+    identity.sort()
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(identity))))
+}
+
+/// One indexed file.
+priv struct FileRow { path: str, display: str }
 
 priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: Option<str>, mut diag: Diagnostic) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock, Checkout } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(scope.path)?
@@ -383,12 +392,10 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
         if text_cell(graph_meta, 0, 1)? != GRAPH_FORMAT { fail .Unsupported }
     }
     let files: Set<str> = Set.new()
-    let token = if strict || !scope.root.is_empty() {
-        let state = db.query("SELECT token, root FROM vena_snapshot")?
-        if state.len() != 1 { fail .Corrupt }
-        if !scope.root.is_empty() && text_cell(state, 0, 1)? != scope.root { return .None }
-        text_cell(state, 0, 0)?
-    } else { "" }
+    let state = db.query("SELECT token, root FROM vena_snapshot")?
+    if state.len() != 1 { fail .Corrupt }
+    if !scope.root.is_empty() && text_cell(state, 0, 1)? != scope.root { return .None }
+    let token = text_cell(state, 0, 0)?
     let start = if diag.start != 0 { std.sys.Clock.now() } else { 0u64 }
     if automatic && scope.root.is_empty() { return .None }
     let manifest = db.query("SELECT file_id, path, digest, display, pkg FROM vena_files")?
@@ -399,6 +406,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
         if sources.len() != manifest.len() { return .None }
     }
     let by_id: Map<i64, FileRow> = Map.new()
+    let identity: Vec<str> = []
     let packages: Map<str, str> = Map.new()
     for i in 0..manifest.len() {
         let file_id = integer(manifest, i, 0)?
@@ -415,9 +423,13 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
             let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
             if text_cell(manifest, i, 2)? != "v3.1:$hash" { return .None }
         }
-        by_id.insert(file_id, FileRow { path: file.clone(), display: readable(manifest, i, 3)? })
+        let display = text_cell(manifest, i, 3)?
+        identity.push(input_identity(file, text_cell(manifest, i, 2)?, display))
+        by_id.insert(file_id, FileRow { path: file.clone(), display: move display })
         files.insert(std.path.normalize(file))
     }
+    // No file is lost, and none has another path than when it was read.
+    if input_token(mut identity, automatic) != token { fail .Corrupt }
     if start != 0 { diag.data.manifest_ns = std.sys.Clock.now() - start }
     // Disk drift takes precedence. A stale client must never scan another generation.
     if expected is .Some(previous) {
@@ -460,7 +472,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
                 }
             }
             let display = if scope.root.is_empty() {
-                row.display ?? fail .Corrupt
+                row.display.clone()
             } else {
                 std.path.relative(scope.root, site_path)
             }

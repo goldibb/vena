@@ -323,7 +323,7 @@ def corrupt_name_index():
     healthy, token = answer["results"], answer["snapshot"]
     assert paths(healthy) == ["a.ts", "b.ts", "c.ts"]
     with sqlite3.connect(db) as con:
-        first, second = (row[0] for row in con.execute("select sym_id from graph_symbols where name='f' order by search_ord limit 2"))
+        first, second, third = (row[0] for row in con.execute("select sym_id from graph_symbols where name='f' order by search_ord"))
     con.close()
     image = db.read_bytes()
 
@@ -333,11 +333,12 @@ def corrupt_name_index():
         return bytes([3, 12 + 2*len(key), 1]) + key + bytes([sym])
 
     a, b = entry("f", "a.ts", first), entry("f", "b.ts", second)
-    assert 1 < first < second < 128 and image.count(a) == image.count(b) == 1 and image.count(a + b) == 0
+    assert 1 < first < second < third < 128 and image.count(a) == image.count(b) == 1 and image.count(a + b) == 0
     # Every case keeps the number of entries. A refresh without changes looks up
     # each key and builds the graph again.
     for new_a, new_b, found in (
             (a, entry("f", "b.ts", first), None),                               # b.ts leads to the row of a.ts
+            (a, entry("f", "b.ts", third), None),                               # b.ts leads to the row of c.ts
             (entry("f", "a.ts", 99), b, None),                                  # a.ts leads to no row
             (entry("f", "a.ts", second), entry("f", "b.ts", first), healthy),   # exchanged rows, all on the page
             (entry("e", "a.ts", first), b, None)):                              # a.ts is no match
@@ -346,6 +347,9 @@ def corrupt_name_index():
             if found is None:
                 query("search", "f", mode, error="INDEX_UNAVAILABLE")
                 query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+                # Pages of two with a wrong first or a wrong last row.
+                query("search", "f", mode, "--limit", "2", error="INDEX_UNAVAILABLE")
+                query("search", "f", mode, "--limit", "2", "--snapshot", token, "--offset", "1", error="INDEX_UNAVAILABLE")
             else:
                 assert query("search", "f", mode)["results"] == found
                 # The first entry leads to b.ts. The engine sorts all rows up to

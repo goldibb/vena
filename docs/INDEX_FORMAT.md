@@ -59,8 +59,7 @@ so the order equals that of the separate fields.
 The next free numbers, `graph_decisions`, `graph_deps`, `graph_file_prep` and
 `graph_files.uncertain` have no reader yet. The last one says why names of a file
 stay unresolved. They let a later version change the graph of one file without
-another format. A refresh does not notice a lost row of `graph_decisions`,
-`graph_edges` or `graph_deps`.
+another format.
 
 ## Writing
 
@@ -83,7 +82,10 @@ of every table that refer to a missing one. The tests also run
   goes into the hashes of stream and coverage rows. Stage 4 can then compute
   those without the ID.
 - **Rows of streams and coverage** carry a hash that includes the public IDs
-  behind their numbers. A row that points to another symbol fails.
+  behind their numbers. A row that points to another symbol fails. A row whose
+  tag, endpoint or key changed to another valid one is missing from its own
+  stream without an error, and fails in the stream it moved to. No command reads
+  streams yet.
 - **Lost rows** show in counts: per file for declarations and uses, in
   `graph_preparation` for streams. A cursor counts the streams in the table and
   through the sort index. That needs `INDEXED BY`, as the engine otherwise reads
@@ -92,7 +94,7 @@ of every table that refer to a missing one. The tests also run
 - **Sort keys** of all symbols have one digest, `graph_meta.sort_digest`, over
   the keys in the order of `sym_id`. A lookup computes it again from the table.
   A search by name also counts there how many keys match and how many come before
-  its first and last hit. Whatever is wrong with the sort index, an answer is
+  its last hit. Whatever is wrong with the sort index, an answer is
   then complete and in order, or an error.
 - **Search** verifies the facts of the files it returns. By owner decision of
   2026-12-25 it does not read other files. Damage to them that leaves the sort
@@ -101,7 +103,18 @@ of every table that refer to a missing one. The tests also run
   the digest, looks up each symbol by sort key and each file by path, and counts
   the entries of both indexes. It builds the graph again if one of these does not
   fit. Above 1,000,000 symbols it does not notice added entries, which no search
-  returns.
+  returns. A key that is twice in a unique index stops every refresh, as the
+  engine does not write to such a file. The message then says to delete it.
+- **Callers tables.** `vena_snapshot.token` is a digest of path, content hash and
+  shown name of every file. `callers` and MCP compute it again and refuse a list
+  that lost or changed a file. A refresh looks for uses and definitions of a
+  file that is not in the list, and then reads all files again. Otherwise their
+  uses would appear twice, or in a new file that got the free number.
+- **Not noticed.** `vena_calls` and `vena_defs` have no seals, so a lost or altered
+  row changes the answer of `callers`, as it did before this format. A
+  lost or altered row of `graph_decisions`, `graph_edges` or `graph_deps` and an
+  altered one of `graph_file_prep` or `graph_files.uncertain` stay as well. No
+  reader uses these yet. `index --full` writes all of them again.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

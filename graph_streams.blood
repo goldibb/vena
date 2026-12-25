@@ -147,10 +147,10 @@ priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs 
     // rows have a key and no endpoint. No stream would show another mix. The
     // limits keep the number of entries below what INDEXED BY can take.
     let probe = code_of(TAGS, "probe") ?? fail .Corrupt
-    let typed = "typeof(tag) = 'integer' AND typeof(endpoint_sym) = 'integer' AND typeof(probe_key) = 'text' AND typeof(site_ord) = 'blob'"
+    let typed = "typeof(tag) = 'integer' AND typeof(endpoint_sym) = 'integer' AND typeof(probe_key) = 'text'"
     let shown = "tag >= 0 AND tag < ${TAGS.len()} AND site_ord > x'' AND CASE WHEN tag = $probe THEN endpoint_sym = 0 AND probe_key <> '' ELSE endpoint_sym > 0 AND probe_key = '' END"
-    let counts = db.query("SELECT count(*), coalesce(sum(CASE WHEN $typed AND $shown THEN 1 ELSE 0 END), 0) FROM graph_streams INDEXED BY graph_streams_ord")?
-    for col in 0..2 { if integer(counts, 0, col)? != p.entries.to_i64() { fail .Corrupt } }
+    let found = number(mut db, "SELECT coalesce(sum(CASE WHEN $typed AND $shown THEN 1 ELSE 0 END), 0) FROM graph_streams INDEXED BY graph_streams_ord")?
+    if found != p.entries { fail .Corrupt }
     if row_count(mut db, "streams")? != p.entries { fail .Corrupt }
     if !within_limits(p) { fail .ResourceLimit }
     move p

@@ -180,6 +180,16 @@ class RefreshCase(unittest.TestCase):
         else:
             self.cache_list("a.ts", "b.ts")
 
+    def check_advice(self):
+        """The command from the message works, or its own message leads to one that does."""
+        proc = self.discover("--full", status=(0, 1))
+        if proc.returncode:
+            path = db_file(self.cache)
+            self.assertEqual(proc.stderr, f"index failed: Error.Corrupt\nThis index cannot be repaired. Delete {path.resolve()} and run the command again.\n")
+            path.unlink()
+            self.discover("--full")
+        self.assertIn("a.ts:1 f", self.run_vena("symbol", "f", "--cache", self.cache).stdout)
+
 
 class NoOpTest(RefreshCase):
     """Group 1: a second refresh leaves the file untouched."""
@@ -378,6 +388,27 @@ class RepairTest(RefreshCase):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
                 self.check_repair(damage_sql(f"update graph_meta set {column}=x'ff'"))
 
+    def test_repair_row_that_its_indexes_still_know(self):
+        """The rows of a table are counted in the table, however small an index is."""
+        self.write("a.ts", "export function f() {}\nexport function g() {\n" + "  f()\n"*500 + "}\n")
+        self.discover()
+        original = image(self.cache)
+        path = db_file(self.cache)
+        hidden = "from sqlite_master where type='index' and tbl_name='graph_streams'"
+        with sqlite3.connect(path) as db:
+            indexes = db.execute("select * " + hidden).fetchall()
+            db.execute("pragma writable_schema=on")
+            db.execute("delete " + hidden)
+        db.close()
+        with sqlite3.connect(path) as db:
+            db.execute("delete from graph_streams where stream_id=7")
+            db.execute("pragma writable_schema=on")
+            db.executemany("insert into sqlite_master values (?,?,?,?,?)", indexes)
+        db.close()
+        self.assertEqual(len(indexes), 2)
+        self.assertEqual(self.discover().stdout, "parsed=1 reused=0 removed=0\n")
+        self.assertEqual(image(self.cache), original)
+
     def test_repair_graph_token(self):
         self.check_repair(damage_sql("update graph_meta set token='x'"))
         self.run_vena("search", "f", "--cache", self.cache)
@@ -394,16 +425,6 @@ class RefusalTest(RefreshCase):
         self.assertEqual((proc.stdout, proc.stderr), ("", DAMAGED))
         self.assert_untouched(self.cache, damaged)
         self.check_advice()
-
-    def check_advice(self):
-        """The command from the message works, or its own message leads to one that does."""
-        proc = self.discover("--full", status=(0, 1))
-        if proc.returncode:
-            path = db_file(self.cache)
-            self.assertEqual(proc.stderr, f"index failed: Error.Corrupt\nThis index cannot be repaired. Delete {path.resolve()} and run the command again.\n")
-            path.unlink()
-            self.discover("--full")
-        self.assertIn("a.ts:1 f", self.run_vena("symbol", "f", "--cache", self.cache).stdout)
 
     def test_refuse_corrupt_index_page(self):
         self.check_refusal(damage_page("graph_deps_probe"))
@@ -425,7 +446,8 @@ class RefusalTest(RefreshCase):
         for number in (2**63-1, 2**62, 0, -1):
             with self.subTest(number=number):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
-                self.check_refusal(damage_sql(f"update vena_files set file_id={number} where path like '%b.ts'"))
+                self.check_refusal(damage_sql(*(f"update {table} set file_id={number} where file_id=(select file_id from vena_files where path like '%b.ts')"
+                                                for table in ("vena_calls", "vena_defs", "vena_files"))))
 
     def test_refuse_scoped_index_as_db(self):
         self.seed("discover")
@@ -545,6 +567,29 @@ class ObsoleteTest(RefreshCase):
                              [("vena-graph-discovery-v2",)])
         self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache).stdout, "")
 
+    def test_every_older_format_is_replaced(self):
+        """A cache at any refresh, a database only with --full and never one that a cache wrote."""
+        self.seed()
+        self.db_list("a.ts", "b.ts")
+        for name in ("vena-callers-v1", "vena-callers-v2", "vena-callers-v3", "vena-discovery-v1", "vena-graph-explicit-v1", "vena-graph-discovery-v1"):
+            with self.subTest(name=name):
+                older = damage_sql(f"update vena_meta set format='{name}'")
+                older(db_file(self.cache))
+                self.assertEqual(self.discover().stdout, "parsed=2 reused=0 removed=0\n")
+                self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache).stdout, "a.ts:2 g\na.ts:2 g\nb.ts:2 h\n")
+                older(db_file(self.base))
+                before = state(self.base)
+                cached = "callers" not in name
+                advice = "This index was written with --cache. Name another FILE for --db.\n" if cached else OLDER + DB_REBUILD
+                self.assertEqual(self.db_list("a.ts", "b.ts", status=1).stderr, "index failed: Error.Unsupported\n" + advice)
+                self.assert_untouched(self.base, before)
+                proc = self.db_list("--full", "a.ts", "b.ts", status=1 if cached else 0)
+                if cached:
+                    self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + advice)
+                    self.assert_untouched(self.base, before)
+                else:
+                    self.assertEqual(proc.stdout, "parsed=2 reused=0 removed=0\n")
+
     def test_unknown_format_is_kept(self):
         """A refresh never replaces the tables of a format it does not know."""
         self.write("a.ts", "export function f() {}\n")
@@ -567,9 +612,10 @@ class ObsoleteTest(RefreshCase):
     def test_other_graph_format_hint(self):
         self.write("a.ts", "export function f() {}\n")
         self.discover()
-        damage_sql("update graph_meta set format='vena-graph-v99'")(db_file(self.cache))
-        proc = self.run_vena("callers", "f", "--cache", self.cache, status=1)
-        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + UNKNOWN + "DIR for --cache.\n")
+        for number, advice in ((2, OLDER + CACHE_REBUILD), (99, UNKNOWN + "DIR for --cache.\n")):
+            damage_sql(f"update graph_meta set format='vena-graph-v{number}'")(db_file(self.cache))
+            proc = self.run_vena("callers", "f", "--cache", self.cache, status=1)
+            self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + advice)
 
     def test_obsolete_hint(self):
         self.write("a.ts", "export function f() {}\n")
@@ -746,44 +792,75 @@ class UnreadableTest(RefreshCase):
             self.assertEqual(image(self.cache), original)
         self.each(check, ("vena_files", "display"), ("vena_snapshot", "token"), ("vena_snapshot", "root"))
 
-    def check_path(self, edit, stats, *flags):
-        def check(table):
-            before = Counter(image(self.cache, bytes)[table])
-            # A wrong file_id belongs to no input, as an unreadable path did.
-            damage_sql(f"update {table} set file_id=999999 where rowid="
-                       f"(select max(rowid) from {table})")(db_file(self.cache))
-            after = Counter(image(self.cache, bytes)[table])
-            edit()
-            self.assertEqual(self.discover(*flags).stdout, stats)
-            actual = image(self.cache, bytes)
-            self.cache = Path(tempfile.mkdtemp(dir=self.base))
-            self.discover()
-            wanted = image(self.cache, bytes)
-            # The damaged row stays and the lost one is not stored again, unless --full
-            # rebuilds the tables from source and drops both.
-            expected = Counter(wanted.pop(table))
-            if not flags:
-                expected = expected + (after - before) - (before - after)
-            self.assertEqual(Counter(actual.pop(table)), expected)
-            actual.pop("graph_meta"), wanted.pop("graph_meta")  # The instance is random.
-            self.assertEqual(actual, wanted)
+    def check_wrong_file(self, edit, stats, *flags):
         for table in ("vena_calls", "vena_defs"):
             with self.subTest(table=table):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                (self.root / "c.ts").unlink(missing_ok=True)
                 self.seed()
-                check(table)
+                # A row of no file. The next new file could get its number.
+                damage_sql(f"update {table} set file_id=3 where rowid=(select max(rowid) from {table})")(db_file(self.cache))
+                edit()
+                self.assertEqual(self.discover(*flags).stdout, stats)
+                self.check_like_new()
 
-    def test_unreadable_path_and_no_change(self):
-        self.check_path(lambda: None, "parsed=0 reused=2 removed=0\n")
+    def check_like_new(self):
+        """The refreshed index equals that of a new cache."""
+        actual = image(self.cache)
+        self.cache = Path(tempfile.mkdtemp(dir=self.base))
+        self.discover()
+        wanted = image(self.cache)
+        actual.pop("graph_meta"), wanted.pop("graph_meta")  # The instance is random.
+        self.assertEqual(actual, wanted)
 
-    def test_unreadable_path_and_an_edit(self):
-        self.check_path(lambda: self.write("a.ts", "export function f() {}\n"), "parsed=1 reused=1 removed=0\n")
+    def test_wrong_file_and_no_change(self):
+        self.check_wrong_file(lambda: None, "parsed=2 reused=0 removed=0\n")
 
-    def test_unreadable_path_and_a_removed_file(self):
-        self.check_path(lambda: (self.root / "a.ts").unlink(), "parsed=0 reused=1 removed=1\n")
+    def test_wrong_file_and_a_new_file(self):
+        self.check_wrong_file(lambda: self.write("c.ts", "export function k() {}\n"), "parsed=3 reused=0 removed=0\n")
 
-    def test_unreadable_path_and_a_full_refresh(self):
-        self.check_path(lambda: None, "parsed=2 reused=0 removed=0\n", "--full")
+    def test_wrong_file_and_a_removed_file(self):
+        def edit():
+            self.write("a.ts", "export function f() {}\n")
+            (self.root / "b.ts").unlink()
+        self.check_wrong_file(edit, "parsed=1 reused=0 removed=1\n")
+
+    def test_wrong_file_and_a_full_refresh(self):
+        self.check_wrong_file(lambda: None, "parsed=2 reused=0 removed=0\n", "--full")
+
+    def callers(self, name, *where, status=0):
+        proc = self.run_vena("callers", name, *where, status=status)
+        return proc.stdout if status == 0 else proc.stderr
+
+    def test_lost_file_row(self):
+        """Callers refuse the index. A refresh must not store the uses of the file twice."""
+        for name in ("a.ts", "b.ts"):
+            for mode in ("--cache", "--db"):
+                with self.subTest(name=name, mode=mode):
+                    folder = Path(tempfile.mkdtemp(dir=self.base))
+                    where = (mode, folder if mode == "--cache" else folder / "x.db")
+                    self.write("a.ts", "export function f() {}\nexport function g() { f() }\n")
+                    self.write("b.ts", 'import { f } from "./a"\nexport function h() { f() }\n')
+                    self.run_vena("index", *where, "a.ts", "b.ts")
+                    damage_sql(f"delete from vena_files where path like '%{name}'")(db_file(folder))
+                    rebuild = CACHE_REBUILD if mode == "--cache" else DB_REBUILD
+                    self.assertEqual(self.callers("f", *where, status=1), "cannot read index: Error.Corrupt\nThis index is damaged. " + rebuild)
+                    self.run_vena("index", *where, "a.ts", "b.ts")
+                    self.assertEqual(self.callers("f", *where), "a.ts:2 g\nb.ts:2 h\n")
+                    for unused in ("g", "h"):
+                        self.assertEqual(self.callers(unused, *where), "")
+
+    def test_changed_file_row(self):
+        """An answer names no file that was not read, and misses none."""
+        for change in ("path=replace(path, '{0}', 'z.ts')", "display='z.ts'", "display=x'ff'", "digest='x'"):
+            for name in ("a.ts", "b.ts"):
+                with self.subTest(change=change, name=name):
+                    self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                    self.seed()
+                    damage_sql(f"update vena_files set {change.format(name)} where path like '%{name}'")(db_file(self.cache))
+                    self.assertIn("Error.Corrupt", self.callers("f", "--cache", self.cache, status=1))
+                    self.discover()
+                    self.check_like_new()
 
     def test_unreadable_files_and_format_are_refused(self):
         def check(table, damage):
@@ -792,6 +869,8 @@ class UnreadableTest(RefreshCase):
             proc = self.discover(status=1)
             self.assertEqual((proc.stdout, proc.stderr), ("", DAMAGED))
             self.assert_untouched(self.cache, before)
+            # The advice of the message works for an unreadable row, as --full reads none.
+            self.check_advice()
         self.each(check, ("vena_files", "path"), ("vena_files", "digest"), ("vena_meta", "format"))
 
 

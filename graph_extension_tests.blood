@@ -161,11 +161,6 @@ priv fn sample_extension() -> Extension {
     move ext
 }
 
-priv fn sample_row(tag: str, endpoint: u32, start: u32) -> StreamRow {
-    StreamRow { tag: tag.clone(), endpoint, key: "", file: 1, start, stop: start+1,
-        role: "call", relation: "call", peer: 5 }
-}
-
 test "extension counters keep the largest fact" {
     let p = Preparation {}
     charge(mut p, 5, 2)
@@ -276,9 +271,9 @@ test "extension charges every raw copy and folds duplicate imports" {
 test "extension steps count probes, alternatives and the binding of each copy" {
     let ext = sample_extension()
     let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
-    let e = Evidence { copies: 2, id: "a:9", path: "a", owner: "E" }
+    let refs = SiteRefs { file: 1, site: 1, owner: 5, copies: 2 }
     let d = Decision { outcome: "ambiguous", reason: "export", alternatives: ["A", "B", "C"], probes: ["f", "g"], binding: "a:1" }
-    extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+    extend_decision(mut ext, Symbols {}, site, refs, "call", d)?
     assert ext.p.steps == 12
     // Each alternative and probe is one row, whatever the number of copies.
     assert ext.rows.len() == 5
@@ -287,9 +282,9 @@ test "extension steps count probes, alternatives and the binding of each copy" {
 test "extension lists each alternative once and names the module probes" {
     let ext = sample_extension()
     let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
-    let e = Evidence { copies: 1, id: "a:9", path: "a", owner: "E" }
+    let refs = SiteRefs { file: 1, site: 1, owner: 5, copies: 1 }
     let d = Decision { outcome: "ambiguous", reason: "export", alternatives: ["A", "A"], probes: ["f", "m", "g"], module_start: 1, module_count: 1 }
-    extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+    extend_decision(mut ext, Symbols {}, site, refs, "call", d)?
     assert ext.coverage[0].incoming.ambiguous == 1
     let keys: Vec<str> = []
     for row in ext.rows { keys.push(row.key.clone()) }
@@ -486,10 +481,10 @@ test "extension over a limit publishes coverage but no streams" {
             let owner = id_of(mut db, 2)?
             let target = id_of(mut db, 4)?
             let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
-            let e = Evidence { copies: 1, id: "a.ts:9", path: "a.ts", owner: owner.clone() }
+            let refs = SiteRefs { file: 1, site: 1, owner: 2, copies: 1 }
             let d = Decision { outcome: "bound", reason: "declaration", target: target.clone() }
             ext.p.bytes = MAX_IMAGE - std.json.encode(d).len() + excess
-            extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+            extend_decision(mut ext, Symbols {}, site, refs, "call", d)?
             if excess == 1 {
                 assert ext.rows.is_empty()
                 // A later fact can cross the limit while rows are still held.
@@ -808,6 +803,37 @@ test "extension notices a row lost from the table or from the sort index" {
             let db = bsqlite.Database.open_rw("/$name")?
             defer bsqlite.Database.close(move db)
             assert stored_preparation(mut db)?.entries == 2
+            assert (try preparation(mut db)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "extension notices a row or an entry too many" {
+    provide { std.sys.MemFs } {
+        // No stream would show an entry with tag 9.
+        for only_entry in [true, false] {
+            let tag = if only_entry { 9u64 } else { 0u64 }
+            let path = "/one-$tag"
+            let (one, root) = stream_image(path, "graph_streams_ord", [call_row("incoming", 2, 9)])?
+            {
+                let db = bsqlite.Database.open_rw(path)?
+                defer bsqlite.Database.close(move db)
+                let sql = "INSERT INTO graph_streams SELECT 2, file_id, endpoint_sym, $tag, peer_sym, row_hash, probe_key, x'02' FROM graph_streams"
+                assert db.exec_params(sql, [])? == 1
+            }
+            // Take the page of the sort index from one database and the rest from the other.
+            let two = std.sys.Fs.read(path)?
+            assert one.len() == two.len()
+            let size = std.bytes.load_u16_be(one, 16).to_u64()
+            for i in (root - 1) * size..root * size {
+                let byte = one[i]
+                one[i] = two[i]
+                two[i] = byte
+            }
+            std.sys.Fs.write("/mixed-$tag", if only_entry { one } else { two })?
+            let db = bsqlite.Database.open_rw("/mixed-$tag")?
+            defer bsqlite.Database.close(move db)
+            assert stored_preparation(mut db)?.entries == 1
             assert (try preparation(mut db)) is .Err(.Corrupt)
         }
     }

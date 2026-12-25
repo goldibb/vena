@@ -95,7 +95,7 @@ priv fn refuse_all_orphans(mut db: bsqlite.Database) needs { std.sys.Fs } fails 
     refuse_orphans(mut db, GRAPH_ORPHANS)?
 }
 
-test "a refresh refuses a row that refers to a missing one" {
+test "the lists of missing references cover every declared one" {
     provide { std.sys.Host, WebParser, GoParser } {
         let checked: u64 = 0
         let unnoticed: Vec<str> = []

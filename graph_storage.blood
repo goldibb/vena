@@ -153,16 +153,13 @@ priv fn declaration_counts(facts: FileFacts) -> Map<u32, u64> fails { bsqlite.Er
     move counts
 }
 
-priv struct Evidence {
-    id: str, path: str, owner: str, copies: u64,
-}
-
-/// One use of a file: the numbers that its rows refer to.
+/// One use of a file: the numbers that its rows refer to, and how often the
+/// file has it.
 @derive(Copy)
-priv struct SiteRefs { file: i64, site: i64, owner: i64 }
+priv struct SiteRefs { file: u32, site: i64, owner: u32, copies: u64 }
 
-priv fn record_decision(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension, mut deps: Set<str>, bindings: Map<str, i64>, symbols: Symbols, site: UseSite, evidence: Evidence, refs: SiteRefs, relation: str, decision: Decision) needs { std.sys.Fs } fails { bsqlite.Error } {
-    extend_decision(mut ext, symbols, site, evidence, relation, decision)?
+priv fn record_decision(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension, mut deps: Set<str>, bindings: Map<str, i64>, symbols: Symbols, site: UseSite, refs: SiteRefs, relation: str, decision: Decision) needs { std.sys.Fs } fails { bsqlite.Error } {
+    extend_decision(mut ext, symbols, site, refs, relation, decision)?
     let code = code_of(RELATIONS, relation) ?? fail .Corrupt
     let alternatives: Vec<str> = []
     for item in decision.alternatives {
@@ -172,15 +169,15 @@ priv fn record_decision(mut db: bsqlite.Database, mut batch: Batch, mut ext: Ext
     }
     let binding = if decision.binding.is_empty() { 0 } else { bindings.lookup(decision.binding) ?? fail .Corrupt }
     add_row(mut db, mut batch, "graph_decisions", [
-        .Int(refs.file), .Int(refs.site), .Int(code), .Int(code_of(OUTCOMES, decision.outcome) ?? fail .Corrupt),
+        .Int(refs.file.to_i64()), .Int(refs.site), .Int(code), .Int(code_of(OUTCOMES, decision.outcome) ?? fail .Corrupt),
         .Int(code_of(REASONS, decision.reason) ?? fail .Corrupt), .Int(binding), sql_text(std.text.join(alternatives, ","))])?
     for i in 0..decision.probes.len() {
         let key = probe_key(decision, i)
-        if deps.insert(key.clone()) { add_row(mut db, mut batch, "graph_deps", [.Int(refs.file), sql_text(key)])? }
+        if deps.insert(key.clone()) { add_row(mut db, mut batch, "graph_deps", [.Int(refs.file.to_i64()), sql_text(key)])? }
     }
     if decision.outcome == "bound" {
         let target = ext.syms.lookup(decision.target) ?? fail .Corrupt
-        add_row(mut db, mut batch, "graph_edges", [.Int(refs.file), .Int(refs.site), .Int(code), .Int(refs.owner), .Int(target.to_i64())])?
+        add_row(mut db, mut batch, "graph_edges", [.Int(refs.file.to_i64()), .Int(refs.site), .Int(code), .Int(refs.owner.to_i64()), .Int(target.to_i64())])?
     }
 }
 
@@ -196,7 +193,7 @@ priv fn add_sites(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension
     let counts = site_counts(facts)?
     let stored = counts.len()
     let check = site_seal(path)
-    let file = (ext.files.lookup(path) ?? fail .Corrupt).to_i64()
+    let file = ext.files.lookup(path) ?? fail .Corrupt
     let seen: Set<str> = Set.new()
     for site in facts.sites {
         if site.role != "import" || !seen.insert(site_key(site)) { continue }
@@ -214,24 +211,23 @@ priv fn add_sites(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension
         charge(mut ext.p, encoded.len(), copies)
         seal_fact(mut check, encoded, copies)
         ext.sites += 1
-        let refs = SiteRefs { file, site: ext.sites, owner: (ext.syms.lookup(owner) ?? fail .Corrupt).to_i64() }
-        add_row(mut db, mut batch, "graph_sites", site_row(refs.site, file, refs.owner, site, copies)?)?
-        let evidence = Evidence { copies, id: id.clone(), path: path.clone(), owner: move owner }
+        let refs = SiteRefs { file, site: ext.sites, owner: ext.syms.lookup(owner) ?? fail .Corrupt, copies }
+        add_row(mut db, mut batch, "graph_sites", site_row(refs.site, file.to_i64(), refs.owner.to_i64(), site, copies)?)?
         if site.role == "import" {
             bindings.insert(id.clone(), refs.site)
             let resolved = module_decision(symbols, path, site.spec)
-            record_decision(mut db, mut batch, mut ext, mut deps, bindings, symbols, site, evidence, refs, "module", resolved)?
+            record_decision(mut db, mut batch, mut ext, mut deps, bindings, symbols, site, refs, "module", resolved)?
             let binding = import_decision(symbols, path, site, resolved)
             if !site.type_only && duplicates.contains(site.spelling) {
                 binding = Decision { outcome: "unsupported", reason: "duplicate-import", module_count: resolved.probes.len(), probes: resolved.probes.clone() }
             }
-            record_decision(mut db, mut batch, mut ext, mut deps, bindings, symbols, site, evidence, refs, "import", binding)?
+            record_decision(mut db, mut batch, mut ext, mut deps, bindings, symbols, site, refs, "import", binding)?
             if site.type_only && values.contains(site.spelling) { continue }
             binding.binding = move id
             imports.insert(site.spelling.clone(), move binding)
         } else {
             let result = resolve_use(symbols, imports, path, facts, site)
-            record_decision(mut db, mut batch, mut ext, mut deps, bindings, symbols, site, evidence, refs, site.role, result)?
+            record_decision(mut db, mut batch, mut ext, mut deps, bindings, symbols, site, refs, site.role, result)?
         }
     }
     (sealed(check), stored)

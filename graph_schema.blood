@@ -52,10 +52,15 @@ priv const EDGE_ORPHANS: [str; 1] = [
     "graph_edges c LEFT JOIN graph_files f ON f.file_id = c.file_id LEFT JOIN graph_symbols s ON s.sym_id = c.source_sym LEFT JOIN graph_symbols t ON t.sym_id = c.target_sym LEFT JOIN graph_sites u ON u.site_id = c.site_id WHERE f.file_id IS NULL OR s.sym_id IS NULL OR t.sym_id IS NULL OR u.site_id IS NULL",
 ]
 
-priv fn refuse_orphans(mut db: bsqlite.Database, orphans: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn has_orphans(mut db: bsqlite.Database, orphans: [str]) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     for rows in orphans {
-        if !db.query("SELECT 1 FROM $rows LIMIT 1")?.is_empty() { fail .Corrupt }
+        if !db.query("SELECT 1 FROM $rows LIMIT 1")?.is_empty() { return true }
     }
+    false
+}
+
+priv fn refuse_orphans(mut db: bsqlite.Database, orphans: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if has_orphans(mut db, orphans)? { fail .Corrupt }
 }
 
 priv fn run_all(mut db: bsqlite.Database, statements: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
