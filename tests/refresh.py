@@ -464,7 +464,7 @@ class FifoTest(RefreshCase):
 
 
 class CostTest(RefreshCase):
-    """Group 7: work must not grow with the number of files times the size of the index."""
+    """Group 7: a refresh without changes costs much less than a full one."""
 
     def cost(self, *flags):
         # Processor time, because other checks run beside this one.
