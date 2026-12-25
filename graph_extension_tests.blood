@@ -600,8 +600,8 @@ test "extension cursors refuse every altered column" {
 test "extension refuses rows that no stream would show" {
     provide { std.sys.Host } {
         let accepted: Vec<str> = []
-        for (stream, change) in [(1i64, "tag = 9"), (1, "tag = 6"), (1, "tag = -1"), (1, "tag = 'bogus'"), (1, "tag = 3"), (1, "endpoint_sym = 0"), (1, "endpoint_sym = -5"),
-            (1, "endpoint_sym = 'x'"), (1, "probe_key = 'x'"), (1, "probe_key = x'78'"), (2, "probe_key = ''"), (2, "probe_key = x'78'"), (2, "endpoint_sym = 2"), (2, "tag = 1")] {
+        for (stream, change) in [(1i64, "tag = 9"), (1, "tag = 6"), (1, "tag = -1"), (1, "tag = 'bogus'"), (1, "tag = 1.5"), (1, "tag = 3"), (1, "endpoint_sym = 0"), (1, "endpoint_sym = -5"),
+            (1, "endpoint_sym = 'x'"), (1, "endpoint_sym = 2.5"), (1, "probe_key = 'x'"), (1, "probe_key = x'78'"), (2, "probe_key = ''"), (2, "probe_key = x'78'"), (2, "endpoint_sym = 2"), (2, "tag = 1")] {
             let db = stream_db([call_row("incoming", 2, 9), probe_row("key", 9)])?
             defer bsqlite.Database.close(move db)
             assert preparation(mut db)?.entries == 2
