@@ -154,8 +154,13 @@ def continuous_readers(flag):
             reads = [pool.submit(reader, call) for call in calls + [None] * 4]
             try:
                 ready.wait()
+                file = next(cache.glob("*.db"))
                 for _ in range(40):
-                    cli("index", flag, dest, "a.go")
+                    # An unchanged refresh publishes nothing. The open file keeps
+                    # its inode from being used again.
+                    with open(file, "rb") as old:
+                        cli("index", flag, dest, "--full", "a.go")
+                        assert os.fstat(old.fileno()).st_ino != file.stat().st_ino
             finally:
                 done.set()
             counts = [f.result() for f in reads]

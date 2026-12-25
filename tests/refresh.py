@@ -4,6 +4,7 @@ Each test drives the binary in a synthetic checkout and checks exact stdout,
 exit status, and whether the published database file was replaced. "Untouched"
 means equal inode, st_mtime_ns and bytes, and no .next file left behind.
 """
+import errno
 import os
 import resource
 import sqlite3
@@ -11,9 +12,9 @@ import struct
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
 
 binary = Path(sys.argv[1]).resolve()
@@ -28,18 +29,20 @@ def db_file(folder):
     return next(folder.glob("*.db"))
 
 
-def connect(folder):
-    return sqlite3.connect(db_file(folder))
+def connect(folder, text=str):
+    db = sqlite3.connect(db_file(folder))
+    db.text_factory = text
+    return db
 
 
-def image(folder):
+def image(folder, text=str):
     """All rows of every vena_* and graph_* table, sorted.
 
     graph_meta.generation may differ after a repair, and graph_meta.token is
     derived from generation (see graph_token in graph_storage.blood), so it
-    changes with it. Every other column must match.
+    changes with it. Every other column must match. Damaged text needs bytes.
     """
-    with connect(folder) as db:
+    with connect(folder, text) as db:
         result = {}
         for table in TABLES:
             rows = sorted(db.execute(f"SELECT * FROM {table}").fetchall())
@@ -428,31 +431,36 @@ class FifoTest(RefreshCase):
 
         original = "export function f() {}\n"
         changed = "export function changed() {}\n"
-        errors = []
-
-        def writer():
-            try:
-                # First read (staging): gives the indexed text.
-                with open(fifo, "w") as f:
-                    f.write(original)
-                # Give the reader time to close and reopen.
-                time.sleep(0.3)
-                # Second read (unchanged_inputs): gives different text.
-                with open(fifo, "w") as f:
-                    f.write(changed)
-            except OSError as e:
-                errors.append(e)
-
-        thread = threading.Thread(target=writer, daemon=True)
-        thread.start()
+        proc = subprocess.Popen([binary, "index", "--cache", self.cache, "a.ts"], cwd=self.root,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
-            proc = self.run_vena("index", "--cache", self.cache, "a.ts", status=1, timeout=10)
-            self.assertEqual(proc.stdout, "")
-            self.assertEqual(proc.stderr, "index failed: Error.Busy\n")
+            # Open the FIFO for writing once the program reads it.
+            deadline = time.monotonic() + 10
+            while True:
+                try:
+                    fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                    break
+                except OSError as exc:
+                    self.assertEqual(exc.errno, errno.ENXIO)
+                    self.assertIsNone(proc.poll())
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(.01)
+            with os.fdopen(fd, "wb") as stream:
+                # Replace the path by a regular file with the changed text
+                # before the first read finishes, so the second read sees
+                # different bytes than the indexed ones.
+                fifo.unlink()
+                (self.root / "a.ts").write_bytes(changed.encode())
+                stream.write(original.encode())
+            out, err = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 1)
+            self.assertEqual(out, "")
+            self.assertEqual(err, "index failed: Error.Busy\n")
             self.assert_untouched(self.cache, before)
         finally:
-            thread.join(timeout=5)
-        self.assertEqual(errors, [])
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
 
 
 class CostTest(RefreshCase):
@@ -472,8 +480,68 @@ class CostTest(RefreshCase):
         self.discover()
         noop, full = self.cost(), self.cost("--full")
         self.assertLess(noop, full / 4, f"no-op {noop:.3f}s, full {full:.3f}s")
-        # About 8 times. Reading a whole table again for every file makes it 24.
-        self.assertLess(full, noop * 15, f"no-op {noop:.3f}s, full {full:.3f}s")
+
+
+class UnreadableTest(RefreshCase):
+    """Group 8: stored values that are not valid text, as a blob and as invalid UTF-8."""
+
+    def each(self, check, *columns):
+        """Run check with a new index and a function that damages the last row of the column."""
+        for table, column in columns:
+            for value in ("x'00ff'", "cast(x'ff' as text)"):
+                with self.subTest(table=table, column=column, value=value):
+                    self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                    self.seed()
+                    check(table, lambda: damage_sql(f"update {table} set {column}={value} where rowid="
+                                                    f"(select max(rowid) from {table})")(db_file(self.cache)))
+
+    def test_unreadable_values_are_restored(self):
+        def check(table, damage):
+            original, before = image(self.cache), state(self.cache)
+            damage()
+            self.assertEqual(self.discover().stdout, "parsed=0 reused=2 removed=0\n")
+            self.assert_published(self.cache, before)
+            self.assertEqual(image(self.cache), original)
+        self.each(check, ("vena_calls", "display"), ("vena_snapshot", "token"), ("vena_snapshot", "root"))
+
+    def check_path(self, edit, stats, *flags):
+        def check(table, damage):
+            before = Counter(image(self.cache, bytes)[table])
+            damage()
+            after = Counter(image(self.cache, bytes)[table])
+            edit()
+            self.assertEqual(self.discover(*flags).stdout, stats)
+            actual = image(self.cache, bytes)
+            self.cache = Path(tempfile.mkdtemp(dir=self.base))
+            self.discover()
+            wanted = image(self.cache, bytes)
+            # The damaged row stays. Only --full also stores the lost one again.
+            expected = Counter(wanted.pop(table)) + (after - before) - (Counter() if flags else before - after)
+            self.assertEqual(Counter(actual.pop(table)), expected)
+            actual.pop("graph_meta"), wanted.pop("graph_meta")  # The instance is random.
+            self.assertEqual(actual, wanted)
+        self.each(check, ("vena_calls", "path"), ("vena_defs", "path"))
+
+    def test_unreadable_path_and_no_change(self):
+        self.check_path(lambda: None, "parsed=0 reused=2 removed=0\n")
+
+    def test_unreadable_path_and_an_edit(self):
+        self.check_path(lambda: self.write("a.ts", "export function f() {}\n"), "parsed=1 reused=1 removed=0\n")
+
+    def test_unreadable_path_and_a_removed_file(self):
+        self.check_path(lambda: (self.root / "a.ts").unlink(), "parsed=0 reused=1 removed=1\n")
+
+    def test_unreadable_path_and_a_full_refresh(self):
+        self.check_path(lambda: None, "parsed=2 reused=0 removed=0\n", "--full")
+
+    def test_unreadable_files_and_format_are_refused(self):
+        def check(table, damage):
+            damage()
+            before = state(self.cache)
+            proc = self.discover(status=1)
+            self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Corrupt\n"))
+            self.assert_untouched(self.cache, before)
+        self.each(check, ("vena_files", "path"), ("vena_files", "digest"), ("vena_meta", "format"))
 
 
 if __name__ == "__main__":

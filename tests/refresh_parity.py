@@ -106,8 +106,8 @@ def run_index(args, cwd, where):
 class Gen:
     """Small synthetic Go/TS/TSX sources. Function bodies hold plain calls
     such as '  w0_1(value)' and never declare a local variable, so most calls
-    resolve and graph_edges gets call rows. Names are unique per seed, so no
-    file ever declares a name a sibling already uses."""
+    resolve and graph_edges gets call rows. New names are unique per seed,
+    but a swap followed by a revert can put the same name into two files."""
 
     def __init__(self, rng, seed):
         self.rng = rng
