@@ -71,8 +71,9 @@ foreign keys off, as a parent can follow its children, and then looks for rows
 of every table that refer to a missing one. The tests also run
 `foreign_key_check` and `integrity_check`.
 
-If a quarter of the pages is free afterwards, as when tables of an older format
-or many files are gone, the writer packs the file before it publishes it.
+The writer packs a changed index before publication only when more than a
+quarter of its pages are free. This can happen after a format upgrade or the
+removal of many files.
 
 ## Checks
 
@@ -103,7 +104,7 @@ or many files are gone, the writer packs the file before it publishes it.
   then complete and in order, or an error.
 - **Search** verifies the facts of the files it returns. By owner decision of
   2026-12-25 it does not read other files. Damage to them that leaves the sort
-  keys alone does not change an answer, and the next refresh finds it.
+  keys alone does not change an answer. The next refresh checks their seals.
 - **Refresh** reads the facts of every file. If nothing changed, it also compares
   the digest, looks up each symbol by sort key and each file by path, and counts
   the entries of both indexes. It builds the graph again if one of these does not
@@ -134,11 +135,19 @@ or many files are gone, the writer packs the file before it publishes it.
   `graph_files.uncertain` and the next free numbers. No reader uses these yet. A
   refresh after any edit and `index --full` write all of them again. A refresh
   without changes refuses edges that refer to a missing row.
-- **Not repaired in the graph tables.** A refresh without changes accepts a
-  `sym_id` below 1 in the row of a module without edges, and leaves the coverage
-  row of the old number. It also misses the smallest 64-bit number if the entry of
-  its index is lost too. Vena writes only numbers from 1. No answer of a command
-  changes, and `index --full` repairs both.
+- **Internal numbers.** A refresh without changes can keep an altered `sym_id`
+  or `site_id` if no edge refers to it, owners still resolve and the order of
+  symbols across the graph or of uses within the file stays the same. For
+  example, the first module can keep a negative number while its coverage row
+  keeps the original number. Moving a later module ahead of the first changes
+  the sort digest and forces a rebuild. The lookup check starts strictly above
+  the smallest signed 64-bit value, so it can also miss a lost index entry at
+  that value. Vena itself assigns numbers from 1.
+- **Coverage and streams.** A refresh without changes counts these rows but
+  can keep altered values, including a bad `row_hash`. The internal readers
+  check hashes when they read a row, with the missing-row limitation above.
+  No current command reads these results. Use `index --full` to rebuild them
+  and reset the internal numbers before relying on them.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

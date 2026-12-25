@@ -258,6 +258,29 @@ class PublishTest(RefreshCase):
             lambda: (self.root / "b.ts").unlink(),
             "parsed=0 reused=1 removed=1\n", 1)
 
+    def remove_call_file(self, calls):
+        self.write("a.ts", "export function a() {\n" + " f()\n"*500 + "}\n")
+        self.write("b.ts", "export function b() {\n" + " f()\n"*calls + "}\n")
+        self.db_list("a.ts", "b.ts")
+        before = db_file(self.base).stat().st_size
+        self.assertEqual(self.db_list("a.ts").stdout, "parsed=0 reused=1 removed=1\n")
+        with connect(self.base) as db:
+            free = db.execute("pragma freelist_count").fetchone()[0]
+            pages = db.execute("pragma page_count").fetchone()[0]
+        return before, free, pages
+
+    def test_keep_one_quarter_free(self):
+        # With this split of the call and name indexes, removal frees 6 of 24 pages.
+        before, free, pages = self.remove_call_file(760)
+        self.assertEqual(4 * free, pages)
+        self.assertEqual(db_file(self.base).stat().st_size, before)
+
+    def test_pack_above_one_quarter_free(self):
+        # This split frees 7 of 23 pages before packing.
+        before, free, _ = self.remove_call_file(600)
+        self.assertEqual(free, 0)
+        self.assertLess(db_file(self.base).stat().st_size, before)
+
     def test_renamed_file_publishes(self):
         def rename():
             (self.root / "b.ts").rename(self.root / "c.ts")
