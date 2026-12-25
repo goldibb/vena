@@ -400,7 +400,6 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     if !scope.root.is_empty() && text_cell(state, 0, 1)? != scope.root { return .None }
     let token = text_cell(state, 0, 0)?
     let start = if diag.start != 0 { std.sys.Clock.now() } else { 0u64 }
-    if automatic && scope.root.is_empty() { return .None }
     let manifest = db.query("SELECT file_id, path, digest, display, pkg FROM vena_files")?
     let by_id: Map<i64, FileRow> = Map.new()
     let identity: Vec<str> = []
@@ -520,15 +519,19 @@ priv fn remedy(scope: IndexScope, e: bsqlite.Error) -> str needs { std.sys.Fs } 
     if e is .Corrupt { return damaged }
     if e is .Truncated || e is .InvalidHeader { return replacement(scope) }
     if !(e is .Unsupported) { return "" }
-    let (format, graph, resolver) = stored_formats(scope.path) ?? return ""
+    // The engine can reject a page even before it reads the format marker.
+    // A different destination is safe even if this file is still readable.
+    let other = if cached { "DIR for --cache" } else { "FILE for --db" }
+    let fresh = "Build a fresh index in another $other."
+    let (format, graph, resolver) = stored_formats(scope.path) ?? return fresh
     if !cached && is_scoped_format(format) { return "This index was written with --cache. Name another FILE for --db." }
     if code_of(FORMAT_OBSOLETE, format) is .Some || code_of(GRAPH_OBSOLETE, graph) is .Some || (graph == GRAPH_FORMAT && resolver != GRAPH_RESOLVER) {
         return "An older version of Vena wrote this index. Build it again: $rebuild."
     }
     // Only --db writes this format, so in a cache it is not the one Vena wrote.
     if cached && format == FORMAT_CALLERS { return damaged }
-    if is_current_format(format) && graph == GRAPH_FORMAT { return "" }
-    "This version of Vena does not know the format of this index. Choose another ${if cached { "DIR for --cache" } else { "FILE for --db" }}."
+    if is_current_format(format) && graph == GRAPH_FORMAT { return fresh }
+    "This version of Vena does not know the format of this index. Choose another $other."
 }
 
 /// What the user can do about an index that --full cannot build again. The
@@ -544,7 +547,9 @@ priv fn stored_formats(path: str) -> (str, str, str) needs { std.sys.Fs } fails 
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     let format = text_cell(db.query("SELECT format FROM vena_meta")?, 0, 0)?
-    if db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?.is_empty() { return (move format, GRAPH_FORMAT, GRAPH_RESOLVER) }
+    if format == FORMAT_CALLERS || db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?.is_empty() {
+        return (move format, GRAPH_FORMAT, GRAPH_RESOLVER)
+    }
     let graph = db.query("SELECT format, resolver FROM graph_meta")?
     (move format, text_cell(graph, 0, 0)?, readable(graph, 0, 1)? ?? "")
 }

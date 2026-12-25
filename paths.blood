@@ -35,25 +35,25 @@ priv fn validate_inputs(args: Vec<str>, first: u64, mut files: Set<str>, mut inp
     for i in first..args.len() {
         let path = args[i]
         if !supported(path) {
-            std.sys.Stdio.eprintln("unsupported extension: $path")
+            std.sys.Stdio.eprintln("unsupported extension: ${safe_text(path)}")
             return 2
         }
         let resolved = std.path.resolve(path) ?? {
-            std.sys.Stdio.eprintln("cannot resolve $path")
+            std.sys.Stdio.eprintln("cannot resolve ${safe_text(path)}")
             return 1
         }
         // Preserve the supplied module path for imports and future freshness checks.
         let key = module_key(cwd, path)
         let canonical = std.path.resolve(key) ?? return 1
         if canonical != resolved || physical.contains(resolved) || files.contains(key) {
-            std.sys.Stdio.eprintln("ambiguous or duplicate input: $path")
+            std.sys.Stdio.eprintln("ambiguous or duplicate input: ${safe_text(path)}")
             return 2
         }
         physical.insert(move resolved)
         if key.ends_with(".go") {
             let dir = std.path.parent(key) ?? return 1
             if go_dir != "" && go_dir != dir {
-                std.sys.Stdio.eprintln("expected one Go directory: $path")
+                std.sys.Stdio.eprintln("expected one Go directory: ${safe_text(path)}")
                 return 2
             }
             go_dir = move dir

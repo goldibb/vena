@@ -159,12 +159,17 @@ D1-a).
   as decoded text, so the peak is about twice the largest file. A file that
   grew to 200 MiB after indexing peaked at 425 MB before `STALE_INDEX`. Files
   above 1 GiB are refused by size before they are read.
-- **Target.** A search under 100 ms with 5,000 files applies to
-  `--snapshot-only`. On one Apple Silicon machine and 5,000 synthetic files
-  with 100,000 declarations, 15 runs of each kind (3 in strict mode) took a
-  median of 23 to 35 ms. The last page of all 100,000 matches took 71 ms. In
-  strict mode the medians were 321 to 358 ms. Peak RSS was 16 MB, and 37 MB in strict
-  mode. The last page took 30 MB more.
+- **Target.** The 100 ms goal at 5,000 files applies to `--snapshot-only`.
+  On one Apple Silicon Mac with 100,000 synthetic declarations, prefix
+  searches on the first page, exact lookups and misses had medians of
+  23–35 ms at `632d500` and 30–48 ms at `10184ee`. Strict mode also checked
+  the source files and took 321–336 ms and 398–592 ms respectively.
+  At offset 99,980 the snapshot-only medians were 71 ms and 100 ms,
+  and the strict medians were 358 ms and 721 ms.
+  A separate run alternating the same two binaries under load gave medians
+  of 125 ms and 141 ms at that offset, with maxima of 168 ms and 173 ms.
+  Deep pages can exceed the target. At `10184ee` the snapshot-only queries
+  used 16 MB of peak RSS on the first page and 46 MB on the last.
 
 ## Output contract
 

@@ -8,7 +8,7 @@ priv struct PublicationInfo {
 
 priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
     let format = check_format(mut db)?
-    if !format.starts_with("vena-graph-") { fail .Unsupported }
+    if !is_scoped_format(format) { fail .Unsupported }
     // Check the format first, so that an older graph is Unsupported and not Corrupt.
     let meta = db.query("SELECT format, root, resolver, instance, generation, manifest, token FROM graph_meta")?
     if meta.len() != 1 { fail .Corrupt }

@@ -852,16 +852,48 @@ class ObsoleteTest(RefreshCase):
             path.unlink()
             self.assertEqual(refresh().stdout, "parsed=2 reused=0 removed=0\n")
 
-    def test_unwritable_header(self):
-        """Readers accept this schema format and a refresh does not. The stored formats are not to blame."""
-        self.seed()
-        self.db_list("a.ts", "b.ts")
-        for folder, refresh in ((self.cache, self.discover), (self.base, lambda **k: self.db_list("a.ts", "b.ts", **k))):
-            with self.subTest(folder=folder):
-                data = bytearray(db_file(folder).read_bytes())
-                data[47] = 0
-                db_file(folder).write_bytes(data)
-                self.assertEqual(refresh(status=1).stderr, "index failed: Error.Unsupported\n")
+    def test_unsupported_header_and_records(self):
+        """A writer can refuse the file before it reads the Vena format."""
+        self.write("a.ts", "function f() {}\nfunction g() { f() }\n")
+        for folder, flag, refresh, other in ((self.cache, "--cache", self.cache_list, "DIR"),
+                                              (self.base, "--db", self.db_list, "FILE")):
+            refresh("a.ts")
+            path = db_file(folder)
+            target = folder if flag == "--cache" else path
+            clean = path.read_bytes()
+            with connect(folder) as db:
+                size = db.execute("pragma page_size").fetchone()[0]
+                pages = dict(db.execute("select name, rootpage from sqlite_master where type='table'"))
+            db.close()
+            advice = f"Build a fresh index in another {other} for {flag}.\n"
+            for part in ("header", "vena_calls", "vena_meta"):
+                with self.subTest(flag=flag, part=part):
+                    data = bytearray(clean)
+                    if part == "header":
+                        # The reader accepts this schema format. The writer refuses it.
+                        data[47] = 0
+                    else:
+                        # A single small record with one-byte payload size, rowid
+                        # and header size. Serial type 11 is reserved. For file_id
+                        # the change from 9 to 11 flips one bit.
+                        page = (pages[part] - 1) * size
+                        self.assertEqual(data[page], 13)
+                        cell = page + int.from_bytes(data[page+8:page+10], "big")
+                        self.assertLess(max(data[cell:cell+3]), 128)
+                        if part == "vena_calls":
+                            self.assertEqual(data[cell+3], 9)
+                        data[cell+3] = 11
+                    path.write_bytes(data)
+                    for flags in ((), ("--full",)):
+                        proc = refresh(*flags, "a.ts", status=1)
+                        self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + advice)
+                    if part != "header":
+                        proc = self.run_vena("callers", "f", flag, target, status=1)
+                        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + advice)
+                    if part == "vena_meta" and flag == "--cache":
+                        proc = self.run_vena("search", "f", flag, target, status=4)
+                        self.assertTrue(proc.stderr.endswith("\n" + advice))
+                    self.assertEqual(path.read_bytes(), data)
 
     def test_other_resolver_hint(self):
         self.seed()

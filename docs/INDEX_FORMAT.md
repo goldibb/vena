@@ -111,6 +111,11 @@ removal of many files.
   fit. Above 1,000,000 symbols it does not notice added entries, which no search
   returns. A key that is twice in a unique index stops every refresh, as the
   engine does not write to such a file. The message then says to delete it.
+- **Recovery.** Even a file that a reader can open may have a header or data
+  page the writer refuses. For `Error.Unsupported` with current or unreadable
+  format markers, the CLI suggests building in another cache directory or
+  database file. Some errors have no hint, including `Error.NotFound` for
+  missing tables. The same fallback works then. Recovery hints are text only.
 - **Callers tables.** `vena_snapshot.token` is a digest of path, content hash and
   shown name of every file. `callers` and MCP compute it again and refuse a list
   that lost a file or changed one of these three. A refresh looks for uses and
@@ -135,9 +140,9 @@ removal of many files.
   `graph_files.uncertain` and the next free numbers. No reader uses these yet. A
   refresh after any edit and `index --full` write all of them again. A refresh
   without changes refuses edges that refer to a missing row.
-- **Internal numbers.** A full graph assigns consecutive `sym_id` and `site_id`
-  values from 1. Before reusing a graph, refresh compares the lowest and
-  highest values with the expected range for each nonempty table. A value
+- **Internal numbers.** A full graph assigns consecutive `file_id`, `sym_id`
+  and `site_id` values from 1. Before reusing a graph, refresh compares the
+  lowest and highest values with the expected range for each nonempty table. A value
   outside that range triggers a rebuild, even if the order of the rows and
   their seals are unchanged. This check alone cannot detect an exchange of
   two numbers in the range.

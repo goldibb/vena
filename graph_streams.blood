@@ -127,9 +127,11 @@ priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.F
 
 /// A full graph numbers unique rows from 1 without gaps. Count and both
 /// endpoints suffice because the number is the integer primary key.
-priv fn dense_ids(mut db: bsqlite.Database, table: str, key: str, count: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    count == 0 || (number(mut db, "SELECT min($key) FROM graph_$table")? == 1 &&
-        number(mut db, "SELECT max($key) FROM graph_$table")? == count)
+priv fn dense_count(bounds: bsqlite.RowSet) -> i64 fails { bsqlite.Error } {
+    let count = integer(bounds, 0, 0)?
+    if count == 0 { return 0 }
+    if count < 0 || integer(bounds, 0, 1)? != 1 || integer(bounds, 0, 2)? != count { fail .Corrupt }
+    count
 }
 
 /// Detect lost tables, indexes and rows before a refresh reuses the graph. It
@@ -137,13 +139,14 @@ priv fn dense_ids(mut db: bsqlite.Database, table: str, key: str, count: u64) ->
 priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     try {
         let p = stored_preparation(mut db)?
-        let files = row_count(mut db, "files")?
-        let symbols = row_count(mut db, "symbols")?
-        let sites = row_count(mut db, "sites")?
-        row_count(mut db, "streams")? == p.entries && row_count(mut db, "coverage")? == symbols && row_count(mut db, "file_prep")? == files &&
-            number(mut db, "SELECT coalesce(sum(decl_count), 0) + count(*) FROM graph_files")? == symbols &&
-            number(mut db, "SELECT coalesce(sum(site_count), 0) FROM graph_files")? == sites &&
-            dense_ids(mut db, "symbols", "sym_id", symbols)? && dense_ids(mut db, "sites", "site_id", sites)?
+        // Each file contributes one module in addition to its declarations.
+        let totals = db.query("SELECT count(*), min(file_id), max(file_id), coalesce(sum(decl_count), 0) + count(*), coalesce(sum(site_count), 0) FROM graph_files")?
+        let files = dense_count(totals)?
+        let symbols = dense_count(db.query("SELECT count(*), min(sym_id), max(sym_id) FROM graph_symbols")?)?
+        let sites = dense_count(db.query("SELECT count(*), min(site_id), max(site_id) FROM graph_sites")?)?
+        integer(totals, 0, 3)? == symbols && integer(totals, 0, 4)? == sites &&
+            row_count(mut db, "streams")? == p.entries && row_count(mut db, "coverage")? == symbols.to_u64() &&
+            row_count(mut db, "file_prep")? == files.to_u64()
     } catch { e => {
         // A damaged count can be too large to add.
         if e is .Corrupt || e is .IntegerOverflow { false } else { fail e }

@@ -78,10 +78,14 @@ priv fn finds_rows(mut db: bsqlite.Database, by: Lookup) -> bool needs { std.sys
 
 /// The number of rows, if the search finds each of them by its key.
 priv fn count_found(mut db: bsqlite.Database, mut find: bsqlite.Statement, by: Lookup) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let last = std.i64.MIN
+    let projection = "SELECT ${by.id}, ${by.key} FROM ${by.table}"
+    let order = "ORDER BY ${by.id} LIMIT 1000"
+    let last: i64 = 0
     let seen: u64 = 0
     while true {
-        let rows = db.query_params("SELECT ${by.id}, ${by.key} FROM ${by.table} WHERE ${by.id} > ? ORDER BY ${by.id} LIMIT 1000", [.Int(last)])?
+        // Every signed integer is a possible key, so the first batch has no lower bound.
+        let rows = if seen == 0 { db.query("$projection $order")? }
+            else { db.query_params("$projection WHERE ${by.id} > ? $order", [.Int(last)])? }
         if rows.is_empty() { break }
         for i in 0..rows.len() {
             last = integer(rows, i, 0)?
@@ -90,6 +94,7 @@ priv fn count_found(mut db: bsqlite.Database, mut find: bsqlite.Statement, by: L
             find.reset(mut db)?
         }
         seen += rows.len()
+        if last == std.i64.MAX { break }
     }
     .Some(seen)
 }
