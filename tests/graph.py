@@ -7,6 +7,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from compact import graph_rows
 from stdio_client import close_client, start_client
 
 binary = Path(sys.argv[1]).resolve()
@@ -22,9 +23,9 @@ def index(folder, *args, status=0):
 def read(folder):
     with sqlite3.connect(next(folder.glob("*.db")).as_uri() + "?mode=ro", uri=True) as db:
         assert not list(db.execute("pragma foreign_key_check"))
+        state = {name: sorted(rows, key=str) for name, rows in graph_rows(db).items()}
         db.row_factory = sqlite3.Row
-        return {name: sorted((dict(row) for row in db.execute("select * from graph_" + name)), key=str)
-                for name in ("files", "symbols", "sites", "decisions", "edges", "lookups", "meta")}
+        return state | {"meta": [dict(row) for row in db.execute("select * from graph_meta")]}
 
 
 def check(*args, parsed=None):
@@ -60,13 +61,12 @@ with tempfile.TemporaryDirectory() as tmp:
     (root / "exact.ts").write_text(source.replace("./api", "./api.ts"))
     api.write_text("export function save() {}")
     state = check()
-    site, = [s for s in state["sites"] if s["path"] == "client.ts" and s["role"] == "call"]
-    assert (site["start_byte"], site["end_byte"], site["line_no"]) == (60, 63, 2)
+    site, = [s for s in state["sites"] if s["path"] == "client.ts" and s["evidence"]["role"] == "call"]
+    assert tuple(site["evidence"][key] for key in ("start", "stop", "line")) == (60, 63, 2)
     bound, = calls(state, "client.ts")
     assert bound["outcome"] == "bound"
-    for key in (bound["site"], bound["binding"]):
-        assert {"api.ts", "api.tsx"} <= {x["probe"] for x in state["lookups"] if x["site"] == key}
-    assert all(d["alternatives"] == "[]" for d in state["decisions"] if d["outcome"] == "bound")
+    assert {"api.ts", "api.tsx"} <= {x["probe"] for x in state["lookups"] if x["path"] == "client.ts" and x["kind"] == "module"}
+    assert all(d["alternatives"] == [] for d in state["decisions"] if d["outcome"] == "bound")
     symbols = {row["id"]: row for row in state["symbols"]}
     call_edge, = [e for e in state["edges"] if e["site"] == bound["site"]]
     binding, = [e for e in state["edges"] if e["site"] == bound["binding"] and e["relation"] == "import"]
@@ -87,11 +87,11 @@ with tempfile.TemporaryDirectory() as tmp:
         close_client(proc, timer)
     decision, = calls(state, "client.ts")
     assert (decision["outcome"], decision["reason"]) == ("ambiguous", "module")
-    assert decision["alternatives"] == '["api.ts","api.tsx"]'
+    assert decision["alternatives"] == ["api.ts", "api.tsx"]
     assert calls(state, "exact.ts")[0]["outcome"] == "bound"
     assert not any(e["site"] == decision["site"] for e in state["edges"])
-    probes = {r["probe"] for r in state["lookups"] if r["site"] == decision["site"]}
-    assert {"api.ts", "api.tsx"} <= probes
+    probes = {r["key"] for r in state["streams"] if r["tag"] == "probe" and decision["site"] == "{path}:{start}:{stop}:{role}".format(**r)}
+    assert {"m:api.ts", "m:api.tsx"} <= probes
     sibling.unlink()
     assert calls(check(parsed=0), "client.ts")[0]["outcome"] == "bound"
     api.unlink()
@@ -113,19 +113,17 @@ with tempfile.TemporaryDirectory() as tmp:
     assert calls(check(), "client.ts")[0]["outcome"] == "unsupported"
     client.write_bytes(("//😀\r\n" + source).encode())
     valid = check()
-    site, = [s for s in valid["sites"] if s["path"] == "client.ts" and s["role"] == "call"]
-    assert (site["start_byte"], site["end_byte"], site["line_no"]) == (68, 71, 3)
+    site, = [s for s in valid["sites"] if s["path"] == "client.ts" and s["evidence"]["role"] == "call"]
+    assert tuple(site["evidence"][key] for key in ("start", "stop", "line")) == (68, 71, 3)
     db_path = next(cache.glob("*.db"))
     with sqlite3.connect(db_path) as db:
-        raw, = db.execute("select facts from graph_files where path='client.ts'").fetchone()
-        damaged = json.loads(raw)
-        damaged["sites"][-1]["start"] = 3
-        db.execute("update graph_files set facts=? where path='client.ts'", (json.dumps(damaged),))
+        last, start = db.execute("select max(site_id), start_byte from graph_sites join graph_files using (file_id) where path='client.ts'").fetchone()
+        db.execute("update graph_sites set start_byte=3 where site_id=?", (last,))
     original = db_path.read_bytes()
     index(cache, "--discover", status=1)
     assert db_path.read_bytes() == original
     with sqlite3.connect(db_path) as db:
-        db.execute("update graph_files set facts=? where path='client.ts'", (raw,))
+        db.execute("update graph_sites set start_byte=? where site_id=?", (start, last))
     client.write_text("function (")
     index(cache, "--discover", status=1)
     assert read(cache) == valid
@@ -154,7 +152,7 @@ with tempfile.TemporaryDirectory() as tmp:
     frames = [b"symbol-v1", b"go", b"a", b"p", b"a/f.go", b"", b"function", b"F", b""]
     assert target == b"".join(len(part).to_bytes(4, "big") + part for part in frames).hex()
     assert [e["target"] for e in before["edges"]] == [target, target]
-    assert sorted(s["start_byte"] for s in before["sites"]) == [21, 26]
+    assert sorted(s["evidence"]["start"] for s in before["sites"]) == [21, 26]
     for spec, outcome in [('"fmt"', "bound"), ('F "fmt"', "unsupported"), ('. "fmt"', "unsupported")]:
         g.write_text(f'package p\nimport {spec}\nfunc G() {{ F() }}')
         assert [d["outcome"] for d in calls(check(), "a/g.go")] == [outcome]
@@ -164,7 +162,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert (decision["outcome"], decision["reason"]) == ("unsupported", reason)
     g.write_text("\n" + plain)
     after = check(parsed=1)
-    assert sorted(s["start_byte"] for s in after["sites"]) == [22, 27]
+    assert sorted(s["evidence"]["start"] for s in after["sites"]) == [22, 27]
     assert [s["id"] for s in before["symbols"]] == [s["id"] for s in after["symbols"]]
     for body, reason in [("G(F func()) { F() }", "parameter"),
                          ("G() { F := func() {}; F() }", "scope")]:
@@ -206,7 +204,7 @@ with tempfile.TemporaryDirectory() as tmp:
     assert (decision["outcome"], decision["reason"]) == ("unsupported", "prototype")
     overload.write_text("function F() {} function F() {} function G(){F()}")
     decision, = calls(check(), "overload.ts")
-    assert decision["outcome"] == "ambiguous" and len(set(json.loads(decision["alternatives"]))) == 2
+    assert decision["outcome"] == "ambiguous" and len(set(decision["alternatives"])) == 2
     overload.write_text("export function F(x: number): void; export function F(x: any) {}")
     view.write_text('import { F } from "./overload"; function G(){ F(1) }')
     decision, = calls(check(), "view.tsx")
@@ -215,7 +213,7 @@ with tempfile.TemporaryDirectory() as tmp:
     for later, expected in [("", "bound"), (", F = () => {}", "unsupported")]:
         overload.write_text("function F() {} function G(cb = () => F()" + later + ") { cb() }")
         state = check()
-        callback, = [s for s in state["sites"] if s["path"] == "overload.ts" and json.loads(s["evidence"])["callback"]]
+        callback, = [s for s in state["sites"] if s["path"] == "overload.ts" and s["evidence"]["callback"]]
         assert [d["outcome"] for d in calls(state, "overload.ts") if d["site"] == callback["id"]] == [expected]
     for parameter, expected in [(r"\u0046", "unsupported"), (r"\u{46}", "unsupported"), ("other", "bound")]:
         overload.write_text("function F() {} function G(" + parameter + ": () => void) { F() }")
