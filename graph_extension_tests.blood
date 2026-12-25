@@ -596,6 +596,11 @@ test "extension charges every raw copy and folds duplicate imports" {
         let _ = db.exec("DELETE FROM graph_sites")?
         let three = extension(Preparation {}, directory(["A", "B", "F"]), move files)
         add_sites(mut db, mut batch, mut three, symbols, "a.ts", "hash", FileFacts { sites: [site.clone(), site.clone(), move site] })?
+        flush(mut db, mut batch)?
+        // Three equal sites fold to one stored row; equal ids would violate the primary key.
+        let sites = db.query("SELECT id FROM graph_sites")?
+        assert sites.len() == 1
+        assert text_cell(sites, 0, 0)? == "a.ts:9:10:import"
         assert three.rows == one.rows
         assert three.p.decisions == 6 && three.p.steps == 21 && three.p.bytes == 3 * one.p.bytes
         assert three.p.largest == one.p.largest

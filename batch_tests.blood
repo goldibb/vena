@@ -112,3 +112,83 @@ test "batch child without parent fails with constraint" {
         assert result is .Err(.Constraint)
     }
 }
+
+test "batch rejects empty values and different width but stays usable" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "parent", [sql_text("a")])?
+        // Empty values on a new table: without the empty check the width would be 0.
+        let empty = try { add_row(mut db, mut batch, "child", [])? }
+        assert empty is .Err(.Usage)
+        let wrong = try { add_row(mut db, mut batch, "parent", [sql_text("b"), sql_text("c")])? }
+        assert wrong is .Err(.Usage)
+        // The failed rows changed nothing: the next flush stores only the valid rows.
+        add_row(mut db, mut batch, "parent", [sql_text("b")])?
+        flush(mut db, mut batch)?
+        assert count_rows(mut db, "parent")? == 2
+    }
+}
+
+test "batch byte limit counts across tables" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "parent", [sql_text("x")])?
+        add_row(mut db, mut batch, "child", [.Int(1), sql_text("x")])?
+        // No table alone reaches BATCH_BYTES; the global sum does: 1 + 1 + (BATCH_BYTES - 2).
+        let big = std.text.join(Vec.filled(BATCH_BYTES - 2, "x"), "")
+        add_row(mut db, mut batch, "parent", [sql_text(big)])?
+        assert count_rows(mut db, "parent")? == 2
+        assert count_rows(mut db, "child")? == 1
+    }
+}
+
+test "batch stores a single row at the byte limit at once" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        let big = std.text.join(Vec.filled(BATCH_BYTES, "x"), "")
+        add_row(mut db, mut batch, "parent", [sql_text(big)])?
+        assert count_rows(mut db, "parent")? == 1
+    }
+}
+
+test "batch counts blob bytes toward the limit" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        let big = std.text.join(Vec.filled(BATCH_BYTES, "x"), "")
+        let blob = std.bytes.of_str(big)
+        add_row(mut db, mut batch, "parent", [.Blob(blob)])?
+        assert count_rows(mut db, "parent")? == 1
+    }
+}
+
+test "batch keeps counts correct after a failed flush" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        batch_schema(mut db)?
+        let batch = Batch {}
+        add_row(mut db, mut batch, "parent", [sql_text("p")])?
+        add_row(mut db, mut batch, "child", [.Int(1), sql_text("missing")])?
+        let result = try { flush(mut db, mut batch)? }
+        assert result is .Err(.Constraint)
+        // The parent table was stored; only the child still waits with its 7 bytes.
+        assert count_rows(mut db, "parent")? == 1
+        assert count_rows(mut db, "child")? == 0
+        assert batch.bytes == 7
+        let _ = db.exec("INSERT INTO parent(id) VALUES ('missing')")?
+        flush(mut db, mut batch)?
+        assert count_rows(mut db, "child")? == 1
+    }
+}
