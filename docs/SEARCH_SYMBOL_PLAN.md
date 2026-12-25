@@ -136,14 +136,15 @@ format had no other evidence that no row was missing. The
 D1-a).
 
 - **What is read.** Every lookup reads the schema, one short row per file and
-  the sort index, whose entries it counts. A name lookup then reads one page of the sort index
-  and the facts of the files on it. An ID names its file, so a hit and a miss
-  both read at most one file. No lookup reads uses.
-- **What is not noticed.** A lost or added declaration of any file stops every
-  lookup. A damaged row of a file that is not on the page does not, as long as
-  the counts agree. An altered name, sort key or index entry can therefore hide a
-  hit until the next refresh, which reads the facts of every file and looks up
-  each symbol in the index.
+  the sort keys of all symbols. A name lookup then reads one page of the sort
+  index and the facts of the files on it. An ID names its file, so a hit and a
+  miss both read at most one file. No lookup reads uses.
+- **What stops a lookup.** A lost or added declaration of any file and an altered
+  sort key, by a digest of all keys. A name lookup also counts the keys that
+  match and those before its first and last hit. An index entry that is missing
+  or leads elsewhere therefore gives `INDEX_UNAVAILABLE`, never a shorter answer.
+- **What is not noticed.** Other damage in a file that is not on the page. It does
+  not change the answer. The next refresh reads the facts of every file.
 - **Freshness cost.** Default strict mode also reads and hashes every indexed
   source file twice per query, before and after the lookup. The storage format
   does not affect this work.
@@ -159,7 +160,7 @@ D1-a).
   above 1 GiB are refused by size before they are read.
 - **Target.** A search under 100 ms with 5,000 files applies to
   `--snapshot-only`. On one Apple Silicon machine and 5,000 synthetic files
-  with 100,000 declarations, 15 runs of each kind took a median of 30 to 42 ms
+  with 100,000 declarations, 15 runs of each kind (3 in strict mode) took a median of 30 to 42 ms
   and at most 50 ms. The last page of all 100,000 matches took 74 ms. In strict
   mode the medians were 286 to 301 ms. Peak RSS was 16 MB, and 37 MB in strict
   mode. The last page took 30 MB more.

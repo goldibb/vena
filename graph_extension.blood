@@ -139,7 +139,7 @@ priv fn stored_coverage(mut db: bsqlite.Database, sym: i64, id: str) -> Coverage
     let rows = db.query_params("SELECT row_hash, gaps FROM graph_coverage WHERE sym_id = ?", [.Int(sym)])?
     if rows.len() != 1 { fail .Corrupt }
     let gaps = text_cell(rows, 0, 1)?
-    if integer(rows, 0, 0)? != coverage_hash(hash64(id), gaps) { fail .Corrupt }
+    if gaps.len() > 512 || integer(rows, 0, 0)? != coverage_hash(hash64(id), gaps) { fail .Corrupt }
     let n = std.json.decode<Vec<u64>>(gaps) ?? fail .Corrupt
     if n.len() != 15 { fail .Corrupt }
     let item = Coverage { incoming: gaps_at(n, 0), outgoing: gaps_at(n, 5), shared: gaps_at(n, 10) }

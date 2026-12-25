@@ -1,0 +1,92 @@
+namespace vena
+
+/// Which sort keys to count: those from lo up to but not including hi, and
+/// among them those before the first and before the last row of a page.
+priv struct KeyRange { lo: Vec<u8> = [], hi: Vec<u8> = [], first: Vec<u8> = [], last: Vec<u8> = [] }
+
+priv struct KeyScan { digest: str, symbols: u64 = 0, matches: u64 = 0, before_first: u64 = 0, before_last: u64 = 0 }
+
+/// Read the sort key of every symbol from the table, not from the sort index.
+/// Keys end with a fixed length after a zero byte, so the digest of all keys
+/// in a row keeps their borders.
+priv fn scan_keys(mut db: bsqlite.Database, range: KeyRange) -> KeyScan needs { std.sys.Fs } fails { bsqlite.Error } {
+    let keys = db.prepare("SELECT search_ord FROM graph_symbols ORDER BY sym_id")?
+    let scan = try { read_keys(mut db, mut keys, range)? }
+    finish_statement(mut db, move keys)?
+    scan?
+}
+
+priv fn read_keys(mut db: bsqlite.Database, mut keys: bsqlite.Statement, range: KeyRange) -> KeyScan needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hash = std.crypto.Sha256.new()
+    let scan = KeyScan { digest: "" }
+    while keys.step(mut db)? is .Row {
+        let cell = keys.column(0)?
+        let key = cell.as_blob() ?? fail .Corrupt
+        hash.update(key)
+        scan.symbols += 1
+        if key_before(key, range.lo.view_of()) || !key_before(key, range.hi.view_of()) { continue }
+        scan.matches += 1
+        if key_before(key, range.first.view_of()) { scan.before_first += 1 }
+        if key_before(key, range.last.view_of()) { scan.before_last += 1 }
+    }
+    scan.digest = std.enc.hex_32(hash.finish())
+    move scan
+}
+
+/// Release a statement whose own result is already known.
+priv fn finish_statement(mut db: bsqlite.Database, move statement: bsqlite.Statement) needs { std.sys.Fs } fails { bsqlite.Error } {
+    match bsqlite.Statement.finish(move statement, mut db) {
+        // A step that failed reports its error a second time here.
+        .Closed | .Failed(_) => {},
+        .WrongOwner(other) => { bsqlite.internal.release_statement(move other); fail .Usage },
+    }
+}
+
+/// Whether searches by sort key and by path find every row, and the digest of
+/// the sort keys fits. The facts of all files must have been read, as this
+/// compares the indexes only with the tables.
+priv fn complete_lookups(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let result = try {
+        let digest = db.query("SELECT sort_digest FROM graph_meta")?
+        readable(digest, 0, 0)? == .Some(scan_keys(mut db, KeyRange {})?.digest) &&
+            finds_rows(mut db, Lookup { table: "graph_symbols", id: "sym_id", key: "search_ord", index: "graph_symbols_ord" })? &&
+            finds_rows(mut db, Lookup { table: "graph_files", id: "file_id", key: "path", index: "graph_files_path" })?
+    }
+    match result {
+        .Ok(found) => found,
+        .Err(e) => { if e is .Corrupt { false } else { fail e } },
+    }
+}
+
+/// A unique index and the columns it connects.
+priv struct Lookup { table: str, id: str, key: str, index: str }
+
+/// Whether the index leads to every row and has no other entries.
+priv fn finds_rows(mut db: bsqlite.Database, by: Lookup) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    // One prepared search per key: the engine would answer a join without the index.
+    let find = db.prepare("SELECT ${by.id} FROM ${by.table} WHERE ${by.key} = ?")?
+    let rows = try { count_found(mut db, mut find, by)? }
+    finish_statement(mut db, move find)?
+    let count = rows? ?? return false
+    // Without INDEXED BY the engine may count the table. With it, it takes about a million entries.
+    let hint = if count <= 1000000 { "INDEXED BY ${by.index}" } else { "" }
+    number(mut db, "SELECT count(*) FROM ${by.table} $hint")? == count
+}
+
+/// The number of rows, if the search finds each of them by its key.
+priv fn count_found(mut db: bsqlite.Database, mut find: bsqlite.Statement, by: Lookup) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let last: i64 = 0
+    let seen: u64 = 0
+    while true {
+        let rows = db.query_params("SELECT ${by.id}, ${by.key} FROM ${by.table} WHERE ${by.id} > ? ORDER BY ${by.id} LIMIT 1000", [.Int(last)])?
+        if rows.is_empty() { break }
+        for i in 0..rows.len() {
+            last = integer(rows, i, 0)?
+            find.bind(1, rows.cell(i, 1) ?? fail .Corrupt)?
+            if !(find.step(mut db)? is .Row) || find.column(0)?.as_i64() != .Some(last) { return .None }
+            find.reset(mut db)?
+        }
+        seen += rows.len()
+    }
+    .Some(seen)
+}

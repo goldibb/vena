@@ -319,7 +319,8 @@ def corrupt_name_index():
     write({name: "function f() {}" for name in ("a.ts", "b.ts", "c.ts")})
     index()
     db = next(cache.glob("*.db"))
-    healthy = query("search", "f")["results"]
+    answer = query("search", "f")
+    healthy, token = answer["results"], answer["snapshot"]
     assert paths(healthy) == ["a.ts", "b.ts", "c.ts"]
     with sqlite3.connect(db) as con:
         first, second = (row[0] for row in con.execute("select sym_id from graph_symbols where name='f' order by search_ord limit 2"))
@@ -338,8 +339,8 @@ def corrupt_name_index():
     for new_a, new_b, found in (
             (a, entry("f", "b.ts", first), None),                               # b.ts leads to the row of a.ts
             (entry("f", "a.ts", 99), b, None),                                  # a.ts leads to no row
-            (entry("f", "a.ts", second), entry("f", "b.ts", first), healthy),   # exchanged rows
-            (entry("e", "a.ts", first), b, healthy[1:])):                       # D1-a: a search misses a.ts and cannot know
+            (entry("f", "a.ts", second), entry("f", "b.ts", first), healthy),   # exchanged rows, all on the page
+            (entry("e", "a.ts", first), b, None)):                              # a.ts is no match
         db.write_bytes(image.replace(a, b"?"*len(a)).replace(b, new_b).replace(b"?"*len(a), new_a))
         for mode in ("--strict", "--snapshot-only"):
             if found is None:
@@ -347,6 +348,10 @@ def corrupt_name_index():
                 query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
             else:
                 assert query("search", "f", mode)["results"] == found
+                # The first entry leads to b.ts. The engine sorts all rows up to
+                # the end of a page, so the second page is right.
+                query("search", "f", mode, "--limit", "1", error="INDEX_UNAVAILABLE")
+                assert query("search", "f", mode, "--limit", "1", "--snapshot", token, "--offset", "1")["results"] == found[1:2]
         index()
         assert query("search", "f")["results"] == healthy
     # The entry of a.ts twice. Its key repeats, which the engine refuses to write to.
@@ -374,27 +379,76 @@ def corrupt_name_index():
         con.close()
 
     extra = entry("g", "a.ts", 99)
-    with sqlite3.connect(db) as con:
-        con.execute("insert into graph_symbols select 99, file_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, id_hash, name, ? from graph_symbols where sym_id=?",
-                    (search_key("g", "a.ts", 9), first))
-    con.close()
-    hidden_index("delete from graph_symbols where sym_id=99")
-    damaged = db.read_bytes()
-    assert damaged.count(extra) == 1
-    for new in (extra, entry("g", "a.ts", first)):      # leads to no row, leads to a row that has its own entry
-        db.write_bytes(damaged.replace(extra, new))
-        for mode in ("--strict", "--snapshot-only"):
-            query("search", "f", mode, error="INDEX_UNAVAILABLE")
-        index()
-        assert query("search", "f")["results"] == healthy
+    for key in (search_key("g", "a.ts", 9), "g", 1):
+        db.write_bytes(image)
         with sqlite3.connect(db) as con:
-            assert con.execute("pragma integrity_check").fetchone() == ("ok",)
+            con.execute("insert into graph_symbols select 99, file_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, id_hash, name, ? from graph_symbols where sym_id=?",
+                        (key, first))
         con.close()
+        hidden_index("delete from graph_symbols where sym_id=99")
+        damaged = db.read_bytes()
+        assert damaged.count(extra) == isinstance(key, bytes)
+        # The entry leads to no row, or to a row that has its own.
+        for new in (extra, entry("g", "a.ts", first)) if isinstance(key, bytes) else (extra,):
+            db.write_bytes(damaged.replace(extra, new))
+            # No function is called g. The engine compares a key with the row
+            # its entry leads to, and stops at an entry without a row.
+            for mode in ("--strict", "--snapshot-only"):
+                assert query("search", "f", mode)["results"] == healthy
+                if new == extra and isinstance(key, bytes):
+                    query("search", "g", mode, error="INDEX_UNAVAILABLE")
+                else:
+                    assert query("search", "g", mode)["results"] == []
+            index()
+            assert query("search", "f")["results"] == healthy
+            with sqlite3.connect(db) as con:
+                assert con.execute("pragma integrity_check").fetchone() == ("ok",)
+            con.close()
+
+
+def altered_sort_key():
+    # Neither a shorter answer nor a miss, but an error: f of a.ts, seen as z.
+    write({"a.ts": "export function f() {}\nexport function g() { f() }\n", "b.ts": "export function h() {}\nexport function fx() {}\n"})
+    index()
+    db = next(cache.glob("*.db"))
+    image = db.read_bytes()
+    known = query("symbol", "h")["results"][0]["id"]
+    key = search_key("z", "a.ts", 16)
+    for name in ("f", "z"):
+        db.write_bytes(image)
+        alter(db, "update graph_symbols set search_ord=?, name=? where name='f'", key, name)
+        for mode in ("--strict", "--snapshot-only"):
+            for command, target in (("search", "f"), ("symbol", "f"), ("search", "z"), ("symbol", "z"), ("symbol", "g"), ("symbol", "h"), ("symbol", known)):
+                query(command, target, mode, error="INDEX_UNAVAILABLE")
+        # A refresh reads the facts of a.ts.
+        index("--discover", status=1)
+        index("--full", "--discover")
+        assert paths(query("symbol", "f")["results"]) == ["a.ts"]
+    # A digest that does not fit is replaced.
+    db.write_bytes(image)
+    alter(db, "update graph_meta set sort_digest='x'")
+    query("search", "f", error="INDEX_UNAVAILABLE")
+    index()
+    assert paths(query("symbol", "f")["results"]) == ["a.ts"]
+
+
+def lost_path_entry():
+    write({name: "function f() {}" for name in ("a.ts", "b.ts", "c.ts")})
+    index()
+    db = next(cache.glob("*.db"))
+    wanted = query("search", "f")["results"][1]
+    image = db.read_bytes()
+    entry = bytes([3, 21, 1]) + b"b.ts" + bytes([2])
+    assert image.count(entry) == 1
+    db.write_bytes(image.replace(entry, entry.replace(b"b.ts", b"b.tt")))
+    query("symbol", wanted["id"], error="INDEX_UNAVAILABLE")
+    index()
+    assert query("symbol", wanted["id"])["results"] == [wanted]
 
 
 def lost_name_entry():
-    # The engine reads the table instead of an index with a few hundred matches,
-    # unless the query forbids it. Then nobody notices that the index is short.
+    # The engine reads the table instead of the index if it expects more than a
+    # few hundred matches. A search for fewer must notice that the index is short.
     count = 2000
     write({"a.ts": "".join(f"function f{i:04}() {{}}\n" for i in range(count))})
     index()
@@ -421,8 +475,13 @@ def lost_name_entry():
     image[page+5:page+7] = image[last-2:last]
     db.write_bytes(image)
     for mode in ("--strict", "--snapshot-only"):
-        for name in ("f1999", "f0000"):
+        for name in ("f1999", "f199"):
             query("search", name, mode, error="INDEX_UNAVAILABLE")
+        assert query("search", "f0000", mode)["results"][0]["name"] == "f0000"
+        # So many matches that the engine reads the table. The last page is complete.
+        first = query("search", "f", mode)
+        last = query("search", "f", mode, "--snapshot", first["snapshot"], "--offset", str(count-3))
+        assert first["omitted"] == count-20 and [hit["name"] for hit in last["results"]] == ["f1997", "f1998", "f1999"]
     index()
     assert query("search", "f1999")["results"] == healthy
 
@@ -465,11 +524,7 @@ def corrupt_facts_outside_page():
         alter(db, f"update graph_symbols set {broken} where {IN_FILE} and name='g'", "b.ts", sealed="b.ts")
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", g["id"], mode, error="INDEX_UNAVAILABLE")
-            # Without a name, the sort key is that of a module.
-            if broken.startswith("name=''"):
-                query("search", "f", mode, error="INDEX_UNAVAILABLE")
-            else:
-                assert query("search", "f", mode, *page, "2")["results"] == [last], broken
+            assert query("search", "f", mode, *page, "2")["results"] == [last], broken
     db.write_bytes(image)
     write({"p.go": "package p\nfunc g() {}", "p_linux.go": "package p\nfunc h() {}"})
     index()
@@ -608,8 +663,8 @@ def deep_offsets():
     write({f"{i:02}.ts": "function a() {}" for i in range(files)})
     index()
     db = next(cache.glob("*.db"))
-    # The names of all matches take 35 MB and their keys as much. A page holds
-    # the numbers of the rows before it, not their names.
+    # The names of all matches take 35 MB and their sort keys as much. For the
+    # last page the engine holds the numbers and keys of all rows before it.
     with sqlite3.connect(db) as con:
         con.execute("delete from graph_symbols where flags & 1")
         for i in range(files):
@@ -746,7 +801,7 @@ def bidi_display():
             assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
 
 
-for scenario in (corrupt_page_boundary, corrupt_name_index, lost_name_entry, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+for scenario in (corrupt_page_boundary, corrupt_name_index, lost_name_entry, altered_sort_key, lost_path_entry, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, deep_offsets, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:

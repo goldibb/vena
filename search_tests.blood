@@ -38,10 +38,13 @@ test "scoped search key and literal prefix boundaries" {
 }
 
 test "search distinguishes engine limits from corruption and internal errors" {
-    assert read_failure(.ResourceLimit).code == "RESULT_TOO_LARGE"
-    assert read_failure(.Corrupt).code == "INDEX_UNAVAILABLE"
-    assert read_failure(.Full).code == "INTERNAL_ERROR"
-    assert read_failure(.Usage).code == "INTERNAL_ERROR"
+    provide { std.sys.MemFs } {
+        let scope = IndexScope { path: "/none.db", root: "/root" }
+        assert read_failure(scope, .ResourceLimit).code == "RESULT_TOO_LARGE"
+        assert read_failure(scope, .Corrupt).code == "INDEX_UNAVAILABLE"
+        assert read_failure(scope, .Full).code == "INTERNAL_ERROR"
+        assert read_failure(scope, .Usage).code == "INTERNAL_ERROR"
+    }
     let before = ""
     before.push_scalar(55295)
     let after = ""
@@ -78,8 +81,10 @@ priv fn facts_state(files: [(str, FileFacts)]) -> GraphState {
 
 // PublicationInfo as read_publication would return it, without the vena_* tables.
 priv fn info_of(mut db: bsqlite.Database, token: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
-    let info = PublicationInfo { token: token.clone(), automatic: false }
+    let digest = db.query("SELECT sort_digest FROM graph_meta")?
+    let info = PublicationInfo { token: token.clone(), automatic: false, sort_digest: text_cell(digest, 0, 0)? }
     for file in move stored_files(mut db)? {
+        info.symbols += file.declarations + 1
         info.digests.insert(file.path.clone(), file.digest.clone())
     }
     move info
@@ -248,7 +253,7 @@ test "search symbol by ID finds duplicates and rejects misses" {
     }
 }
 
-test "search read_publication refuses each count of the completeness check wrong by one" {
+test "search refuses an index with one declaration more or less" {
     provide { std.sys.Host } {
         for sql in [
             "DELETE FROM graph_symbols WHERE sym_id = 2",
@@ -266,8 +271,14 @@ test "search read_publication refuses each count of the completeness check wrong
             let _ = db.exec_params("INSERT INTO vena_meta VALUES (?)", [sql_text(FORMAT_EXPLICIT)])?
             let _ = db.exec("CREATE TABLE vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
             let _ = db.exec_params("INSERT INTO vena_snapshot VALUES ('t', '/root')", [])?
-            let _ = db.exec(sql)?
-            assert (try read_publication(mut db, "/root")) is .Err(.Corrupt)
+            for change in ["", sql.clone()] {
+                if !change.is_empty() { let _ = db.exec(change)? }
+                let info = read_publication(mut db, "/root")?
+                for (target, by_id) in [("f", false), ("g", false), (symbol_key("b.ts", FileFacts {}, "f"), true)] {
+                    let page = try { query_publication(mut db, SearchOptions { target: target.clone(), symbol: true, by_id }, info) { _checks => true }? }
+                    assert if change.is_empty() { page is .Ok } else { page is .Err(.Corrupt) }
+                }
+            }
         }
     }
 }
@@ -343,21 +354,24 @@ test "search source reads refuse by size before growing the buffer" {
 }
 
 test "search retries a busy read four times and no other failure" {
-    let reads: u64 = 0
-    assert retry_busy() { reads += 1; .Err(.Busy) }.code == "INDEX_BUSY" && reads == 4
-    reads = 0
-    let page = retry_busy() {
-        reads += 1
-        if reads < 4 { .Err(.Busy) } else { .Ok(Page { token: "fourth" }) }
+    provide { std.sys.MemFs } {
+        let scope = IndexScope { path: "/none.db", root: "/root" }
+        let reads: u64 = 0
+        assert retry_busy(scope) { reads += 1; .Err(.Busy) }.code == "INDEX_BUSY" && reads == 4
+        reads = 0
+        let page = retry_busy(scope) {
+            reads += 1
+            if reads < 4 { .Err(.Busy) } else { .Ok(Page { token: "fourth" }) }
+        }
+        assert reads == 4 && page.code.is_empty() && page.token == "fourth"
+        reads = 0
+        assert retry_busy(scope) { reads += 1; .Err(.Corrupt) }.code == "INDEX_UNAVAILABLE" && reads == 1
     }
-    assert reads == 4 && page.code.is_empty() && page.token == "fourth"
-    reads = 0
-    assert retry_busy() { reads += 1; .Err(.Corrupt) }.code == "INDEX_UNAVAILABLE" && reads == 1
 }
 
 test "search observation fails outside the published root" {
     provide { std.sys.Host, Checkout } {
-        let info = PublicationInfo { token: "test", automatic: false }
+        let info = PublicationInfo { token: "test", automatic: false, sort_digest: "" }
         let checks: Map<str, Vec<Declaration>> = Map.new()
         assert observe(std.path.resolve(".") ?? "", info, checks)?
         assert !observe("/elsewhere", info, checks)?

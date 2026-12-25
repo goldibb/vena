@@ -482,7 +482,7 @@ def db_model(gtree, disk, active, indexed):
 def run_db_sequence(seed, rng, base):
     """One directory of Go files, one package. Every step re-spells the
     inputs (relative, ./, absolute); the fresh rebuild uses the same
-    spellings, so vena_calls.display must match."""
+    spellings, so vena_files.display must match."""
     gen = Gen(rng, seed)
     gtree = base / "gtree"
     gtree.mkdir()

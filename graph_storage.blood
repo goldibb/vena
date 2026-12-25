@@ -272,13 +272,14 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
         add_row(mut db, mut batch, "graph_file_prep", part_row(file, parts[i], part))?
     }
     write_extension(mut db, mut batch, mut ext)?
+    let keys = scan_keys(mut db, KeyRange {})?
     graph_indexes(mut db)?
     refuse_orphans(mut db, GRAPH_ORPHANS)?
     let generation = if changed { state.generation + 1 } else { state.generation }
     let token = graph_token(state.instance, generation, manifest)
-    let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+    let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [
         sql_text(GRAPH_FORMAT), sql_text(root), sql_text(state.instance), .Int(generation.to_i64()), sql_text(manifest), sql_text(GRAPH_RESOLVER), sql_text(token),
-        .Int(paths.len().to_i64() + 1), .Int(ext.hashes.len().to_i64() + 1), .Int(ext.sites + 1)])?
+        .Int(paths.len().to_i64() + 1), .Int(ext.hashes.len().to_i64() + 1), .Int(ext.sites + 1), sql_text(keys.digest)])?
 }
 
 test "the pinned engine enforces graph endpoints" {

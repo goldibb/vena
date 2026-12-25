@@ -8,7 +8,7 @@ priv const GRAPH_SYMBOL_SCHEMA: str = "CREATE TABLE graph_symbols(sym_id INTEGER
 // uncertain, graph_decisions, graph_deps and graph_file_prep are not read yet.
 // They let a later refresh change the graph of one file without a new format.
 priv const GRAPH_TABLES: [str; 11] = [
-    "CREATE TABLE graph_meta(format TEXT NOT NULL, root TEXT NOT NULL, instance TEXT NOT NULL, generation INTEGER NOT NULL, manifest TEXT NOT NULL, resolver TEXT NOT NULL, token TEXT NOT NULL, next_file_id INTEGER NOT NULL, next_sym_id INTEGER NOT NULL, next_site_id INTEGER NOT NULL)",
+    "CREATE TABLE graph_meta(format TEXT NOT NULL, root TEXT NOT NULL, instance TEXT NOT NULL, generation INTEGER NOT NULL, manifest TEXT NOT NULL, resolver TEXT NOT NULL, token TEXT NOT NULL, next_file_id INTEGER NOT NULL, next_sym_id INTEGER NOT NULL, next_site_id INTEGER NOT NULL, sort_digest TEXT NOT NULL)",
     "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL, digest TEXT NOT NULL)",
     "CREATE TABLE graph_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, digest TEXT NOT NULL, extractor TEXT NOT NULL, pkg TEXT NOT NULL, conditional INTEGER NOT NULL, uncertain INTEGER NOT NULL, decl_count INTEGER NOT NULL, site_count INTEGER NOT NULL, decl_seal TEXT NOT NULL, site_seal TEXT NOT NULL)",
     "CREATE TABLE graph_file_prep(file_id INTEGER PRIMARY KEY REFERENCES graph_files(file_id), decls INTEGER NOT NULL, decisions INTEGER NOT NULL, steps INTEGER NOT NULL, largest INTEGER NOT NULL, bytes INTEGER NOT NULL, entries INTEGER NOT NULL)",
@@ -37,7 +37,7 @@ priv const GRAPH_INDEXES: [str; 11] = [
 
 // Rows that refer to a missing one, for every reference declared above. The
 // tables are loaded with foreign keys off. PRAGMA foreign_key_check needs about
-// ten times as long as these joins.
+// five times as long as these joins.
 priv const GRAPH_ORPHANS: [str; 7] = [
     "graph_symbols c LEFT JOIN graph_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
     "graph_file_prep c LEFT JOIN graph_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",

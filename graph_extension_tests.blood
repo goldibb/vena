@@ -584,14 +584,17 @@ test "extension cursors refuse damage on a later page and lost rows" {
 test "extension cursors refuse every altered column" {
     provide { std.sys.Host } {
         let accepted: Vec<str> = []
+        let db = stream_db([call_row("outgoing", 2, 9), call_row("incoming", 2, 19), probe_row("key", 9)])?
+        defer bsqlite.Database.close(move db)
+        read_streams(mut db)?
         for (stream, change) in [(1i64, "file_id = 2"), (1, "file_id = 9"), (1, "endpoint_sym = 4"), (1, "endpoint_sym = 9"), (1, "tag = tag + 1"), (1, "tag = 9"),
             (1, "peer_sym = 4"), (1, "peer_sym = 9"), (1, "row_hash = row_hash + 1"), (1, "probe_key = 'x'"), (1, "site_ord = x'00'"),
             (1, "site_ord = (SELECT site_ord FROM graph_streams WHERE stream_id = 2)"), (3, "probe_key = 'x'"), (3, "endpoint_sym = 2"), (3, "peer_sym = 4")] {
-            let db = stream_db([call_row("outgoing", 2, 9), call_row("incoming", 2, 19), probe_row("key", 9)])?
-            defer bsqlite.Database.close(move db)
-            read_streams(mut db)?
+            let _ = db.exec("SAVEPOINT intact")?
             let changed = db.exec_params("UPDATE graph_streams SET $change WHERE stream_id = $stream", [])?
             if changed != 1 || !((try read_streams(mut db)) is .Err(.Corrupt)) { accepted.push("$stream: $change") }
+            let _ = db.exec("ROLLBACK TO intact")?
+            let _ = db.exec("RELEASE intact")?
         }
         assert std.text.join(accepted, "; ") == ""
     }
@@ -599,16 +602,56 @@ test "extension cursors refuse every altered column" {
 
 test "extension refuses rows that no stream would show" {
     provide { std.sys.Host } {
-        let accepted: Vec<str> = []
+        let db = stream_db([call_row("incoming", 2, 9), probe_row("key", 9)])?
+        defer bsqlite.Database.close(move db)
+        let changes: Vec<str> = []
         for (stream, change) in [(1i64, "tag = 9"), (1, "tag = 6"), (1, "tag = -1"), (1, "tag = 'bogus'"), (1, "tag = 1.5"), (1, "tag = 3"), (1, "endpoint_sym = 0"), (1, "endpoint_sym = -5"),
-            (1, "endpoint_sym = 'x'"), (1, "endpoint_sym = 2.5"), (1, "probe_key = 'x'"), (1, "probe_key = x'78'"), (2, "probe_key = ''"), (2, "probe_key = x'78'"), (2, "endpoint_sym = 2"), (2, "tag = 1")] {
-            let db = stream_db([call_row("incoming", 2, 9), probe_row("key", 9)])?
-            defer bsqlite.Database.close(move db)
-            assert preparation(mut db)?.entries == 2
-            let changed = db.exec_params("UPDATE graph_streams SET $change WHERE stream_id = $stream", [])?
-            if changed != 1 || !((try preparation(mut db)) is .Err(.Corrupt)) { accepted.push("$stream: $change") }
+            (1, "endpoint_sym = 'x'"), (1, "endpoint_sym = 2.5"), (1, "probe_key = 'x'"), (1, "probe_key = x'78'"), (2, "probe_key = ''"), (2, "probe_key = x'78'"), (2, "endpoint_sym = 2"), (2, "tag = 1"),
+            (1, "site_ord = 'x'"), (1, "site_ord = 0"), (1, "site_ord = 1.5"), (1, "site_ord = x''")] { changes.push("UPDATE graph_streams SET $change WHERE stream_id = $stream") }
+        // A row too many.
+        for (endpoint, tag, key) in [("2", "9", "''"), ("2", "'bogus'", "''"), ("0", "1", "''"), ("0", "3", "''"), ("4", "1", "''")] {
+            changes.push("INSERT INTO graph_streams SELECT 99, file_id, $endpoint, $tag, peer_sym, row_hash, $key, site_ord FROM graph_streams WHERE stream_id = 1")
+        }
+        let accepted: Vec<str> = []
+        for over in [false, true] {
+            if over {
+                // Over a limit no row may exist.
+                let p = stored_preparation(mut db)?
+                p.bytes = MAX_IMAGE + 1
+                p.entries = 0
+                replace_counters(mut db, std.json.encode(p))?
+                let _ = db.exec("DELETE FROM graph_streams WHERE stream_id = 2")?
+                changes = ["UPDATE graph_streams SET tag = 9 WHERE stream_id = 1", "UPDATE graph_streams SET site_ord = 'x' WHERE stream_id = 1"]
+            } else { assert preparation(mut db)?.entries == 2 }
+            for sql in changes {
+                let _ = db.exec("SAVEPOINT intact")?
+                if db.exec_params(sql, [])? != 1 || !((try preparation(mut db)) is .Err(.Corrupt)) { accepted.push(sql.clone()) }
+                let _ = db.exec("ROLLBACK TO intact")?
+                let _ = db.exec("RELEASE intact")?
+            }
         }
         assert std.text.join(accepted, "; ") == ""
+    }
+}
+
+test "extension cursors read a page of a long stream as fast as a short stream" {
+    provide { std.sys.Host } {
+        let rows: Vec<StreamRow> = []
+        for n in 0..6000u32 { rows.push(call_row("incoming", 2, n)) }
+        for n in 0..32u32 { rows.push(call_row("incoming", 4, n)) }
+        let db = stream_db(move rows)?
+        defer bsqlite.Database.close(move db)
+        let best = [std.u64.MAX, std.u64.MAX]
+        for _ in 0..5 {
+            for i in 0..2 {
+                let cursor = open_stream(mut db, "incoming", id_of(mut db, if i == 0 { 2 } else { 4 })?)?
+                let start = std.sys.Clock.now()
+                assert advance_stream(mut db, mut cursor)? is .Some
+                best[i] = std.num.min(best[i], std.sys.Clock.now() - start)
+            }
+        }
+        // Reading the whole rest of the long stream takes more than a hundred times as long.
+        assert best[0] < 10 * best[1]
     }
 }
 
@@ -629,7 +672,7 @@ test "extension cursors refuse malformed and disordered rows with a matching has
         let db = stream_db([call_row("outgoing", 2, 9)])?
         defer bsqlite.Database.close(move db)
         let id = id_of(mut db, 2)?
-        let rows = db.query("SELECT 'a.ts', peer_sym, row_hash, site_ord FROM graph_streams")?
+        let rows = db.query("SELECT file_id, peer_sym, row_hash, site_ord FROM graph_streams")?
         let cursor = open_stream(mut db, "outgoing", id)?
         assert stream_entry(mut db, mut cursor, rows, 0)?.start == 9
         assert (try stream_entry(mut db, mut cursor, rows, 0)) is .Err(.Corrupt)

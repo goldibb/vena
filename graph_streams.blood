@@ -122,15 +122,8 @@ priv fn number(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } f
 }
 
 priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    number(mut db, "SELECT count(*) FROM graph_$table")?
-}
-
-/// Whether the sort index has this many entries from the given key on, each with
-/// a row of its own. Without INDEXED BY the engine reads the table instead as
-/// soon as a few hundred entries match. With it, it takes about a million.
-priv fn sort_index_holds(mut db: bsqlite.Database, first_key: str, expected: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let hint = if expected <= 1000000 { "INDEXED BY graph_symbols_ord" } else { "" }
-    number(mut db, "SELECT count(*) FROM graph_symbols $hint WHERE search_ord >= $first_key")? == expected
+    // Otherwise the engine counts the entries of an index, if it has fewer pages.
+    number(mut db, "SELECT count(*) FROM graph_$table NOT INDEXED")?
 }
 
 /// Detect lost tables, indexes and rows before a refresh reuses the graph. It
@@ -147,53 +140,18 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
     }
 }
 
-/// Whether the sort index leads to every symbol and to nothing else. The symbols
-/// must have been read, as this compares the index only with their rows. An entry
-/// can be damaged and still count, and a search would then miss a hit.
-priv fn complete_sort_index(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    // One prepared search per key: the engine would answer a join without the index.
-    let find = db.prepare("SELECT sym_id FROM graph_symbols WHERE search_ord = ?")?
-    let result = try { finds_symbols(mut db, mut find)? }
-    match bsqlite.Statement.finish(move find, mut db) {
-        // A search that failed reports its error a second time here.
-        .Closed | .Failed(_) => {},
-        .WrongOwner(other) => { bsqlite.internal.release_statement(move other); fail .Usage },
-    }
-    match result {
-        .Ok(found) => found,
-        .Err(e) => { if e is .Corrupt { false } else { fail e } },
-    }
-}
-
-priv fn finds_symbols(mut db: bsqlite.Database, mut find: bsqlite.Statement) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    let total = row_count(mut db, "symbols")?
-    if !sort_index_holds(mut db, "x'00'", total)? { return false }
-    let last: i64 = 0
-    let seen: u64 = 0
-    while seen < total {
-        let rows = db.query_params("SELECT sym_id, search_ord FROM graph_symbols WHERE sym_id > ? ORDER BY sym_id LIMIT 1000", [.Int(last)])?
-        if rows.is_empty() { return false }
-        seen += rows.len()
-        for i in 0..rows.len() {
-            last = integer(rows, i, 0)?
-            find.bind(1, rows.cell(i, 1) ?? fail .Corrupt)?
-            if !(find.step(mut db)? is .Row) || find.column(0)?.as_i64() != .Some(last) { return false }
-            find.reset(mut db)?
-        }
-    }
-    true
-}
-
 /// The counters, if the stored rows can be read.
 priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = stored_preparation(mut db)?
-    // Count through the sort index, which finds each row by its entry. Only
-    // probe rows have a key and no endpoint. No stream would show another mix.
-    // The limits keep the number of entries below what INDEXED BY can take.
+    // Through the sort index, which leads to each row by its entry. Only probe
+    // rows have a key and no endpoint. No stream would show another mix. The
+    // limits keep the number of entries below what INDEXED BY can take.
     let probe = code_of(TAGS, "probe") ?? fail .Corrupt
-    let typed = "typeof(tag) = 'integer' AND typeof(endpoint_sym) = 'integer' AND typeof(probe_key) = 'text' AND tag >= 0 AND tag < ${TAGS.len()}"
-    let mixed = "CASE WHEN tag = $probe THEN endpoint_sym = 0 AND probe_key <> '' ELSE endpoint_sym > 0 AND probe_key = '' END"
-    if number(mut db, "SELECT count(*) FROM graph_streams INDEXED BY graph_streams_ord WHERE $typed AND $mixed")? != p.entries { fail .Corrupt }
+    let typed = "typeof(tag) = 'integer' AND typeof(endpoint_sym) = 'integer' AND typeof(probe_key) = 'text' AND typeof(site_ord) = 'blob'"
+    let shown = "tag >= 0 AND tag < ${TAGS.len()} AND site_ord > x'' AND CASE WHEN tag = $probe THEN endpoint_sym = 0 AND probe_key <> '' ELSE endpoint_sym > 0 AND probe_key = '' END"
+    let counts = db.query("SELECT count(*), coalesce(sum(CASE WHEN $typed AND $shown THEN 1 ELSE 0 END), 0) FROM graph_streams INDEXED BY graph_streams_ord")?
+    for col in 0..2 { if integer(counts, 0, col)? != p.entries.to_i64() { fail .Corrupt } }
+    if row_count(mut db, "streams")? != p.entries { fail .Corrupt }
     if !within_limits(p) { fail .ResourceLimit }
     move p
 }
@@ -206,9 +164,10 @@ priv struct StreamEntry {
 }
 
 /// Internal cursors belong to one pinned transaction. Names holds the public
-/// IDs of the files read so far, last the sort key of the last row read.
+/// IDs and paths the paths of the files read so far, last the sort key of the
+/// last row read.
 priv struct StreamCursor {
-    tag: i64, endpoint: i64, key: str, names: Map<i64, str>,
+    tag: i64, endpoint: i64, key: str, names: Map<i64, str>, paths: Map<i64, str> = Map.new(),
     page: Vec<StreamEntry> = [], at: u64 = 0, last: Vec<u8> = [], ended: bool = false,
 }
 
@@ -233,7 +192,12 @@ priv fn stream_entry(mut db: bsqlite.Database, mut cursor: StreamCursor, rows: b
     let cell = rows.cell(i, 3) ?? fail .Corrupt
     let order = cell.as_blob() ?? fail .Corrupt
     let site = read_site_order(order) ?? fail .Corrupt
-    if site.path != text_cell(rows, i, 0)? || !key_before(cursor.last.view_of(), order) { fail .Corrupt }
+    let file = integer(rows, i, 0)?
+    if !cursor.paths.contains(file) {
+        let stored = file_where(mut db, "file_id = ?", .Int(file))?
+        cursor.paths.insert(file, stored.path.clone())
+    }
+    if cursor.paths.lookup(file) != .Some(site.path.clone()) || !key_before(cursor.last.view_of(), order) { fail .Corrupt }
     let endpoint = if cursor.endpoint == 0 { "" } else { cursor.names.lookup(cursor.endpoint) ?? fail .Corrupt }
     let peer = symbol_name(mut db, mut cursor.names, integer(rows, i, 1)?)?
     let endpoint_hash = if cursor.endpoint == 0 { 0 } else { hash64(endpoint) }
@@ -248,7 +212,8 @@ priv fn stream_entry(mut db: bsqlite.Database, mut cursor: StreamCursor, rows: b
 priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Option<StreamEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
     if cursor.at == cursor.page.len() {
         if cursor.ended { return .None }
-        let rows = db.query_params("SELECT (SELECT path FROM graph_files f WHERE f.file_id = s.file_id), peer_sym, row_hash, site_ord FROM graph_streams s WHERE tag = ? AND endpoint_sym = ? AND probe_key = ? AND site_ord > ? ORDER BY site_ord LIMIT $STREAM_PAGE",
+        // Plain columns only: a subquery would make the engine read the whole rest of the stream.
+        let rows = db.query_params("SELECT file_id, peer_sym, row_hash, site_ord FROM graph_streams WHERE tag = ? AND endpoint_sym = ? AND probe_key = ? AND site_ord > ? ORDER BY site_ord LIMIT $STREAM_PAGE",
             [.Int(cursor.tag), .Int(cursor.endpoint), sql_text(cursor.key), .Blob(cursor.last.clone())])?
         cursor.page.clear()
         cursor.at = 0

@@ -87,6 +87,13 @@ def lose(path, index, table, where):
     db.close()
 
 
+CACHE_REBUILD = "Build it again: vena index --cache DIR --full --discover, or the list of files instead of --discover.\n"
+DB_REBUILD = "Build it again: vena index --db FILE --full, then the list of files.\n"
+OLDER = "An older version of Vena wrote this index. "
+UNKNOWN = "This version of Vena does not know the format of this index. Choose another "
+DAMAGED = "index failed: Error.Corrupt\nThis index is damaged. " + CACHE_REBUILD
+
+
 def damage_sql(*statements):
     def apply(path):
         db = sqlite3.connect(path)
@@ -142,7 +149,7 @@ class RefreshCase(unittest.TestCase):
     def run_vena(self, *args, status=0, timeout=30):
         proc = subprocess.run([binary, *args], cwd=self.root,
                               capture_output=True, text=True, timeout=timeout)
-        self.assertEqual(proc.returncode, status, (args, proc.stderr, proc.stdout))
+        self.assertIn(proc.returncode, status if isinstance(status, tuple) else (status,), (args, proc.stderr, proc.stdout))
         return proc
 
     def discover(self, *flags, **options):
@@ -377,16 +384,26 @@ class RepairTest(RefreshCase):
 
 
 class RefusalTest(RefreshCase):
-    """Group 5: corruption is refused with status 1 and Error.Corrupt, and the file stays untouched. A no-op does not notice a lost index entry."""
+    """Group 5: corruption is refused with status 1 and Error.Corrupt, and the file stays untouched. The message says what to do. A no-op does not notice a lost entry of an index of the callers tables."""
 
     def check_refusal(self, damage):
         self.seed("discover")
         damage(db_file(self.cache))
         damaged = state(self.cache)
         proc = self.discover(status=1)
-        self.assertEqual(proc.stdout, "")
-        self.assertEqual(proc.stderr, "index failed: Error.Corrupt\n")
+        self.assertEqual((proc.stdout, proc.stderr), ("", DAMAGED))
         self.assert_untouched(self.cache, damaged)
+        self.check_advice()
+
+    def check_advice(self):
+        """The command from the message works, or its own message leads to one that does."""
+        proc = self.discover("--full", status=(0, 1))
+        if proc.returncode:
+            path = db_file(self.cache)
+            self.assertEqual(proc.stderr, f"index failed: Error.Corrupt\nThis index cannot be repaired. Delete {path.resolve()} and run the command again.\n")
+            path.unlink()
+            self.discover("--full")
+        self.assertIn("a.ts:1 f", self.run_vena("symbol", "f", "--cache", self.cache).stdout)
 
     def test_refuse_corrupt_index_page(self):
         self.check_refusal(damage_page("graph_deps_probe"))
@@ -409,17 +426,19 @@ class RefusalTest(RefreshCase):
             with self.subTest(number=number):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
                 self.check_refusal(damage_sql(f"update vena_files set file_id={number} where path like '%b.ts'"))
-                self.write("c.ts", "export function k() {}\n")
-                self.discover(status=1)
-                self.discover("--full")
-                (self.root / "c.ts").unlink()
 
     def test_refuse_scoped_index_as_db(self):
         self.seed("discover")
         before = state(self.cache)
-        proc = self.run_vena("index", "--db", db_file(self.cache), "a.ts", "b.ts", status=1)
-        self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\n" + HINT + "\n"))
-        self.assert_untouched(self.cache, before)
+        for flags in ((), ("--full",)):
+            proc = self.run_vena("index", "--db", db_file(self.cache), *flags, "a.ts", "b.ts", status=1)
+            self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\nThis index was written with --cache. Name another FILE for --db.\n"))
+            self.assert_untouched(self.cache, before)
+        # So does a cache of the first version with --discover.
+        damage_sql("update vena_meta set format='vena-discovery-v1'")(db_file(self.cache))
+        for flags in ((), ("--full",)):
+            proc = self.run_vena("index", "--db", db_file(self.cache), *flags, "a.ts", "b.ts", status=1)
+            self.assertEqual(proc.stderr, "index failed: Error.Unsupported\nThis index was written with --cache. Name another FILE for --db.\n")
 
     def check_lost_index(self, index, table, edit):
         self.seed("discover")
@@ -435,7 +454,7 @@ class RefusalTest(RefreshCase):
             self.write("a.ts", "export function f() {}\nexport function g() { f() }\n// edit\n")
             proc = self.run_vena("index", "--cache", fresh, "--discover", status=1)
             self.assertEqual(proc.stdout, "")
-            self.assertEqual(proc.stderr, "index failed: Error.Corrupt\n")
+            self.assertEqual(proc.stderr, DAMAGED)
         else:
             proc = self.run_vena("index", "--cache", fresh, "--discover")
             self.assertEqual(proc.stdout, "parsed=0 reused=2 removed=0\n")
@@ -454,7 +473,6 @@ class RefusalTest(RefreshCase):
         self.check_lost_index("vena_defs_file", "vena_defs", edit=False)
 
 
-HINT = "If another version of Vena wrote this index, refresh it with vena index. With --db, add --full."
 
 V3_SCHEMA = """
 CREATE TABLE vena_meta(format TEXT NOT NULL);
@@ -516,7 +534,7 @@ class ObsoleteTest(RefreshCase):
         # Search explains the refusal in its text output and keeps the JSON answer.
         for verb in ("search", "symbol"):
             proc = self.run_vena(verb, "f", "--cache", self.cache, status=4)
-            self.assertEqual((proc.stdout, proc.stderr), ("", "INDEX_UNAVAILABLE\nfreshness=unchecked coverage=partial omitted=0 nextOffset=null\n" + HINT + "\n"))
+            self.assertEqual((proc.stdout, proc.stderr), ("", "INDEX_UNAVAILABLE\nfreshness=unchecked coverage=partial omitted=0 nextOffset=null\n" + OLDER + CACHE_REBUILD))
             proc = self.run_vena(verb, "f", "--cache", self.cache, "--json", status=4)
             self.assertEqual((json.loads(proc.stdout)["error"], proc.stderr), ({"code": "INDEX_UNAVAILABLE"}, ""))
         # A normal refresh replaces the v3 tables inside its transaction.
@@ -532,12 +550,11 @@ class ObsoleteTest(RefreshCase):
         self.write("a.ts", "export function f() {}\n")
         self.discover()
         self.db_list("a.ts")
-        # No hint: there is no command to add to these.
-        for folder, refresh in ((self.cache, lambda: self.discover("--full", status=1)), (self.cache, lambda: self.discover(status=1)),
-                                (self.base, lambda: self.db_list("--full", "a.ts", status=1))):
+        for folder, refresh, other in ((self.cache, lambda: self.discover("--full", status=1), "DIR for --cache"), (self.cache, lambda: self.discover(status=1), "DIR for --cache"),
+                                       (self.base, lambda: self.db_list("--full", "a.ts", status=1), "FILE for --db"), (self.base, lambda: self.db_list("a.ts", status=1), "FILE for --db")):
             damage_sql("update vena_meta set format='vena-callers-v99'")(db_file(folder))
             before = state(folder)
-            self.assertEqual(refresh().stderr, "index failed: Error.Unsupported\n")
+            self.assertEqual(refresh().stderr, "index failed: Error.Unsupported\n" + UNKNOWN + other + ".\n")
             self.assert_untouched(folder, before)
 
     def test_unknown_visibility_is_refused(self):
@@ -545,26 +562,26 @@ class ObsoleteTest(RefreshCase):
         self.db_list("a.ts")
         damage_sql("update vena_defs set visibility=9")(self.base / "test.db")
         proc = self.run_vena("callers", "f", "--db", self.base / "test.db", status=1)
-        self.assertEqual(proc.stderr, "cannot read index: Error.Corrupt\n")
+        self.assertEqual(proc.stderr, "cannot read index: Error.Corrupt\nThis index is damaged. " + DB_REBUILD)
 
     def test_other_graph_format_hint(self):
         self.write("a.ts", "export function f() {}\n")
         self.discover()
         damage_sql("update graph_meta set format='vena-graph-v99'")(db_file(self.cache))
         proc = self.run_vena("callers", "f", "--cache", self.cache, status=1)
-        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + HINT + "\n")
+        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + UNKNOWN + "DIR for --cache.\n")
 
     def test_obsolete_hint(self):
         self.write("a.ts", "export function f() {}\n")
         build_v3(self.base / "test.db", "", str(self.root / "a.ts"))
         proc = self.run_vena("callers", "f", "--db", self.base / "test.db", status=1)
-        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + HINT + "\n")
+        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + OLDER + DB_REBUILD)
         proc = self.db_list("a.ts", status=1)
-        self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + HINT + "\n")
+        self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + OLDER + DB_REBUILD)
         # No hint for a current index.
         self.db_list("--full", "a.ts")
         proc = self.run_vena("callers", "f", "--db", self.base / "test.db")
-        self.assertNotIn(HINT, proc.stderr)
+        self.assertNotIn("Build it again", proc.stderr)
 
 
 class IntegrityTest(RefreshCase):
@@ -773,7 +790,7 @@ class UnreadableTest(RefreshCase):
             damage()
             before = state(self.cache)
             proc = self.discover(status=1)
-            self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Corrupt\n"))
+            self.assertEqual((proc.stdout, proc.stderr), ("", DAMAGED))
             self.assert_untouched(self.cache, before)
         self.each(check, ("vena_files", "path"), ("vena_files", "digest"), ("vena_meta", "format"))
 

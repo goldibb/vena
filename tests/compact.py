@@ -52,8 +52,8 @@ def symbol_key(path, pkg, name):
     return out.hex()
 
 
-def search_key(name, path, start):
-    return bytes([bool(name)]) + name.encode() + b"\0" + path.encode() + b"\0" + struct.pack(">I", start)
+def search_key(name, path, start, function=True):
+    return bytes([function]) + name.encode() + b"\0" + path.encode() + b"\0" + struct.pack(">I", start)
 
 
 def hash64(text):
@@ -146,7 +146,7 @@ def reseal(db, path):
         twice = bool(flags & FUNCTION) and len(starts[name]) > 1
         key = symbol_key(path, pkg, name) + ("@%d" % start if twice else "")
         db.execute("UPDATE graph_symbols SET flags = ?, id_hash = ?, search_ord = ? WHERE sym_id = ?",
-                   (flags & ~DUPLICATE | (DUPLICATE if twice else 0), hash64(key), search_key(name, path, start), sym))
+                   (flags & ~DUPLICATE | (DUPLICATE if twice else 0), hash64(key), search_key(name, path, start, bool(flags & FUNCTION)), sym))
     symbols = _symbols(db)
     declared = [(s[5], s[4]) for s in symbols.values() if s[1] == path and s[4]]
     used = [(u[4], u[3]) for u in _sites(db, symbols).values() if u[1] == path]
@@ -156,3 +156,5 @@ def reseal(db, path):
         return hashlib.sha256((text + "".join("%d%s" % (n, compact(fact)) for n, fact in facts)).encode()).hexdigest()
     db.execute("UPDATE graph_files SET decl_seal = ?, site_seal = ?, decl_count = ?, site_count = ? WHERE file_id = ?",
                (seal("declarations:%s:%s" % (str(bool(conditional)).lower(), pkg), declared), seal("sites", used), len(declared), len(used), file))
+    keys = b"".join(bytes(key) for key, in db.execute("SELECT search_ord FROM graph_symbols ORDER BY sym_id"))
+    db.execute("UPDATE graph_meta SET sort_digest = ?", (hashlib.sha256(keys).hexdigest(),))

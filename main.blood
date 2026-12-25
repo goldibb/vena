@@ -234,8 +234,10 @@ pub fn main() -> u8 {
             try { refresh(args, scope, mut diag.data)? } catch { e => {
                 diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
                 std.sys.Stdio.eprintln("index failed: $e")
-                // Only this case has a remedy that the user has not just tried.
-                let hint = if args[1] == "--db" && args[3] != "--full" { refresh_hint(e) } else { "" }
+                // After --full only a new file is left to try.
+                let hint = if e is .Corrupt && args[3] == "--full" {
+                    "This index cannot be repaired. Delete ${terminal_line(scope.path)} and run the command again."
+                } else { remedy(scope, e) }
                 if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
                 1
             } }
@@ -258,7 +260,7 @@ priv fn run_callers(args: Vec<str>, mut diag: Diagnostic) -> u8 needs { Checkout
         return try { cached(scope, args[1], mut diag)? } catch { e => {
             diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
             std.sys.Stdio.eprintln("cannot read index: $e")
-            let hint = refresh_hint(e)
+            let hint = remedy(scope, e)
             if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
             1
         } }

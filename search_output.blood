@@ -87,7 +87,7 @@ priv fn run_search(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.
     let scope = index_scope(args[2], args[3]) ?? return usage()
     let cache = std.path.parent(scope.path) ?? return usage()
     if Checkout.external_cache(std.bytes.of_str(cache)) != 1 { return usage() }
-    let page = retry_busy() { try { search_once(scope, opts)? } }
+    let page = retry_busy(scope) { try { search_once(scope, opts)? } }
     let json = fit_page(mut page, opts.offset)
     let output = if opts.json { "$json\n" } else { search_text(page, opts.offset) }
     if opts.json || page.code.is_empty() {

@@ -25,8 +25,9 @@ is recognized as old. Nothing else of the older index is reused.
 ## Numbers instead of texts
 
 Files, symbols and uses have integer keys: `file_id`, `sym_id` and `site_id`.
-A full build assigns them in the order of the paths and of the facts in a
-file, so equal inputs give equal rows. Texts with few possible values are
+A full build of the graph assigns them in the order of the paths and of the
+facts in a file, so equal inputs give equal rows. The callers tables number
+files in the order of the input. Texts with few possible values are
 codes. Their tables in [codes.blood](../codes.blood) are part of the format: a
 code is a place in a table, so add texts at the end and never move one.
 Paths, names and specifiers are stored once per file, symbol or use.
@@ -43,7 +44,7 @@ so the order equals that of the separate fields.
 
 | Table | One row per | Notes |
 |---|---|---|
-| `graph_meta` | index | Format, root, instance, generation, manifest, resolver, token and the next free numbers |
+| `graph_meta` | index | Format, root, instance, generation, manifest, resolver, token, digest of the sort keys and the next free numbers |
 | `graph_files` | file | Path, digest, extractor, package, counts and two seals |
 | `graph_symbols` | module or function | Spans, flags, hash of the public ID, sort key |
 | `graph_sites` | use | Import, call or JSX use with its owner |
@@ -84,20 +85,23 @@ of every table that refer to a missing one. The tests also run
 - **Rows of streams and coverage** carry a hash that includes the public IDs
   behind their numbers. A row that points to another symbol fails.
 - **Lost rows** show in counts: per file for declarations and uses, in
-  `graph_preparation` for streams. The counts for search and streams go through
-  the sort index with `INDEXED BY` and visit the row of each entry. Without it
-  the engine reads the table instead as soon as a few hundred entries match.
-- **Search** compares the declaration counts of all files with the table and its
-  sort index, and verifies the facts of the files it returns. By owner decision
-  of 2026-12-25 it does not read other files. A name, sort key or index entry
-  that was altered there can hide a hit until the next refresh.
-- **Refresh** reads the facts of every file. If nothing changed, it also looks up
-  each symbol in the sort index and builds the graph again if one is not found
-  or the index has other entries.
-- **Limits.** `INDEXED BY` takes about a million entries. Streams have at most
-  1,000,000 rows. With more functions than that a search counts the table, and only
-  the refresh finds a lost entry. More symbols than that lead to the same for
-  added entries.
+  `graph_preparation` for streams. A cursor counts the streams in the table and
+  through the sort index. That needs `INDEXED BY`, as the engine otherwise reads
+  the table as soon as a few hundred entries match. Streams have at most
+  1,000,000 rows, about as many as `INDEXED BY` can take.
+- **Sort keys** of all symbols have one digest, `graph_meta.sort_digest`, over
+  the keys in the order of `sym_id`. A lookup computes it again from the table.
+  A search by name also counts there how many keys match and how many come before
+  its first and last hit. Whatever is wrong with the sort index, an answer is
+  then complete and in order, or an error.
+- **Search** verifies the facts of the files it returns. By owner decision of
+  2026-12-25 it does not read other files. Damage to them that leaves the sort
+  keys alone does not change an answer, and the next refresh finds it.
+- **Refresh** reads the facts of every file. If nothing changed, it also compares
+  the digest, looks up each symbol by sort key and each file by path, and counts
+  the entries of both indexes. It builds the graph again if one of these does not
+  fit. Above 1,000,000 symbols it does not notice added entries, which no search
+  returns.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

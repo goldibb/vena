@@ -80,16 +80,19 @@ test "graph rows refuse any altered fact" {
             "UPDATE graph_files SET pkg = 'q' WHERE file_id = 1", "UPDATE graph_files SET path = 'c.ts' WHERE file_id = 1", "UPDATE graph_files SET decl_count = 3 WHERE file_id = 1",
             "UPDATE graph_files SET site_count = 1 WHERE file_id = 1", "UPDATE graph_files SET decl_seal = site_seal WHERE file_id = 1", "UPDATE graph_files SET site_seal = decl_seal WHERE file_id = 1"] { changes.push(sql.clone()) }
         let accepted: Vec<str> = []
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        publish_graph(mut db, "/root", state, "manifest")?
         for sql in changes {
-            let db = bsqlite.Database.open_memory_rw()?
-            defer bsqlite.Database.close(move db)
-            publish_graph(mut db, "/root", state, "manifest")?
+            let _ = db.exec("SAVEPOINT intact")?
             let changed = db.exec_params(sql, [])?
             let read = try {
                 let files = stored_files(mut db)?
                 stored_facts(mut db, files[0])?
             }
             if changed == 0 || !(read is .Err(.Corrupt)) { accepted.push(sql.clone()) }
+            let _ = db.exec("ROLLBACK TO intact")?
+            let _ = db.exec("RELEASE intact")?
         }
         assert std.text.join(accepted, "; ") == ""
     }

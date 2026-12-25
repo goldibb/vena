@@ -134,6 +134,7 @@ priv fn make_hit(id: str, path: str, facts: FileFacts, decl: Declaration) -> Sea
 // The path inside the ID selects the one file to read. Its seal proves a miss.
 priv fn id_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
     let page = result_page(opts, info)
+    let _ = proven_keys(mut db, info, KeyRange {})?
     page.code = "TARGET_NOT_FOUND"
     let path = key_path(opts.target) ?? return move page
     if !info.digests.contains(path) { return move page }
@@ -148,41 +149,57 @@ priv fn id_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publication
     move page
 }
 
-@derive(Copy)
-priv struct FoundRow { sym: i64, file: i64 }
+/// Compare the sort keys of all symbols with their digest and the number of
+/// declarations. No key is then lost, added or altered, so a scan of them
+/// knows which rows a search must find.
+priv fn proven_keys(mut db: bsqlite.Database, info: PublicationInfo, range: KeyRange) -> KeyScan needs { std.sys.Fs } fails { bsqlite.Error } {
+    let scan = scan_keys(mut db, range)?
+    if scan.digest != info.sort_digest || scan.symbols != info.symbols { fail .Corrupt }
+    move scan
+}
+
+priv struct FoundRow { sym: i64, file: i64, key: Vec<u8> }
 
 // Rows of one page of the sort index, in strict order.
 priv fn found_rows(selected: bsqlite.RowSet) -> Vec<FoundRow> fails { bsqlite.Error } {
     let rows: Vec<FoundRow> = []
-    let last: Vec<u8> = []
     for i in 0..selected.len() {
         let cell = selected.cell(i, 2) ?? fail .Corrupt
         let key: Vec<u8> = []
         key.push_bytes(cell.as_blob() ?? fail .Corrupt)
-        if i > 0 && !key_before(last.view_of(), key.view_of()) { fail .Corrupt }
-        rows.push(FoundRow { sym: integer(selected, i, 0)?, file: integer(selected, i, 1)? })
-        last = move key
+        if i > 0 && !key_before(rows[i - 1].key.view_of(), key.view_of()) { fail .Corrupt }
+        rows.push(FoundRow { sym: integer(selected, i, 0)?, file: integer(selected, i, 1)?, key: move key })
     }
     move rows
 }
 
-// The sort index gives total, order and page. The sealed facts of the file of
-// each row then give the hit. Reading them also verifies the sort key.
+// The sort index gives the page, and a scan of the table proves that nothing is
+// missing before it, on it or after it. The sealed facts of the file of each
+// row then give the hit.
 priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: PublicationInfo, mut checks: Map<str, Vec<Declaration>>) -> Page needs { std.sys.Fs } fails { bsqlite.Error } {
     let page = result_page(opts, info)
     let (lo, hi) = if opts.symbol { name_range(opts.target) } else { prefix_range(opts.target) }
-    let range: Vec<bsqlite.OwnedVal> = [.Blob(move lo), .Blob(move hi)]
+    let range = KeyRange { lo: move lo, hi: move hi }
+    let bounds: Vec<bsqlite.OwnedVal> = [.Blob(range.lo.clone()), .Blob(range.hi.clone())]
     let source = "FROM graph_symbols WHERE search_ord >= ? AND search_ord < ?"
-    let count = integer(db.query_params("SELECT count(*) $source", range.view_of())?, 0, 0)?
+    let count = integer(db.query_params("SELECT count(*) $source", bounds.view_of())?, 0, 0)?
     if count < 0 { fail .Corrupt }
     let total = count.to_u64()
     let available = if opts.offset < total { total - opts.offset } else { 0 }
     let rows: Vec<FoundRow> = []
     // Past the end there is nothing to walk over, however many rows match.
     if available > 0 {
-        rows = found_rows(db.query_params("SELECT sym_id, file_id, search_ord $source ORDER BY search_ord LIMIT ${opts.limit} OFFSET ${opts.offset}", range.view_of())?)?
+        rows = found_rows(db.query_params("SELECT sym_id, file_id, search_ord $source ORDER BY search_ord LIMIT ${opts.limit} OFFSET ${opts.offset}", bounds.view_of())?)?
     }
     if rows.len() != std.num.min(available, opts.limit) { fail .Corrupt }
+    if !rows.is_empty() {
+        range.first = rows[0].key.clone()
+        range.last = rows[rows.len() - 1].key.clone()
+    }
+    let scan = proven_keys(mut db, info, range)?
+    if scan.matches != total { fail .Corrupt }
+    // The keys ascend, so the first and the last place prove all places between.
+    if !rows.is_empty() && (scan.before_first != opts.offset || scan.before_last != opts.offset + rows.len() - 1) { fail .Corrupt }
     page.remaining = available - rows.len()
     if opts.symbol && total == 0 { page.code = "TARGET_NOT_FOUND" }
     if opts.symbol && total > 1 { page.code = "AMBIGUOUS_TARGET" }
@@ -242,18 +259,18 @@ priv fn query_publication(mut db: bsqlite.Database, opts: SearchOptions, info: P
     move page
 }
 
-priv fn read_failure(e: bsqlite.Error) -> Page {
+priv fn read_failure(scope: IndexScope, e: bsqlite.Error) -> Page needs { std.sys.Fs } {
     if e is .ResourceLimit { return Page { code: "RESULT_TOO_LARGE" } }
     if e is .Full || e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
-    Page { code: "INDEX_UNAVAILABLE", hint: refresh_hint(e) }
+    Page { code: "INDEX_UNAVAILABLE", hint: remedy(scope, e) }
 }
 
 // Repeat the whole read on a fresh handle, never a partial result.
-priv fn retry_busy(read: || -> Result<Page, bsqlite.Error>) -> Page {
+priv fn retry_busy(scope: IndexScope, read: || -> Result<Page, bsqlite.Error>) -> Page needs { std.sys.Fs } {
     for _ in 0..4 {
         match read() {
             .Ok(page) => return move page,
-            .Err(e) => { if !(e is .Busy) { return read_failure(e) } },
+            .Err(e) => { if !(e is .Busy) { return read_failure(scope, e) } },
         }
     }
     Page { code: "INDEX_BUSY" }
