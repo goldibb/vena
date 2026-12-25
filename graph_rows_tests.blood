@@ -22,11 +22,6 @@ priv fn sample_state() -> GraphState needs { WebParser, GoParser } fails { bsqli
     move state
 }
 
-priv fn stored_file(mut db: bsqlite.Database, path: str) -> StoredFile needs { std.sys.Fs } fails { bsqlite.Error } {
-    for file in stored_files(mut db)? { if file.path == path { return file.clone() } }
-    fail .Corrupt
-}
-
 test "graph rows return every fact and copy as extracted" {
     provide { std.sys.Host, WebParser, GoParser } {
         let db = bsqlite.Database.open_memory_rw()?

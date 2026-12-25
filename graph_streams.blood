@@ -142,11 +142,11 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
 /// The counters, if the stored rows can be read.
 priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = stored_preparation(mut db)?
-    // The second count reads the sort index, which can lose an entry too. Only
+    // Count through the sort index, which finds each row by its entry. Only
     // probe rows have a key and no endpoint. No stream would show another mix.
     let probe = code_of(TAGS, "probe") ?? fail .Corrupt
     let readable = "tag >= 0 AND (tag = $probe) = (endpoint_sym = 0) AND (tag = $probe) = (probe_key <> '')"
-    if row_count(mut db, "streams")? != p.entries || number(mut db, "SELECT count(*) FROM graph_streams WHERE $readable")? != p.entries { fail .Corrupt }
+    if number(mut db, "SELECT count(*) FROM graph_streams WHERE $readable")? != p.entries { fail .Corrupt }
     if !within_limits(p) { fail .ResourceLimit }
     move p
 }

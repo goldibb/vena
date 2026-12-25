@@ -89,9 +89,9 @@ For a follow-up, copy the graph `snapshot` and the selected ID or `nextOffset` f
 ./vena search create --cache "$cache" --snapshot "$token" --offset "$next" --json
 ```
 
-Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. Memory grows with the offset. If a very deep page returns `RESULT_TOO_LARGE`, use a longer prefix. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
+Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. A deep page takes longer, because it walks over all matches before it. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
 
-To verify result counts and page boundaries, search and exact name lookup read the stored facts of every indexed file, even in snapshot-only mode. These records include call sites, so the cost grows with calls as well as declarations. Lookup by ID reads one file’s facts for a hit and every file’s before reporting a miss.
+Every lookup checks the list of files and compares counts, so a lost or added declaration stops it. It then reads and verifies the facts of the files on its page, or of the one file named in an ID. It does not notice a damaged row of another file, which can hide a hit. The next `vena index` run stops on such a row, and `--full` rebuilds the index.
 
 Both commands check indexed content twice by default (`--strict`). Discovery also checks membership. Strict reads require regular files with one hard link on the root device. They reject symlinks and paths below a nested `.git` marker, even when explicit indexing accepted those paths. Use `--snapshot-only` for an unchecked read of the current publication. Refresh after `STALE_INDEX`, and restart without the old token after `STALE_CONTEXT`. JSON errors go to stdout except for invalid usage (exit 2). Text errors go to stderr. See the [complete contract](docs/SEARCH_SYMBOL_PLAN.md) for identity, coverage, ordering and exit codes.
 

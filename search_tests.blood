@@ -81,8 +81,6 @@ priv fn info_of(mut db: bsqlite.Database, token: str) -> PublicationInfo needs {
     let info = PublicationInfo { token: token.clone(), automatic: false }
     for file in move stored_files(mut db)? {
         info.digests.insert(file.path.clone(), file.digest.clone())
-        info.paths.insert(file.id, file.path.clone())
-        info.files.insert(file.path.clone(), move file)
     }
     move info
 }
@@ -211,7 +209,7 @@ test "search symbol by ID finds duplicates and rejects misses" {
         let state = facts_state([("a.ts", FileFacts { declarations: [decl("f", 9), decl("f", 30)] })])
         publish_graph(mut db, "/root", state, "manifest")?
         let info = info_of(mut db, "test")?
-        let symbols = file_symbols(mut db, info, "a.ts")?
+        let symbols = file_symbols(mut db, file_where(mut db, "path = ?", sql_text("a.ts"))?)?
         assert symbols.ids.len() == 2
         assert symbols.ids[0].ends_with("@9") && symbols.ids[1].ends_with("@30")
         // Each duplicate ID finds its own hit.

@@ -108,12 +108,11 @@ priv fn well_formed(path: str, decl: Declaration) -> bool {
 }
 
 // The verified symbols of one file, each well formed and at its own position.
-priv fn file_symbols(mut db: bsqlite.Database, info: PublicationInfo, path: str) -> StoredSymbols needs { std.sys.Fs } fails { bsqlite.Error } {
-    let file = info.files.get_view(path) ?? fail .Corrupt
+priv fn file_symbols(mut db: bsqlite.Database, file: StoredFile) -> StoredSymbols needs { std.sys.Fs } fails { bsqlite.Error } {
     let symbols = stored_symbols(mut db, file)?
     let starts: Set<u32> = Set.new()
     for decl in symbols.facts.declarations {
-        if !well_formed(path, decl) || !starts.insert(decl.start) { fail .Corrupt }
+        if !well_formed(file.path, decl) || !starts.insert(decl.start) { fail .Corrupt }
     }
     move symbols
 }
@@ -137,8 +136,8 @@ priv fn id_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publication
     let page = result_page(opts, info)
     page.code = "TARGET_NOT_FOUND"
     let path = key_path(opts.target) ?? return move page
-    if !info.files.contains(path) { return move page }
-    let symbols = file_symbols(mut db, info, path)?
+    if !info.digests.contains(path) { return move page }
+    let symbols = file_symbols(mut db, file_where(mut db, "path = ?", sql_text(path))?)?
     for i in 0..symbols.ids.len() {
         if symbols.ids[i] != opts.target { continue }
         page.code = ""
@@ -193,9 +192,10 @@ priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publicati
         groups.insert(rows[i].file, move indices)
     }
     let hits: Map<u64, SearchHit> = Map.new()
-    for (file, indices) in groups.entries() {
-        let path = info.paths.lookup(file) ?? fail .Corrupt
-        let symbols = file_symbols(mut db, info, path)?
+    for (id, indices) in groups.entries() {
+        let file = file_where(mut db, "file_id = ?", .Int(id))?
+        let path = file.path
+        let symbols = file_symbols(mut db, file)?
         let pending: Vec<Declaration> = []
         for i in indices {
             let place = symbols.places.lookup(rows[i].sym) ?? fail .Corrupt
@@ -221,6 +221,8 @@ priv fn name_page(mut db: bsqlite.Database, opts: SearchOptions, info: Publicati
 priv fn search_once(scope: IndexScope, opts: SearchOptions) -> Page needs { std.sys.Fs, Checkout } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
+    // Counts and offsets walk over whole indexes. Keep 1 MiB of their pages.
+    let _ = db.exec("PRAGMA cache_size = -1024")?
     let _ = db.exec("BEGIN")?
     let info = read_publication(mut db, scope.root)?
     query_publication(mut db, opts, info) { checks => observe(scope.root, info, checks)? }?

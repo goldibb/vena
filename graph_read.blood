@@ -2,7 +2,6 @@ namespace vena
 
 priv struct PublicationInfo {
     token: str, automatic: bool, digests: Map<str, str> = Map.new(),
-    files: Map<str, StoredFile> = Map.new(), paths: Map<i64, str> = Map.new(),
 }
 
 priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -20,24 +19,24 @@ priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo
     let generation = cell.as_i64() ?? fail .Corrupt
     if generation < 1 || !valid_digest(instance) { fail .Corrupt }
     let info = PublicationInfo { token: text_cell(meta, 0, 6)?, automatic: format == FORMAT_DISCOVERY }
-    for file in move stored_files(mut db)? {
-        let path = file.path.clone()
-        if info.files.contains(path.clone()) || info.paths.contains(file.id) { fail .Corrupt }
+    let rows = db.query(FILE_QUERY)?
+    for i in 0..rows.len() {
+        let file = stored_file(rows, i)?
+        let path = file.path
+        if info.digests.contains(path) { fail .Corrupt }
         if !supported(path) || path.starts_with("/") || path.starts_with("../") || std.path.normalize(path) != path ||
             !valid_digest(file.digest) || file.extractor != extraction_version(path) { fail .Corrupt }
         if path.ends_with(".go") {
             if file.pkg.is_empty() || (conditional_go(path) && !file.conditional) { fail .Corrupt }
         } else if !file.pkg.is_empty() || file.conditional { fail .Corrupt }
         info.digests.insert(path.clone(), file.digest.clone())
-        info.paths.insert(file.id, path.clone())
-        info.files.insert(move path, move file)
     }
     // No declaration is missing from the sort index or the table. A search
     // reads the facts of the files it returns. It does not notice altered facts
     // of another file, but the next refresh does.
     let declared = number(mut db, "SELECT coalesce(sum(decl_count), 0) FROM graph_files")?
     if number(mut db, "SELECT count(*) FROM graph_symbols WHERE search_ord >= x'01'")? != declared ||
-        row_count(mut db, "symbols")? != declared + info.files.len() { fail .Corrupt }
+        row_count(mut db, "symbols")? != declared + rows.len() { fail .Corrupt }
     let entries: Vec<str> = []
     for path in info.digests.keys_view() {
         entries.push(graph_entry(path, info.digests.get_view(path) ?? fail .Corrupt))

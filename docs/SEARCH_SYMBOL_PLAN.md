@@ -28,8 +28,8 @@ This slice adds no MCP tools, indexing mode, parser, dependency or graph travers
 | Source | Contract and consequence |
 |---|---|
 | [Scope](../scopes.blood) and [refresh](../storage.blood) | Canonical cwd selects the database under an external cache. Only scoped explicit and discovery indexes publish a graph. Manual databases and direct file scans cannot supply these results. |
-| [Graph storage](../graph_storage.blood) | Require one graph_meta row with format `vena-graph-v2` ([graph extensions](GRAPH_EXTENSIONS.md)), resolver `syntax-v2` per the [read contract](GRAPH_READ_CONTRACT.md), matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format (`vena-graph-explicit-v1` or `vena-graph-discovery-v1`). graph_files holds relative path, digest, extractor and JSON facts. |
-| [Symbols](../graph_storage.blood) and [declarations](../graph.blood) | graph_symbols has primary key id, path, name, kind and JSON declaration. Exclude synthetic module rows with empty names and empty payloads before decoding. Use function rows directly. Joining edges would lose unreferenced declarations and multiply popular ones. |
+| [Graph storage](../graph_storage.blood) | Require one graph_meta row with the current graph format ([index format](INDEX_FORMAT.md)), resolver `syntax-v2` per the [read contract](GRAPH_READ_CONTRACT.md), matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format. graph_files holds relative path, digest, extractor, package, counts and seals. |
+| [Symbols](../graph_rows.blood) and [declarations](../graph.blood) | graph_symbols holds the spans, flags, name and sort key of each declaration, and one row for each module, which is no hit. The public ID follows from path, package and name and is not stored. Joining edges would lose unreferenced declarations and multiply popular ones. |
 | [Go extraction](../main.blood), [web extraction](../web.blood) and [web scanner](../native/web.c) | Syntax evidence includes Go functions, TS/TSX top-level functions, signatures and supported variable declarators with arrow or function values. Visibility is the stored label (`go`, `local`, `export`). It does not establish accessibility. Read Go package and conditional flag from FileFacts. |
 | [Existing reader](../storage.blood) and [MCP](MCP.md) | Callers reads vena_snapshot.token and legacy tables. Its content token can recur on reversion. Graph publication hashes instance, generation, manifest and resolver into graph_meta.token. Use only this graph token for these two commands. Never accept a callers token as an alternative. |
 
@@ -122,52 +122,44 @@ function rows. Never diagnose a particular unsupported construct from a miss.
    `currentSnapshot`, even in snapshot-only mode. There is no history lookup.
    A concurrent publication may leave a reader on a complete older image.
    Never combine metadata from one open with rows from another.
-4. Validate selected rows before output. Require matching file, name,
-   nonempty ID, valid JSON, positive line and ordered nested byte ranges.
+4. Validate selected rows before output. Require a matching seal and sort key,
+   positive line and ordered nested byte ranges.
    Strict mode also checks UTF-8 boundaries and identifier bytes against
    verified buffers. Reject corrupt data as `INDEX_UNAVAILABLE`. Never skip a
    broken row to manufacture uniqueness or return stale source text.
 
-### Accepted read cost
+### Read cost
 
-Owner decision of 2026-12-23. This slice keeps the full check and does not
-change the storage format. Gemini Neon raised the cost as finding P2 on
-`6733883`. The owner accepted it for this stage. Neon has not closed it.
+The first version read the facts of every file on each search, because the
+format had no other evidence that no row was missing. The
+[compact index](INDEX_FORMAT.md) replaced this on 2026-12-25 (owner decision
+D1-a).
 
-- **What is read.** Every search and every symbol lookup by name decodes the
-  stored facts of every indexed file, one at a time, also with
-  `--snapshot-only` and for misses. A found ID reads one file's facts. A
-  missing ID reads all of them before reporting `TARGET_NOT_FOUND`.
-- **Why.** In `vena-graph-v2` the facts are the only independent evidence that
-  no row is missing and that the page boundaries are right. Checking only the
-  files on the page would miss a lost row or a corrupt sort key elsewhere.
-- **Known cost.** Work grows with total facts size, not with the page. Facts
-  include call sites, which a lookup parses and discards. In one synthetic
-  index of 200 files with 50 calls each, facts held 2,465,000 characters,
-  declarations 47,000 of them, for 139,800 bytes of source.
+- **What is read.** Every lookup reads the schema, one short row per file and
+  the declaration counts. A name lookup then reads one page of the sort index
+  and the facts of the files on it. An ID names its file, so a hit and a miss
+  both read at most one file. No lookup reads uses.
+- **What is not noticed.** A lost or added declaration of any file stops every
+  lookup. A damaged row of a file that is not on the page does not, as long as
+  the counts agree. An altered name or sort key can therefore hide a hit until
+  the next refresh, which reads the facts of every file.
 - **Freshness cost.** Default strict mode also reads and hashes every indexed
   source file twice per query, before and after the lookup. The storage format
   does not affect this work.
-- **Memory.** Fact checks hold one file's record at a time. Sorting retains
-  `offset + limit` rows. With 200,000 synthetic matches, peak RSS was 19 MB at
-  offset 0 and 203 MB at offset 150,000. Strict Discovery also holds all
-  accepted sources at once, up to its 64 MiB total. Strict explicit indexes
-  hold one source at a time, as raw bytes and as decoded text, so the peak is
-  about twice the largest file. A file that grew to 200 MiB after indexing
-  peaked at 425 MB before `STALE_INDEX`. Files above 1 GiB are refused by size
-  before they are read.
-- **Depth limit.** The engine refuses to retain more than 128 MiB of sorted
-  rows. A deep offset can reach that before the matches end, even when it came
-  from `nextOffset`, and returns `RESULT_TOO_LARGE`. In the same index offset
-  199,999 failed. The threshold depends on path and name lengths. An offset at
-  or past the end sorts nothing and still succeeds empty.
-- **When to revisit.** A separate optimization stage may change the storage
-  format. It follows the merge of this slice and Graph Extensions into `main`
-  and precedes connecting Context. Its target is a search under 100 ms with
-  5,000 files, confirmed by measurement. The decision does not say whether
-  that means strict or snapshot-only, so the stage must report both until the
-  owner names one. It also decides which checks belong to a query and which to
-  publication. No design is chosen yet.
+- **Memory.** A lookup holds the list of files and the facts of one file at a
+  time. An offset walks over the sort index without sorting. The former limit
+  for deep offsets is gone, although memory still grows with the offset.
+  Strict Discovery also holds all accepted sources at once, up to its 64 MiB
+  total. Strict explicit indexes hold one source at a time, as raw bytes and
+  as decoded text, so the peak is about twice the largest file. A file that
+  grew to 200 MiB after indexing peaked at 425 MB before `STALE_INDEX`. Files
+  above 1 GiB are refused by size before they are read.
+- **Target.** A search under 100 ms with 5,000 files applies to
+  `--snapshot-only`. On one Apple Silicon machine and 5,000 synthetic files
+  with 100,000 declarations, 15 runs of each kind took a median of 24 to 37 ms
+  and at most 54 ms. The last page of all 100,000 matches took 91 ms. In strict
+  mode the medians were 319 to 413 ms. Peak RSS was 16 MB, and 37 MB in strict
+  mode. The last page took 29 MB more.
 
 ## Output contract
 
@@ -215,9 +207,7 @@ If necessary shorten a page or choice list from the tail, update omitted
 and nextOffset where applicable and continue from the actual returned count.
 If fewer than 20 choices fit, use that count for the search continuation.
 If even one required hit cannot fit or its ID exceeds the input cap, refuse
-with RESULT_TOO_LARGE. The same code reports an offset too deep for the
-engine to sort, see [read cost](#accepted-read-cost). Narrow the query then.
-Never emit a partial object. Output I/O failure can
+with RESULT_TOO_LARGE. Never emit a partial object. Output I/O failure can
 prevent error delivery. In text mode print snapshot, freshness, coverage,
 omitted and next offset followed by one escaped `path:line name kind id`
 per hit and the three ranges. Send text errors and choices with available
