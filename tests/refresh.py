@@ -538,13 +538,13 @@ class RefusalTest(RefreshCase):
     def test_refuse_lost_calls_file_edit(self):
         self.check_lost_index("vena_calls_file", "vena_calls", edit=True)
 
-    def test_refuse_lost_calls_file_noop(self):
+    def test_keep_lost_calls_file_without_edit(self):
         self.check_lost_index("vena_calls_file", "vena_calls", edit=False)
 
     def test_refuse_lost_defs_file_edit(self):
         self.check_lost_index("vena_defs_file", "vena_defs", edit=True)
 
-    def test_refuse_lost_defs_file_noop(self):
+    def test_keep_lost_defs_file_without_edit(self):
         self.check_lost_index("vena_defs_file", "vena_defs", edit=False)
 
 
@@ -642,6 +642,20 @@ class ObsoleteTest(RefreshCase):
                     self.assert_untouched(self.base, before)
                 else:
                     self.assertEqual(proc.stdout, "parsed=2 reused=0 removed=0\n")
+
+    def test_older_format_leaves_no_free_pages(self):
+        """The file shrinks with its rows, as every refresh copies it."""
+        self.seed()
+        self.db_list("a.ts", "b.ts")
+        for folder, refresh in ((self.cache, self.discover), (self.base, lambda: self.db_list("--full", "a.ts", "b.ts"))):
+            with self.subTest(folder=folder):
+                size = db_file(folder).stat().st_size
+                damage_sql("update vena_calls set spec=hex(zeroblob(1000000))", "update vena_meta set format='vena-callers-v3'")(db_file(folder))
+                self.assertGreater(db_file(folder).stat().st_size, 10*size)
+                refresh()
+                self.assertLess(db_file(folder).stat().st_size, 1.5*size)
+                with connect(folder) as db:
+                    self.assertEqual(db.execute("pragma integrity_check").fetchall(), [("ok",)])
 
     def test_unknown_format_is_kept(self):
         """A refresh never replaces the tables of a format it does not know."""
@@ -867,7 +881,7 @@ class UnreadableTest(RefreshCase):
         self.check_wrong_file(lambda: None, "parsed=2 reused=0 removed=0\n")
 
     def test_wrong_file_in_an_empty_checkout(self):
-        for table, values in (("vena_defs", "99, 1, 'f'"), ("vena_calls", "99, 'f', 1, '', ''")):
+        for table, values in (("vena_defs", "99, 1, 'f'"), ("vena_calls", "99, 1, 'f', '', ''")):
             with self.subTest(table=table):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
                 self.discover()

@@ -45,9 +45,9 @@ def fail(where, message):
 
 def read_tables(db_path):
     """Every vena_*/graph_* table as sorted rows. Callers rows are compared by
-    path, since a refresh gives a changed file a new number. graph_meta is compared on
-    format, root, manifest and resolver only: instance is random per database
-    and generation/token move with every publish."""
+    path, since a refresh gives a changed file a new number. graph_meta is compared
+    without three columns: instance is random per database, and generation and
+    token move with every publish."""
     uri = db_path.as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as db:
         names = [row[0] for row in db.execute(
@@ -59,7 +59,7 @@ def read_tables(db_path):
             if name in ("vena_files", "vena_defs", "vena_calls"):
                 rows = callers[name[5:]]
             elif name == "graph_meta":
-                rows = db.execute("SELECT format, root, manifest, resolver FROM graph_meta")
+                rows = db.execute("SELECT format, root, manifest, resolver, next_file_id, next_sym_id, next_site_id, sort_digest FROM graph_meta")
             else:
                 rows = db.execute("SELECT * FROM " + name)
             tables[name] = sorted(rows, key=repr)

@@ -40,6 +40,7 @@ test "scoped search key and literal prefix boundaries" {
 test "search distinguishes engine limits from corruption and internal errors" {
     provide { std.sys.MemFs } {
         let scope = IndexScope { path: "/none.db", root: "/root" }
+        // Only an index with far more matches than any test here reaches this limit of the engine.
         assert read_failure(scope, .ResourceLimit).code == "RESULT_TOO_LARGE"
         assert read_failure(scope, .Corrupt).code == "INDEX_UNAVAILABLE"
         assert read_failure(scope, .Full).code == "INTERNAL_ERROR"

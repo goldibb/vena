@@ -17,11 +17,12 @@ priv fn scan_keys(mut db: bsqlite.Database, range: KeyRange) -> KeyScan needs { 
 
 priv fn read_keys(mut db: bsqlite.Database, mut keys: bsqlite.Statement, range: KeyRange) -> KeyScan needs { std.sys.Fs } fails { bsqlite.Error } {
     let hash = std.crypto.Sha256.new()
+    let size = std.bytes.Bytes.new()
     let scan = KeyScan { digest: "" }
     while keys.step(mut db)? is .Row {
         let cell = keys.column(0)?
         let key = cell.as_blob() ?? fail .Corrupt
-        let size = std.bytes.Bytes.new()
+        size.clear()
         size.push_u64_be(key.len())
         hash.update(size.view_of())
         hash.update(key)
@@ -66,7 +67,7 @@ priv struct Lookup { table: str, id: str, key: str, index: str }
 /// Whether the index leads to every row and has no other entries.
 priv fn finds_rows(mut db: bsqlite.Database, by: Lookup) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     // One prepared search per key: the engine would answer a join without the index.
-    let find = db.prepare("SELECT ${by.id} FROM ${by.table} WHERE ${by.key} = ?")?
+    let find = db.prepare("SELECT ${by.id} FROM ${by.table} INDEXED BY ${by.index} WHERE ${by.key} = ?")?
     let rows = try { count_found(mut db, mut find, by)? }
     finish_statement(mut db, move find)?
     let count = rows? ?? return false

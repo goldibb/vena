@@ -188,7 +188,7 @@ priv fn open_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> Stream
 }
 
 /// Verify one row of a page: its order, its file and its hash.
-priv fn stream_entry(mut db: bsqlite.Database, mut cursor: StreamCursor, rows: bsqlite.RowSet, i: u64) -> StreamEntry needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn stream_entry(mut db: bsqlite.Database, mut cursor: StreamCursor, rows: bsqlite.RowSet, i: u64, mut last: Vec<u8>) -> StreamEntry needs { std.sys.Fs } fails { bsqlite.Error } {
     let cell = rows.cell(i, 3) ?? fail .Corrupt
     let order = cell.as_blob() ?? fail .Corrupt
     let site = read_site_order(order) ?? fail .Corrupt
@@ -197,13 +197,13 @@ priv fn stream_entry(mut db: bsqlite.Database, mut cursor: StreamCursor, rows: b
         let stored = file_where(mut db, "file_id = ?", .Int(file))?
         cursor.paths.insert(file, stored.path.clone())
     }
-    if cursor.paths.lookup(file) != .Some(site.path.clone()) || !key_before(cursor.last.view_of(), order) { fail .Corrupt }
+    if cursor.paths.lookup(file) != .Some(site.path.clone()) || !key_before(last.view_of(), order) { fail .Corrupt }
     let endpoint = if cursor.endpoint == 0 { "" } else { cursor.names.lookup(cursor.endpoint) ?? fail .Corrupt }
     let peer = symbol_name(mut db, mut cursor.names, integer(rows, i, 1)?)?
     let endpoint_hash = if cursor.endpoint == 0 { 0 } else { hash64(endpoint) }
     if integer(rows, i, 2)? != stream_hash(cursor.tag, endpoint_hash, hash64(peer), cursor.key, order) { fail .Corrupt }
-    cursor.last.clear()
-    cursor.last.push_bytes(order)
+    last.clear()
+    last.push_bytes(order)
     StreamEntry { tag: name_of(TAGS, cursor.tag) ?? fail .Corrupt, endpoint: move endpoint, key: cursor.key.clone(),
         path: move site.path, start: site.start, stop: site.stop, role: move site.role, relation: move site.relation, peer: move peer }
 }
@@ -215,10 +215,12 @@ priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Op
         // Plain columns only: a subquery would make the engine read the whole rest of the stream.
         let rows = db.query_params("SELECT file_id, peer_sym, row_hash, site_ord FROM graph_streams WHERE tag = ? AND endpoint_sym = ? AND probe_key = ? AND site_ord > ? ORDER BY site_ord LIMIT $STREAM_PAGE",
             [.Int(cursor.tag), .Int(cursor.endpoint), sql_text(cursor.key), .Blob(cursor.last.clone())])?
-        // After a refused row the cursor must not show the rows before it.
+        // A page that fails leaves the cursor where it was. The next call reads all of it again.
         let page: Vec<StreamEntry> = []
-        for i in 0..rows.len() { page.push(stream_entry(mut db, mut cursor, rows, i)?) }
+        let last = cursor.last.clone()
+        for i in 0..rows.len() { page.push(stream_entry(mut db, mut cursor, rows, i, mut last)?) }
         cursor.page = move page
+        cursor.last = move last
         cursor.at = 0
         cursor.ended = rows.len() < STREAM_PAGE
         if rows.is_empty() { return .None }

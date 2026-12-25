@@ -139,7 +139,9 @@ test "a graph stores what a refresh of one file will need" {
         publish_graph(mut db, "/root", state, "empty")?
         assert next_numbers(mut db)? == ["1 1 1"]
         for (path, src) in [("a.ts", SAMPLE_WEB), ("b.ts", "export function b() {}"), ("c.ts", "export function \\u0061() {}"), ("d.ts", "export function \\u0061(): void\n"),
-            ("e.ts", "import { b as \\u0061 } from \"./b\"\nexport function c() { b() }")] {
+            ("e.ts", "import { b as \\u0061 } from \"./b\"\nexport function c() { b() }"),
+            ("f.ts", "import type { b as \\u0061 } from \"./b\"\nexport function c() {}"), ("g.ts", "export function \\u0061(): void\nexport function \\u0062() {}"),
+            ("h.ts", "export function ${"long".repeat(200)}() {}")] {
             let graph = empty_graph()
             graph.scoped = true
             assert collect(mut graph, PathInput { key: path.clone(), display: path.clone() }, src)
@@ -151,9 +153,9 @@ test "a graph stores what a refresh of one file will need" {
         // Why the names of a file stay unresolved.
         let gaps: Vec<str> = []
         for code in names_of(mut db, "SELECT path || ' ' || uncertain FROM graph_files ORDER BY path")? { gaps.push(code.clone()) }
-        assert gaps == ["a.ts 0", "b.ts 0", "c.ts 2", "d.ts 3", "e.ts 2"]
+        assert gaps == ["a.ts 0", "b.ts 0", "c.ts 2", "d.ts 3", "e.ts 2", "f.ts 0", "g.ts 3", "h.ts 0"]
         assert GAPS[0] == "" && GAPS[2] == "scope" && GAPS[3] == "prototype"
-        // The shares of the files add up to the counters.
+        // The shares of the files add up to the counters. The largest fact is a declaration.
         let p = preparation(mut db)?
         let sums = db.query("SELECT sum(decls), sum(decisions), sum(steps), sum(bytes), sum(entries), max(largest) FROM graph_file_prep")?
         let totals = [p.declarations, p.decisions, p.steps, p.bytes, p.entries, p.largest]

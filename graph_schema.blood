@@ -1,18 +1,16 @@
 namespace vena
 
-priv const GRAPH_SYMBOL_SCHEMA: str = "CREATE TABLE graph_symbols(sym_id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES graph_files(file_id), flags INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, line_no INTEGER NOT NULL, extent_start INTEGER NOT NULL, extent_end INTEGER NOT NULL, body_start INTEGER NOT NULL, body_end INTEGER NOT NULL, sig_end INTEGER NOT NULL, impl_start INTEGER NOT NULL, id_hash INTEGER NOT NULL, name TEXT NOT NULL, search_ord BLOB NOT NULL)"
-
 // Names of enums and flags are in codes.blood and graph_rows.blood. No table
 // has more than 16 columns, and file_id comes before other numbers: the engine
-// checks and deletes such rows fastest. The three next_* numbers,
-// uncertain, graph_decisions, graph_deps and graph_file_prep are not read yet.
+// checks and deletes such rows fastest. The three next_* numbers, uncertain,
+// graph_decisions, graph_edges, graph_deps and graph_file_prep are not read yet.
 // They let a later refresh change the graph of one file without a new format.
 priv const GRAPH_TABLES: [str; 11] = [
     "CREATE TABLE graph_meta(format TEXT NOT NULL, root TEXT NOT NULL, instance TEXT NOT NULL, generation INTEGER NOT NULL, manifest TEXT NOT NULL, resolver TEXT NOT NULL, token TEXT NOT NULL, next_file_id INTEGER NOT NULL, next_sym_id INTEGER NOT NULL, next_site_id INTEGER NOT NULL, sort_digest TEXT NOT NULL)",
     "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL, digest TEXT NOT NULL)",
     "CREATE TABLE graph_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, digest TEXT NOT NULL, extractor TEXT NOT NULL, pkg TEXT NOT NULL, conditional INTEGER NOT NULL, uncertain INTEGER NOT NULL, decl_count INTEGER NOT NULL, site_count INTEGER NOT NULL, decl_seal TEXT NOT NULL, site_seal TEXT NOT NULL)",
     "CREATE TABLE graph_file_prep(file_id INTEGER PRIMARY KEY REFERENCES graph_files(file_id), decls INTEGER NOT NULL, decisions INTEGER NOT NULL, steps INTEGER NOT NULL, largest INTEGER NOT NULL, bytes INTEGER NOT NULL, entries INTEGER NOT NULL)",
-    GRAPH_SYMBOL_SCHEMA,
+    "CREATE TABLE graph_symbols(sym_id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES graph_files(file_id), flags INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, line_no INTEGER NOT NULL, extent_start INTEGER NOT NULL, extent_end INTEGER NOT NULL, body_start INTEGER NOT NULL, body_end INTEGER NOT NULL, sig_end INTEGER NOT NULL, impl_start INTEGER NOT NULL, id_hash INTEGER NOT NULL, name TEXT NOT NULL, search_ord BLOB NOT NULL)",
     "CREATE TABLE graph_sites(site_id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES graph_files(file_id), owner_sym INTEGER NOT NULL REFERENCES graph_symbols(sym_id), role_flags INTEGER NOT NULL, start_byte INTEGER NOT NULL, end_byte INTEGER NOT NULL, line_no INTEGER NOT NULL, line_start INTEGER NOT NULL, line_end INTEGER NOT NULL, gap INTEGER NOT NULL, spec_span INTEGER NOT NULL, imported_span INTEGER NOT NULL, spelling TEXT NOT NULL, spec TEXT NOT NULL, imported TEXT NOT NULL)",
     "CREATE TABLE graph_decisions(file_id INTEGER NOT NULL REFERENCES graph_files(file_id), site_id INTEGER NOT NULL REFERENCES graph_sites(site_id), relation INTEGER NOT NULL, outcome INTEGER NOT NULL, reason INTEGER NOT NULL, binding_site INTEGER NOT NULL, alternatives TEXT NOT NULL)",
     "CREATE TABLE graph_edges(file_id INTEGER NOT NULL REFERENCES graph_files(file_id), site_id INTEGER NOT NULL REFERENCES graph_sites(site_id), relation INTEGER NOT NULL, source_sym INTEGER NOT NULL REFERENCES graph_symbols(sym_id), target_sym INTEGER NOT NULL REFERENCES graph_symbols(sym_id))",

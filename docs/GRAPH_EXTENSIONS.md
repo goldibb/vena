@@ -138,8 +138,8 @@ Corrupt instead of relabeling rows, and a lost row fails the count when a cursor
 opens. Readers check schema, counters, hash and order on the rows they visit.
 They do not audit unrelated rows. If the tag, endpoint or key of a row
 was altered, or its entry in the sort index, its own stream lacks it without an
-error. A cursor of the stream that it moved to refuses it. Fix this before a
-command reads streams.
+error. A cursor of the stream that it moved to never shows it, and fails if the row
+itself was altered. Fix this before a command reads streams.
 
 A cursor reads 32 rows at a time. It verifies the whole file of each symbol it
 names and keeps the public IDs of these files until it is dropped.

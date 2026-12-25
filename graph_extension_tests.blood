@@ -669,12 +669,13 @@ test "extension cursors refuse malformed and disordered rows with a matching has
         let id = id_of(mut db, 2)?
         let rows = db.query("SELECT file_id, peer_sym, row_hash, site_ord FROM graph_streams")?
         let cursor = open_stream(mut db, "outgoing", id)?
-        assert stream_entry(mut db, mut cursor, rows, 0)?.start == 9
-        assert (try stream_entry(mut db, mut cursor, rows, 0)) is .Err(.Corrupt)
+        let last: Vec<u8> = []
+        assert stream_entry(mut db, mut cursor, rows, 0, mut last)?.start == 9
+        assert (try stream_entry(mut db, mut cursor, rows, 0, mut last)) is .Err(.Corrupt)
     }
 }
 
-test "extension cursors show no row of a refused page" {
+test "extension cursors read a failed page again from its start" {
     provide { std.sys.Host } {
         let db = stream_db([call_row("outgoing", 2, 9), call_row("outgoing", 2, 109)])?
         defer bsqlite.Database.close(move db)
@@ -682,6 +683,10 @@ test "extension cursors show no row of a refused page" {
         assert db.exec_params("UPDATE graph_streams SET row_hash = row_hash + 1 WHERE stream_id = 2", [])? == 1
         let cursor = open_stream(mut db, "outgoing", id)?
         for _ in 0..2 { assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt) }
+        // The error is gone, as after a read that failed once. No row is skipped.
+        assert db.exec_params("UPDATE graph_streams SET row_hash = row_hash - 1 WHERE stream_id = 2", [])? == 1
+        for start in [9u32, 109u32] { assert (advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt).start == start }
+        assert advance_stream(mut db, mut cursor)? is .None
     }
 }
 

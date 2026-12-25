@@ -56,8 +56,8 @@ so the order equals that of the separate fields.
 | `graph_preparation` | index | Counters of the [limits](GRAPH_EXTENSIONS.md#limits) |
 | `graph_file_prep` | file | The share of a file in these counters |
 
-The next free numbers, `graph_decisions`, `graph_deps`, `graph_file_prep` and
-`graph_files.uncertain` have no reader yet. The last one says why names of a file
+The next free numbers, `graph_decisions`, `graph_edges`, `graph_deps`,
+`graph_file_prep` and `graph_files.uncertain` have no reader yet. The last one says why names of a file
 stay unresolved. They let a later version change the graph of one file without
 another format.
 
@@ -70,6 +70,9 @@ callers tables also keeps their indexes. The writer loads with
 foreign keys off, as a parent can follow its children, and then looks for rows
 of every table that refer to a missing one. The tests also run
 `foreign_key_check` and `integrity_check`.
+
+If a quarter of the pages is free afterwards, as when tables of an older format
+or many files are gone, the writer packs the file before it publishes it.
 
 ## Checks
 
@@ -85,8 +88,9 @@ of every table that refer to a missing one. The tests also run
   behind their numbers. A row that points to another symbol fails. A row is
   missing from its own stream without an error if its tag, endpoint or key was
   altered, or if its entry in the sort index was. The older format noticed that.
-  Another stream does not show the row either: it stops with an error. No command
-  reads streams yet.
+  Another stream never shows the row. It stops with an error if the row itself
+  was altered, and usually not if only its entry was. No command reads streams
+  yet.
 - **Lost rows** show in counts: per file for declarations and uses, in
   `graph_preparation` for streams. A cursor counts the streams in the table and
   through the sort index. That needs `INDEXED BY`, as the engine otherwise reads
@@ -116,8 +120,10 @@ of every table that refer to a missing one. The tests also run
   `callers` and MCP wrong or shorter without an error, until `index --full` runs:
   - A lost or altered row of `vena_calls` or `vena_defs`, which have no seals.
     Older formats had the same gap. An edit of the file repairs it too.
+  - A lost entry of the indexes `vena_calls_name` or `vena_defs_name`, also as
+    before. After an edit of the file a refresh stops and asks for `--full`.
   - An altered `vena_files.pkg`, also as before. An edit of the file repairs it
-    too. With `--db` a refresh can stop with "mixed Go packages".
+    too. A refresh with a list of files can stop with "mixed Go packages".
   - Two files that exchanged their `file_id` and so their uses. Older formats
     stored the path in each row.
 - **Not noticed in the graph tables.** A lost or altered row of `graph_decisions`,

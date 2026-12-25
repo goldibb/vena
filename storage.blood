@@ -338,6 +338,8 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         if !unchanged_inputs(root, automatic, inputs, state) { fail .Busy }
     }
     let _ = db.exec("COMMIT")?
+    // Tables of an older format or of many removed files leave free pages, which every later refresh would copy.
+    if changed && number(mut db, "PRAGMA freelist_count")? > number(mut db, "PRAGMA page_count")? / 4 { let _ = db.exec("VACUUM")? }
     data.reused = reused.len()
     data.parsed = parsed
     data.removed = removed
