@@ -1,0 +1,132 @@
+namespace vena
+
+// The code of a text is its place in the table. Codes are part of the index
+// format: append a text, never move one. Stream rows sort by tag, role and
+// relation, so these three tables are also in byte order.
+priv const ROLES: [str; 3] = ["call", "import", "jsx"]
+priv const RELATIONS: [str; 4] = ["call", "import", "jsx", "module"]
+priv const VISIBILITIES: [str; 3] = ["local", "export", "go"]
+priv const EXPOSURES: [str; 4] = ["local", "export", "default", "unknown"]
+priv const GAPS: [str; 4] = ["", "parameter", "scope", "prototype"]
+priv const OUTCOMES: [str; 5] = ["bound", "missing", "ambiguous", "excluded", "unsupported"]
+priv const REASONS: [str; 11] = ["", "module", "export", "declaration", "type", "specifier", "scope", "parameter", "build", "prototype", "duplicate-import"]
+priv const TAGS: [str; 6] = ["alternative", "incoming", "outgoing", "probe", "reference-in", "reference-out"]
+
+priv fn code_of(names: [str], text: str) -> Option<i64> {
+    for i in 0..names.len() {
+        if names[i] == text { return .Some(i.to_i64()) }
+    }
+    .None
+}
+
+priv fn name_of(names: [str], code: i64) -> Option<str> {
+    if code < 0 || code >= names.len().to_i64() { return .None }
+    .Some(names[code.to_u64()].clone())
+}
+
+// One BLOB sort key for a symbol row: kind byte, name, NUL, path, NUL,
+// start as four bytes big endian. Binary order matches (kind, name, path, start).
+priv fn search_key(function: bool, name: str, path: str, start: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(if function { 1 } else { 0 })
+    out.push_str(name)
+    out.push_byte(0)
+    out.push_str(path)
+    out.push_byte(0)
+    out.push_u32_be(start)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// Bounds for keys of functions called exactly `name`: [01 name 00, 01 name 01).
+priv fn name_range(name: str) -> (Vec<u8>, Vec<u8>) {
+    let lo = std.bytes.Bytes.new()
+    lo.push_byte(1)
+    lo.push_str(name)
+    lo.push_byte(0)
+    let hi = std.bytes.Bytes.new()
+    hi.push_byte(1)
+    hi.push_str(name)
+    hi.push_byte(1)
+    (std.bytes.Bytes.into_vec(move lo), std.bytes.Bytes.into_vec(move hi))
+}
+
+// Bounds for all function keys whose name starts with `prefix`. The upper
+// bound is 01 prefix_end(prefix); when that is empty (maximal scalars only)
+// the single byte 2 still bounds every function key (they all start with 01).
+priv fn prefix_range(prefix: str) -> (Vec<u8>, Vec<u8>) {
+    let lo = std.bytes.Bytes.new()
+    lo.push_byte(1)
+    lo.push_str(prefix)
+    let end = prefix_end(prefix)
+    let hi = std.bytes.Bytes.new()
+    if end.is_empty() {
+        hi.push_byte(2)
+    } else {
+        hi.push_byte(1)
+        hi.push_str(end)
+    }
+    (std.bytes.Bytes.into_vec(move lo), std.bytes.Bytes.into_vec(move hi))
+}
+
+// One BLOB sort key for a site row: path, NUL, start and stop as four bytes
+// big endian each, one byte role, one byte relation. Binary order matches
+// (path, start, stop, role, relation).
+priv fn site_order(path: str, start: u32, stop: u32, role: i64, relation: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str(path)
+    out.push_byte(0)
+    out.push_u32_be(start)
+    out.push_u32_be(stop)
+    out.push_byte(role.to_u8())
+    out.push_byte(relation.to_u8())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv struct SiteOrder {
+    path: str, start: u32, stop: u32, role: str, relation: str,
+}
+
+// Parse a site_order key back into its fields. Returns none unless the
+// length is at least 12, the separator before the last ten bytes is NUL,
+// the path is non-empty valid UTF-8 without NUL, start < stop and both
+// codes are known.
+priv fn read_site_order(raw: [u8]) -> Option<SiteOrder> {
+    if raw.len() < 12 { return .None }
+    let n = raw.len()
+    // The byte before the last ten (start, stop, role, relation) is the NUL separator.
+    if raw[n - 11] != 0 { return .None }
+    let path_bytes = raw[0..n - 11]
+    for b in path_bytes {
+        if b == 0 { return .None }
+    }
+    let path = std.text.from_utf8_slice(path_bytes) ?? return .None
+    let start = std.bytes.load_u32_be(raw, n - 10)
+    let stop = std.bytes.load_u32_be(raw, n - 6)
+    if start >= stop { return .None }
+    let role_code = raw[n - 2].to_i64()
+    let relation_code = raw[n - 1].to_i64()
+    let role = name_of(ROLES, role_code) ?? return .None
+    let relation = name_of(RELATIONS, relation_code) ?? return .None
+    .Some(SiteOrder { path: move path, start: start, stop: stop, role: move role, relation: move relation })
+}
+
+// The first 8 bytes of SHA-256 of the text, big endian, as a signed number.
+priv fn hash64(text: str) -> i64 {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    std.bytes.load_i64_be(digest, 0)
+}
+
+// Pack two u32 offsets into one signed integer: start * 2^32 + stop.
+// A start of 2^31 or more would not fit a signed number.
+priv fn pack_span(start: u32, stop: u32) -> Option<i64> {
+    if start >= 2147483648 { return .None }
+    .Some(start.to_i64() * 4294967296 + stop.to_i64())
+}
+
+// Unpack a packed span; a negative number yields none.
+priv fn read_span(packed: i64) -> Option<(u32, u32)> {
+    if packed < 0 { return .None }
+    let start = packed / 4294967296
+    let stop = packed % 4294967296
+    .Some((start.to_u32(), stop.to_u32()))
+}

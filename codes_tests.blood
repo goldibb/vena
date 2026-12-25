@@ -1,0 +1,227 @@
+namespace vena
+
+// SQLite compares BLOBs byte by byte as unsigned values; a shorter prefix
+// comes first. This helper mirrors that order for test assertions.
+priv fn bytes_before(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] < b[i] { return true }
+        if a[i] > b[i] { return false }
+    }
+    a.len() < b.len()
+}
+
+priv fn bytes_between(key: [u8], lo: [u8], hi: [u8]) -> bool {
+    !bytes_before(key, lo) && bytes_before(key, hi)
+}
+
+priv fn tuple_before(a_path: str, a_start: u32, a_stop: u32, a_role: i64, a_relation: i64,
+                     b_path: str, b_start: u32, b_stop: u32, b_role: i64, b_relation: i64) -> bool {
+    if a_path != b_path { return a_path < b_path }
+    if a_start != b_start { return a_start < b_start }
+    if a_stop != b_stop { return a_stop < b_stop }
+    if a_role != b_role { return a_role < b_role }
+    a_relation < b_relation
+}
+
+priv fn spaced(names: [str]) -> str {
+    let all: Vec<str> = []
+    for name in names { all.push(name.clone()) }
+    std.text.join(all, " ")
+}
+
+// The numbers are stored in every index, so this is the format itself.
+test "codes: every table keeps its order" {
+    assert spaced(ROLES) == "call import jsx"
+    assert spaced(RELATIONS) == "call import jsx module"
+    assert spaced(VISIBILITIES) == "local export go"
+    assert spaced(EXPOSURES) == "local export default unknown"
+    assert spaced(GAPS) == " parameter scope prototype"
+    assert spaced(OUTCOMES) == "bound missing ambiguous excluded unsupported"
+    assert spaced(REASONS) == " module export declaration type specifier scope parameter build prototype duplicate-import"
+    assert spaced(TAGS) == "alternative incoming outgoing probe reference-in reference-out"
+}
+
+test "codes: code_of and name_of reject unknown text and bad codes" {
+    assert code_of(ROLES, "call") == .Some(0)
+    assert code_of(ROLES, "import") == .Some(1)
+    assert code_of(ROLES, "jsx") == .Some(2)
+    assert code_of(ROLES, "unknown") == .None
+    assert code_of(ROLES, "") == .None
+    assert name_of(ROLES, 0) == .Some("call")
+    assert name_of(ROLES, 2) == .Some("jsx")
+    assert name_of(ROLES, 3) == .None
+    assert name_of(ROLES, -1) == .None
+    assert name_of(GAPS, 0) == .Some("")
+    assert code_of(GAPS, "") == .Some(0)
+    assert name_of(REASONS, 10) == .Some("duplicate-import")
+}
+
+test "codes: search_key orders names, starts, paths and modules" {
+    // save before saveAs and before saveAt
+    assert bytes_before(search_key(true, "save", "a.ts", 9).view_of(),
+                        search_key(true, "saveAs", "a.ts", 9).view_of())
+    assert bytes_before(search_key(true, "save", "a.ts", 9).view_of(),
+                        search_key(true, "saveAt", "a.ts", 9).view_of())
+    // start 9 before 109 and 255 before 256
+    assert bytes_before(search_key(true, "f", "a.ts", 9).view_of(),
+                        search_key(true, "f", "a.ts", 109).view_of())
+    assert bytes_before(search_key(true, "f", "a.ts", 255).view_of(),
+                        search_key(true, "f", "a.ts", 256).view_of())
+    // a.ts before b.ts for one name
+    assert bytes_before(search_key(true, "f", "a.ts", 9).view_of(),
+                        search_key(true, "f", "b.ts", 9).view_of())
+    // name decides before path: a in z.ts before b in a.ts
+    assert bytes_before(search_key(true, "a", "z.ts", 9).view_of(),
+                        search_key(true, "b", "a.ts", 9).view_of())
+    // a path that is the beginning of another one
+    assert bytes_before(search_key(true, "f", "a.ts", 9).view_of(),
+                        search_key(true, "f", "a.tsx", 9).view_of())
+    // non-ASCII names: café before cafê (UTF-8 byte order)
+    assert bytes_before(search_key(true, "café", "a.ts", 9).view_of(),
+                        search_key(true, "cafê", "a.ts", 9).view_of())
+    // module key (first byte 0) sorts before every function key (first byte 1)
+    assert bytes_before(search_key(false, "", "a.ts", 0).view_of(),
+                        search_key(true, "a", "a.ts", 0).view_of())
+}
+
+test "codes: name_range bounds exact-name function keys" {
+    let (lo, hi) = name_range("save")
+    // just inside at both ends
+    assert bytes_between(search_key(true, "save", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    assert bytes_between(search_key(true, "save", "z.ts", 4294967295).view_of(), lo.view_of(), hi.view_of())
+    // just outside at both ends
+    assert !bytes_between(search_key(true, "sav", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    assert !bytes_between(search_key(true, "saveAs", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    // module key is outside every range
+    assert !bytes_between(search_key(false, "save", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+}
+
+test "codes: prefix_range bounds all functions with a given prefix" {
+    let (lo, hi) = prefix_range("save")
+    // inside: save, saveAs, saveAt
+    assert bytes_between(search_key(true, "save", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    assert bytes_between(search_key(true, "saveAs", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    assert bytes_between(search_key(true, "saveAt", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    // outside: sav (shorter), saw (after the prefix end)
+    assert !bytes_between(search_key(true, "sav", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    assert !bytes_between(search_key(true, "saw", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    // module key outside
+    assert !bytes_between(search_key(false, "save", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+}
+
+test "codes: prefix_range with the maximal scalar U+10FFFF always has an upper bound" {
+    let max = ""
+    max.push_scalar(1114111)
+    let (lo, hi) = prefix_range(max)
+    // hi is the single byte 2 when prefix_end is empty
+    assert hi.len() == 1 && hi[0] == 2
+    // the maximal name itself is inside
+    assert bytes_between(search_key(true, max, "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    // a smaller name is outside (below the lower bound)
+    assert !bytes_between(search_key(true, "a", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+}
+
+test "codes: site_order round trip with extreme starts" {
+    let raw = site_order("a.ts", 0, 1, 0, 0)
+    let back = read_site_order(raw.view_of())
+    assert back is .Some(v) && v.path == "a.ts" && v.start == 0 && v.stop == 1 && v.role == "call" && v.relation == "call"
+    let raw2 = site_order("b.tsx", 4294967294, 4294967295, 2, 3)
+    let back2 = read_site_order(raw2.view_of())
+    assert back2 is .Some(v) && v.path == "b.tsx" && v.start == 4294967294 && v.stop == 4294967295 && v.role == "jsx" && v.relation == "module"
+}
+
+test "codes: site_order keys sort like (path, start, stop, role, relation) tuples" {
+    let rows: [(str, u32, u32, i64, i64); 24] = [
+        ("a.ts", 9, 10, 0, 0), ("a.ts", 9, 10, 0, 1), ("a.ts", 9, 10, 1, 0),
+        ("a.ts", 9, 11, 0, 0), ("a.ts", 109, 110, 0, 0), ("a.ts", 255, 256, 0, 0),
+        ("a.ts", 256, 257, 0, 0), ("a.tsx", 9, 10, 0, 0), ("b.ts", 9, 10, 0, 0),
+        ("b.ts", 9, 10, 2, 3), ("b.ts", 100, 200, 1, 2), ("c.go", 0, 1, 0, 0),
+        ("c.go", 4294967294, 4294967295, 2, 3), ("sub/a.ts", 5, 6, 0, 0),
+        ("sub/b.ts", 7, 8, 1, 1), ("z.ts", 1, 2, 0, 0), ("z.ts", 1, 2, 0, 1),
+        ("z.ts", 1, 3, 0, 0), ("z.ts", 2, 3, 0, 0), ("z.ts", 255, 256, 0, 0),
+        ("z.ts", 256, 257, 0, 0), ("z.ts", 109, 110, 0, 0), ("z.ts", 9, 10, 0, 0),
+        ("z.ts", 9, 10, 1, 0),
+    ]
+    // Sort indices by the tuple order.
+    let indices: Vec<u64> = []
+    for i in 0..rows.len() { indices.push(i) }
+    indices.sort_by { (a, b) -> std.Ordering =>
+        let ra = rows[a]
+        let rb = rows[b]
+        if tuple_before(ra.0, ra.1, ra.2, ra.3, ra.4, rb.0, rb.1, rb.2, rb.3, rb.4) { .Less }
+        else if tuple_before(rb.0, rb.1, rb.2, rb.3, rb.4, ra.0, ra.1, ra.2, ra.3, ra.4) { .Greater }
+        else { .Equal }
+    }
+    // All rows differ, so their keys must grow at every step.
+    for i in 1..indices.len() {
+        let prev = rows[indices[i - 1]]
+        let curr = rows[indices[i]]
+        let k1 = site_order(prev.0, prev.1, prev.2, prev.3, prev.4)
+        let k2 = site_order(curr.0, curr.1, curr.2, curr.3, curr.4)
+        assert bytes_before(k1.view_of(), k2.view_of())
+    }
+}
+
+test "codes: read_site_order rejects one input per condition" {
+    // length < 12
+    assert read_site_order([0x61u8]).is_none()
+    // byte before the last ten is not 0x00
+    let bad_sep = site_order("a.ts", 1, 2, 0, 0)
+    let bad = bad_sep.view_of()
+    // path is "a.ts" (4 bytes) + 0x00 at index 4; corrupt the separator
+    let corrupted: Vec<u8> = []
+    for b in bad { corrupted.push(if b == 0 { 1 } else { b }) }
+    assert read_site_order(corrupted.view_of()).is_none()
+    // path is not valid UTF-8 (no character holds the byte 0xFF)
+    let bad_utf8: Vec<u8> = [0xFF]
+    bad_utf8.push(0)
+    bad_utf8.push(0); bad_utf8.push(0); bad_utf8.push(0); bad_utf8.push(1)
+    bad_utf8.push(0); bad_utf8.push(0); bad_utf8.push(0); bad_utf8.push(2)
+    bad_utf8.push(0); bad_utf8.push(0)
+    assert read_site_order(bad_utf8.view_of()).is_none()
+    // path is empty (just the separator and the ten fixed bytes)
+    let empty_path: Vec<u8> = [0]
+    empty_path.push(0); empty_path.push(0); empty_path.push(0); empty_path.push(1)
+    empty_path.push(0); empty_path.push(0); empty_path.push(0); empty_path.push(2)
+    empty_path.push(0); empty_path.push(0)
+    assert read_site_order(empty_path.view_of()).is_none()
+    // path holds a 0x00 byte
+    let nul_path: Vec<u8> = [0x61, 0, 0x62]
+    nul_path.push(0)
+    nul_path.push(0); nul_path.push(0); nul_path.push(0); nul_path.push(1)
+    nul_path.push(0); nul_path.push(0); nul_path.push(0); nul_path.push(2)
+    nul_path.push(0); nul_path.push(0)
+    assert read_site_order(nul_path.view_of()).is_none()
+    // start >= stop
+    let bad_span = site_order("a.ts", 5, 5, 0, 0)
+    assert read_site_order(bad_span.view_of()).is_none()
+    // role code unknown
+    let bad_role = site_order("a.ts", 1, 2, 99, 0)
+    assert read_site_order(bad_role.view_of()).is_none()
+    // relation code unknown
+    let bad_relation = site_order("a.ts", 1, 2, 0, 99)
+    assert read_site_order(bad_relation.view_of()).is_none()
+}
+
+test "codes: hash64 matches Python-computed SHA-256 truncated to signed big-endian i64" {
+    // Computed with Python: struct.unpack('>q', hashlib.sha256(b'hello').digest()[:8])[0]
+    assert hash64("hello") == 3238736544897475342
+    // Computed with Python: struct.unpack('>q', hashlib.sha256(b'test').digest()[:8])[0]
+    assert hash64("test") == -6951639720043709083
+}
+
+test "codes: pack_span and read_span round trip and reject overflow" {
+    assert pack_span(0, 0) == .Some(0)
+    assert pack_span(1, 0) == .Some(4294967296)
+    assert pack_span(0, 4294967295) == .Some(4294967295)
+    assert pack_span(2147483647, 4294967295) == .Some(9223372036854775807)
+    // start of 2^31 or more does not fit a signed number
+    assert pack_span(2147483648, 0) == .None
+    assert pack_span(4294967295, 4294967295) == .None
+    assert read_span(0) == .Some((0, 0))
+    assert read_span(4294967296) == .Some((1, 0))
+    assert read_span(4294967295) == .Some((0, 4294967295))
+    assert read_span(9223372036854775807) == .Some((2147483647, 4294967295))
+    assert read_span(-1) == .None
+}
