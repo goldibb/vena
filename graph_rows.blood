@@ -1,0 +1,183 @@
+namespace vena
+
+// Flags of graph_symbols: bit 0 function, bits 2-3 visibility, bits 4-5
+// exposure, bit 6 the public ID ends in the start. Flags of graph_sites:
+// bits 0-1 role, bit 2 callback, bit 3 type only. In both, the bits from 8 on
+// hold how many further equal copies the file has, so that a later refresh
+// charges them again.
+priv const COPIES: i64 = 256
+
+/// One row of graph_files.
+priv struct StoredFile {
+    id: i64, path: str, digest: str, extractor: str, pkg: str, conditional: bool,
+    declarations: u64, sites: u64, decl_seal: str, site_seal: str,
+}
+
+priv fn offset(rows: bsqlite.RowSet, i: u64, col: u64) -> u32 fails { bsqlite.Error } {
+    let n = integer(rows, i, col)?
+    if n < 0 || n > 4294967295 { fail .Corrupt }
+    n.to_u32()
+}
+
+priv fn yes_no(rows: bsqlite.RowSet, i: u64, col: u64) -> bool fails { bsqlite.Error } {
+    let n = integer(rows, i, col)?
+    if n != 0 && n != 1 { fail .Corrupt }
+    n == 1
+}
+
+priv fn stored_files(mut db: bsqlite.Database) -> Vec<StoredFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT file_id, path, digest, extractor, pkg, conditional, decl_count, site_count, decl_seal, site_seal FROM graph_files ORDER BY file_id")?
+    let files: Vec<StoredFile> = []
+    for i in 0..rows.len() {
+        files.push(StoredFile { id: integer(rows, i, 0)?, path: text_cell(rows, i, 1)?, digest: text_cell(rows, i, 2)?,
+            extractor: text_cell(rows, i, 3)?, pkg: text_cell(rows, i, 4)?, conditional: yes_no(rows, i, 5)?,
+            declarations: offset(rows, i, 6)?.to_u64(), sites: offset(rows, i, 7)?.to_u64(),
+            decl_seal: text_cell(rows, i, 8)?, site_seal: text_cell(rows, i, 9)? })
+    }
+    move files
+}
+
+/// Digest of the facts of one file in stored order. Add each fact once, with
+/// the number of its copies.
+priv struct Seal { text: std.bytes.Bytes }
+
+priv fn seal(path: str, about: str) -> Seal {
+    let text = std.bytes.Bytes.new()
+    text.push_str("${extraction_version(path)}:${path.len()}:$path${about.len()}:$about")
+    Seal { text: move text }
+}
+
+priv fn declaration_seal(path: str, pkg: str, conditional: bool) -> Seal { seal(path, "declarations:$conditional:$pkg") }
+
+priv fn site_seal(path: str) -> Seal { seal(path, "sites") }
+
+priv fn seal_fact(mut seal: Seal, encoded: str, copies: u64) { seal.text.push_str("$copies$encoded") }
+
+/// Repeat each fact as often as the file has it. Only a compared seal bounds
+/// these numbers.
+priv fn with_copies<T: std.Clone>(move facts: Vec<T>, copies: Vec<u64>) -> Vec<T> {
+    if (copies.all() { n => n == 1 }) { return move facts }
+    let all: Vec<T> = []
+    for i in 0..facts.len() { for _ in 0..copies[i] { all.push(facts[i].clone()) } }
+    move all
+}
+
+priv fn sealed(seal: Seal) -> str { std.enc.hex_32(std.crypto.sha256(seal.text.view_of())) }
+
+priv fn symbol_row(sym: i64, file: i64, path: str, decl: Declaration, copies: u64, duplicate: bool, id_hash: i64) -> Vec<bsqlite.OwnedVal> fails { bsqlite.Error } {
+    let visibility = code_of(VISIBILITIES, decl.visibility) ?? fail .Corrupt
+    let exposure = code_of(EXPOSURES, decl.exposure) ?? fail .Corrupt
+    let flags = 1 + visibility * 4 + exposure * 16 + (if duplicate { 64 } else { 0 }) + (copies.to_i64() - 1) * COPIES
+    [.Int(sym), .Int(file), .Int(flags), .Int(decl.start.to_i64()), .Int(decl.stop.to_i64()), .Int(decl.line.to_i64()),
+        .Int(decl.extent.to_i64()), .Int(decl.end.to_i64()), .Int(decl.body.to_i64()), .Int(decl.body_end.to_i64()),
+        .Int(decl.signature_end.to_i64()), .Int(decl.implementation.to_i64()), .Int(id_hash), sql_text(decl.name),
+        .Blob(search_key(true, decl.name, path, decl.start))]
+}
+
+/// The module itself owns the uses outside of functions.
+priv fn module_row(sym: i64, file: i64, path: str, id_hash: i64) -> Vec<bsqlite.OwnedVal> {
+    let row: Vec<bsqlite.OwnedVal> = [.Int(sym), .Int(file)]
+    for _ in 0..10 { row.push(.Int(0)) }
+    row.push(.Int(id_hash))
+    row.push(sql_text(""))
+    row.push(.Blob(search_key(false, "", path, 0)))
+    move row
+}
+
+priv fn site_row(id: i64, file: i64, owner: i64, site: UseSite, copies: u64) -> Vec<bsqlite.OwnedVal> fails { bsqlite.Error } {
+    let role = code_of(ROLES, site.role) ?? fail .Corrupt
+    let gap = code_of(GAPS, site.gap) ?? fail .Corrupt
+    let flags = role + (if site.callback { 4 } else { 0 }) + (if site.type_only { 8 } else { 0 }) + (copies.to_i64() - 1) * COPIES
+    [.Int(id), .Int(file), .Int(owner), .Int(flags), .Int(site.start.to_i64()), .Int(site.stop.to_i64()), .Int(site.line.to_i64()),
+        .Int(site.line_start.to_i64()), .Int(site.line_end.to_i64()), .Int(gap),
+        .Int(pack_span(site.spec_start, site.spec_end) ?? fail .Corrupt), .Int(pack_span(site.imported_start, site.imported_end) ?? fail .Corrupt),
+        sql_text(site.spelling), sql_text(site.spec), sql_text(site.imported)]
+}
+
+/// The symbols of one file. Facts hold each declaration once.
+priv struct StoredSymbols {
+    facts: FileFacts, copies: Vec<u64> = [], module: i64,
+    // Place in facts.declarations by row number.
+    places: Map<i64, u64> = Map.new(),
+}
+
+/// Whether the columns that follow from the facts of a symbol are right.
+priv fn derived(rows: bsqlite.RowSet, i: u64, id: str, key: Vec<u8>, duplicate: bool) -> bool fails { bsqlite.Error } {
+    let stored = rows.cell(i, 13) ?? fail .Corrupt
+    let bytes = stored.as_blob() ?? fail .Corrupt
+    integer(rows, i, 12)? == hash64(id) && bytes == key.view_of() && (integer(rows, i, 1)? / 64 % 2 == 1) == duplicate
+}
+
+/// Read and verify all symbols of a file. The seal covers the facts. The sort
+/// key, the hash and the duplicate flag follow from them and are compared.
+priv fn stored_symbols(mut db: bsqlite.Database, file: StoredFile) -> StoredSymbols needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT sym_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, name, id_hash, search_ord FROM graph_symbols WHERE file_id = ? ORDER BY sym_id", [.Int(file.id)])?
+    if rows.len() != file.declarations + 1 || integer(rows, 0, 1)? != 0 { fail .Corrupt }
+    let found = StoredSymbols { facts: FileFacts { pkg: file.pkg.clone(), conditional: file.conditional }, module: integer(rows, 0, 0)? }
+    let check = declaration_seal(file.path, file.pkg, file.conditional)
+    for i in 1..rows.len() {
+        let flags = integer(rows, i, 1)?
+        if flags < 0 || flags % 4 != 1 || flags / 128 % 2 != 0 { fail .Corrupt }
+        let decl = Declaration {
+            name: text_cell(rows, i, 11)?, visibility: name_of(VISIBILITIES, flags / 4 % 4) ?? fail .Corrupt,
+            start: offset(rows, i, 2)?, stop: offset(rows, i, 3)?, line: offset(rows, i, 4)?,
+            extent: offset(rows, i, 5)?, end: offset(rows, i, 6)?, body: offset(rows, i, 7)?, body_end: offset(rows, i, 8)?,
+            signature_end: offset(rows, i, 9)?, implementation: offset(rows, i, 10)?,
+            exposure: name_of(EXPOSURES, flags / 16 % 4) ?? fail .Corrupt,
+        }
+        let copies = (flags / COPIES + 1).to_u64()
+        seal_fact(mut check, std.json.encode(decl), copies)
+        found.copies.push(copies)
+        found.places.insert(integer(rows, i, 0)?, found.facts.declarations.len())
+        found.facts.declarations.push(move decl)
+    }
+    if sealed(check) != file.decl_seal { fail .Corrupt }
+    let duplicate = duplicate_names(found.facts)
+    let module = symbol_key(file.path, found.facts, "")
+    if !derived(rows, 0, module, search_key(false, "", file.path, 0), false)? { fail .Corrupt }
+    for i in 1..rows.len() {
+        let decl = found.facts.declarations[i - 1]
+        let id = declaration_key(file.path, found.facts, duplicate, decl)
+        if !derived(rows, i, id, search_key(true, decl.name, file.path, decl.start), duplicate.contains(decl.name))? { fail .Corrupt }
+    }
+    move found
+}
+
+/// Read and verify the facts of a file as the extractor returned them.
+priv fn stored_facts(mut db: bsqlite.Database, file: StoredFile) -> FileFacts needs { std.sys.Fs } fails { bsqlite.Error } {
+    let symbols = stored_symbols(mut db, file)?
+    let facts = move symbols.facts
+    let rows = db.query_params("SELECT owner_sym, role_flags, start_byte, end_byte, line_no, line_start, line_end, gap, spec_span, imported_span, spelling, spec, imported FROM graph_sites WHERE file_id = ? ORDER BY site_id", [.Int(file.id)])?
+    if rows.len() != file.sites { fail .Corrupt }
+    let check = site_seal(file.path)
+    let counts: Vec<u64> = []
+    for i in 0..rows.len() {
+        let owner = integer(rows, i, 0)?
+        let flags = integer(rows, i, 1)?
+        if flags < 0 || flags / 16 % 16 != 0 { fail .Corrupt }
+        let spec = read_span(integer(rows, i, 8)?) ?? fail .Corrupt
+        let imported = read_span(integer(rows, i, 9)?) ?? fail .Corrupt
+        let site = UseSite {
+            spelling: text_cell(rows, i, 10)?, role: name_of(ROLES, flags % 4) ?? fail .Corrupt,
+            start: offset(rows, i, 2)?, stop: offset(rows, i, 3)?, line: offset(rows, i, 4)?,
+            gap: name_of(GAPS, integer(rows, i, 7)?) ?? fail .Corrupt, callback: flags / 4 % 2 == 1, type_only: flags / 8 % 2 == 1,
+            line_start: offset(rows, i, 5)?, line_end: offset(rows, i, 6)?, spec: text_cell(rows, i, 11)?, imported: text_cell(rows, i, 12)?,
+            spec_start: spec.0, spec_end: spec.1, imported_start: imported.0, imported_end: imported.1,
+        }
+        if owner != symbols.module {
+            let decl = facts.declarations[symbols.places.lookup(owner) ?? fail .Corrupt]
+            site.owner = decl.name.clone()
+            site.owner_start = decl.start
+        }
+        let copies = (flags / COPIES + 1).to_u64()
+        seal_fact(mut check, std.json.encode(site), copies)
+        counts.push(copies)
+        facts.sites.push(move site)
+    }
+    if sealed(check) != file.site_seal { fail .Corrupt }
+    let declarations = std.mem.take(mut facts.declarations)
+    let sites = std.mem.take(mut facts.sites)
+    facts.declarations = with_copies(move declarations, symbols.copies)
+    facts.sites = with_copies(move sites, counts)
+    move facts
+}

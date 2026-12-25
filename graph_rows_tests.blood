@@ -1,0 +1,92 @@
+namespace vena
+
+priv const SAMPLE_WEB: str = "import { b as c } from \"./b\"\nimport type { T } from \"./b\"\nfunction one(n: number): void\nfunction one(n: any) { c(n); two(() => c(1)) }\nexport function two(f: any) { f(); return 1 }\nexport default function three() { const two = 1; two() }\none(1)\n"
+
+/// The facts of three files. Two uses and one declaration of a.ts have copies.
+priv fn sample_state() -> GraphState needs { WebParser, GoParser } fails { bsqlite.Error } {
+    let state = GraphState { instance: std.text.repeat("ab", 32) }
+    for (path, src) in [("b.ts", "export function b() {}"), ("a.ts", SAMPLE_WEB), ("a_linux.go", "package p\nfunc F() { G(); F() }\nfunc G() {}")] {
+        let graph = empty_graph()
+        graph.scoped = true
+        if !collect(mut graph, PathInput { key: path.clone(), display: path.clone() }, src) { fail .Corrupt }
+        if path == "a.ts" {
+            let decls = graph.facts.declarations.clone()
+            graph.facts.declarations.insert(1, decls[0].clone()) ?? fail .Corrupt
+            let site = graph.facts.sites[2].clone()
+            graph.facts.sites.insert(2, site.clone()) ?? fail .Corrupt
+            graph.facts.sites.insert(2, move site) ?? fail .Corrupt
+        }
+        state.digests.insert(path.clone(), std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src))))
+        state.files.insert(path.clone(), move graph.facts)
+    }
+    move state
+}
+
+priv fn stored_file(mut db: bsqlite.Database, path: str) -> StoredFile needs { std.sys.Fs } fails { bsqlite.Error } {
+    for file in stored_files(mut db)? { if file.path == path { return file.clone() } }
+    fail .Corrupt
+}
+
+test "graph rows return every fact and copy as extracted" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let state = sample_state()?
+        publish_graph(mut db, "/root", state, "manifest")?
+        let files = stored_files(mut db)?
+        assert files.len() == 3 && files[0].path == "a.ts" && files[1].path == "a_linux.go" && files[2].path == "b.ts"
+        let kinds: Set<str> = Set.new()
+        for file in files {
+            let facts = stored_facts(mut db, file)?
+            assert std.json.encode(facts) == std.json.encode(state.files.get_view(file.path) ?? fail bsqlite.Error.Corrupt)
+            for site in facts.sites { kinds.insert("${site.role}:${site.gap}:${site.callback}:${site.type_only}:${site.owner.is_empty()}") }
+            for decl in facts.declarations { kinds.insert("${decl.visibility}:${decl.exposure}") }
+        }
+        // The sample is no proof without these kinds.
+        let missing: Vec<str> = []
+        for kind in ["import::false:false:true", "import::false:true:true", "call::true:false:false", "call:parameter:false:false:false", "call:scope:false:false:false",
+            "call:scope:false:false:true", "local:local", "export:export", "local:default", "go:export"] { if !kinds.contains(kind) { missing.push(kind.clone()) } }
+        assert std.text.join(missing, " ") == ""
+        assert files[1].conditional && files[1].pkg == "p"
+        assert files[0].declarations == 4 && files[0].sites + 2 == (state.files.get_view("a.ts") ?? fail bsqlite.Error.Corrupt).sites.len()
+        assert complete_graph(mut db)?
+        assert db.query("PRAGMA foreign_key_check")?.is_empty()
+    }
+}
+
+test "graph rows refuse any altered fact" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        let state = sample_state()?
+        let changes: Vec<str> = []
+        for column in ["flags", "start_byte", "end_byte", "line_no", "extent_start", "extent_end", "body_start", "body_end", "sig_end", "impl_start", "id_hash"] {
+            changes.push("UPDATE graph_symbols SET $column = $column + 1 WHERE sym_id = 2")
+        }
+        for flag in [2i64, 4, 16, 64, 128, 256] { changes.push("UPDATE graph_symbols SET flags = flags + $flag WHERE sym_id = 4") }
+        for column in ["owner_sym", "role_flags", "start_byte", "end_byte", "line_no", "line_start", "line_end", "gap", "spec_span", "imported_span"] {
+            changes.push("UPDATE graph_sites SET $column = $column + 1 WHERE site_id = 1")
+        }
+        for flag in [4i64, 8, 16, 128, 256] { changes.push("UPDATE graph_sites SET role_flags = role_flags + $flag WHERE site_id = 1") }
+        for column in ["spelling", "spec", "imported"] { changes.push("UPDATE graph_sites SET $column = $column || 'x' WHERE site_id = 1") }
+        for sql in ["UPDATE graph_symbols SET name = 'onf' WHERE sym_id = 2", "UPDATE graph_symbols SET search_ord = x'0161' WHERE sym_id = 2",
+            "UPDATE graph_symbols SET search_ord = x'0061' WHERE sym_id = 1", "UPDATE graph_symbols SET id_hash = 1 WHERE sym_id = 1",
+            "UPDATE graph_symbols SET flags = 1 WHERE sym_id = 1", "UPDATE graph_symbols SET sym_id = 99 WHERE sym_id = 2",
+            "UPDATE graph_symbols SET start_byte = -1 WHERE sym_id = 2", "UPDATE graph_symbols SET line_no = 'x' WHERE sym_id = 2",
+            "DELETE FROM graph_symbols WHERE sym_id = 5", "DELETE FROM graph_sites WHERE site_id = 1", "UPDATE graph_sites SET site_id = 99 WHERE site_id = 1",
+            "UPDATE graph_sites SET owner_sym = 7", "UPDATE graph_files SET conditional = 1 WHERE file_id = 1", "UPDATE graph_files SET conditional = 2 WHERE file_id = 1",
+            "UPDATE graph_files SET pkg = 'q' WHERE file_id = 1", "UPDATE graph_files SET path = 'c.ts' WHERE file_id = 1", "UPDATE graph_files SET decl_count = 3 WHERE file_id = 1",
+            "UPDATE graph_files SET site_count = 1 WHERE file_id = 1", "UPDATE graph_files SET decl_seal = site_seal WHERE file_id = 1", "UPDATE graph_files SET site_seal = decl_seal WHERE file_id = 1"] { changes.push(sql.clone()) }
+        let accepted: Vec<str> = []
+        for sql in changes {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            publish_graph(mut db, "/root", state, "manifest")?
+            let changed = db.exec_params(sql, [])?
+            let read = try {
+                let files = stored_files(mut db)?
+                stored_facts(mut db, files[0])?
+            }
+            if changed == 0 || !(read is .Err(.Corrupt)) { accepted.push(sql.clone()) }
+        }
+        assert std.text.join(accepted, "; ") == ""
+    }
+}

@@ -205,7 +205,6 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     defer bsqlite.Database.close(move db)
     let batch = Batch {}
     let state = GraphState {}
-    if !root.is_empty() { let _ = db.exec("PRAGMA foreign_keys = ON")? }
     let prepared = setup(mut db, full, !root.is_empty())?
     let meta = db.query("SELECT format FROM vena_meta")?
     let prior = text_cell(meta, 0, 0)?
@@ -263,13 +262,10 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             state.digests.insert(display.clone(), hash.clone())
         }
         let old_file = previous.lookup(path)
-        let reuse = false
-        if !full && reusable {
-            if old_file is .Some(f) { reuse = f.digest == digest }
-        }
-        if reuse {
+        let unchanged = if old_file is .Some(f) { f.digest == digest } else { false }
+        if !full && reusable && unchanged {
             if !root.is_empty() {
-                let facts = reuse_facts(mut db, display)?
+                let facts = stored_facts(mut db, state.stored.get_view(display) ?? fail .Corrupt)?
                 if !valid_facts(src, facts) { fail .Corrupt }
                 state.files.insert(display.clone(), move facts)
             }
@@ -324,7 +320,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     }
     if !root.is_empty() {
         publish_graph(mut db, root, state, manifest)?
-        let dangling = db.query("SELECT e.site FROM graph_edges e LEFT JOIN graph_symbols s ON s.id = e.source LEFT JOIN graph_symbols t ON t.id = e.target LEFT JOIN graph_sites u ON u.id = e.site WHERE s.id IS NULL OR t.id IS NULL OR u.id IS NULL LIMIT 1")?
+        let dangling = db.query("SELECT e.site_id FROM graph_edges e LEFT JOIN graph_symbols s ON s.sym_id = e.source_sym LEFT JOIN graph_symbols t ON t.sym_id = e.target_sym LEFT JOIN graph_sites u ON u.site_id = e.site_id WHERE s.sym_id IS NULL OR t.sym_id IS NULL OR u.site_id IS NULL LIMIT 1")?
         if !dangling.is_empty() { fail .Corrupt }
         if !unchanged_inputs(root, automatic, inputs, state) { fail .Busy }
     }
@@ -369,7 +365,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
         let graph_meta = db.query("SELECT root, format FROM graph_meta")?
         if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != scope.root { return .None }
         let published = text_cell(graph_meta, 0, 1)?
-        if published != GRAPH_FORMAT && published != GRAPH_PREVIOUS { return .None }
+        if published != GRAPH_FORMAT { return .None }
     }
     let files: Set<str> = Set.new()
     let token = if strict || !scope.root.is_empty() {

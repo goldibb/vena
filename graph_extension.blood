@@ -12,16 +12,20 @@ priv struct Coverage {
     partial: bool = true,
 }
 
-/// Coverage has one summary per symbol, in directory order.
+/// What the publisher counts and collects. Files and symbols have numbers from
+/// one. Hashes and coverage have one entry per symbol, in the order of these
+/// numbers. Rows hold the stream rows of the current file.
 priv struct Extension {
-    p: Preparation, rows: Vec<StreamRow> = [], symbols: Directory, files: Directory,
-    coverage: Vec<Coverage> = [],
+    p: Preparation = Preparation {}, rows: Vec<StreamRow> = [], full: bool = false, streams: i64 = 0, sites: i64 = 0,
+    files: Map<str, u32> = Map.new(), syms: Map<str, u32> = Map.new(), hashes: Vec<i64> = [], coverage: Vec<Coverage> = [],
 }
 
-priv fn extension(p: Preparation, move symbols: Directory, move files: Directory) -> Extension {
-    let coverage: Vec<Coverage> = []
-    for _ in 0..symbols.names.len() { coverage.push(Coverage {}) }
-    Extension { p, symbols: move symbols, files: move files, coverage: move coverage }
+/// The number of a new symbol with this public ID.
+priv fn new_symbol(mut ext: Extension, id: str) -> i64 {
+    ext.hashes.push(hash64(id))
+    ext.coverage.push(Coverage {})
+    ext.syms.insert(id.clone(), ext.hashes.len().to_u32())
+    ext.hashes.len().to_i64()
 }
 
 priv fn count_gap(mut gaps: Gaps, relation: str, outcome: str) {
@@ -42,15 +46,15 @@ priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, e: 
     ext.p.steps += (d.probes.len() + d.alternatives.len()) * e.copies
     if !d.binding.is_empty() { ext.p.steps += e.copies }
     charge(mut ext.p, std.json.encode(d).len(), e.copies)
-    let owner = ext.symbols.refs.lookup(e.owner) ?? fail .Corrupt
-    let row = StreamRow { tag: "", endpoint: 0, key: "", file: ext.files.refs.lookup(e.path) ?? fail .Corrupt,
+    let owner = ext.syms.lookup(e.owner) ?? fail .Corrupt
+    let row = StreamRow { tag: "", endpoint: 0, key: "", file: ext.files.lookup(e.path) ?? fail .Corrupt,
         start: site.start, stop: site.stop, role: site.role.clone(), relation: relation.clone(), peer: owner }
     if relation != "call" || d.outcome != "bound" {
         count_gap(mut ext.coverage[owner.to_u64() - 1].outgoing, relation, d.outcome)
     }
     if d.outcome == "bound" {
         let calls = relation == "call"
-        let target = ext.symbols.refs.lookup(d.target) ?? fail .Corrupt
+        let target = ext.syms.lookup(d.target) ?? fail .Corrupt
         if !calls { count_incoming(mut ext, owner, target, relation, d) }
         let incoming = row.clone()
         incoming.tag = if calls { "incoming" } else { "reference-in" }
@@ -66,7 +70,7 @@ priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, e: 
     for alt in d.alternatives {
         // Module alternatives are paths. Publish the module's symbol instead.
         let id = if d.reason == "module" { symbols.modules.lookup(alt) ?? fail .Corrupt } else { alt.clone() }
-        let target = ext.symbols.refs.lookup(id) ?? fail .Corrupt
+        let target = ext.syms.lookup(id) ?? fail .Corrupt
         if !seen.insert(target) { continue }
         count_incoming(mut ext, owner, target, relation, d)
         let choice = row.clone()
@@ -75,12 +79,16 @@ priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, e: 
         push_row(mut ext, move choice)
     }
     for i in 0..d.probes.len() {
-        let module = i >= d.module_start && i - d.module_start < d.module_count
         let probe = row.clone()
         probe.tag = "probe"
-        probe.key = stream_key(if module { "module" } else { "value" }, d.probes[i])
+        probe.key = probe_key(d, i)
         push_row(mut ext, move probe)
     }
+}
+
+priv fn probe_key(d: Decision, i: u64) -> str {
+    let module = i >= d.module_start && i - d.module_start < d.module_count
+    stream_key(if module { "module" } else { "value" }, d.probes[i])
 }
 
 priv fn count_incoming(mut ext: Extension, owner: u32, target: u32, relation: str, d: Decision) {
@@ -89,38 +97,33 @@ priv fn count_incoming(mut ext: Extension, owner: u32, target: u32, relation: st
     if target == owner { count_gap(mut ext.coverage[at].shared, relation, d.outcome) }
 }
 
+/// Store coverage and counters after the last file, and every waiting row.
 priv fn write_extension(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension) needs { std.sys.Fs } fails { bsqlite.Error } {
     for i in 0..ext.coverage.len() {
-        let id = ext.symbols.names[i]
-        let summary = std.json.encode(ext.coverage[i])
-        add_row(mut db, mut batch, "graph_coverage", [.Int(i.to_i64() + 1), sql_text(id), sql_text(summary), sql_text(coverage_digest(id, summary))])?
+        let gaps = coverage_text(ext.coverage[i])
+        add_row(mut db, mut batch, "graph_coverage", [.Int(i.to_i64() + 1), .Int(coverage_hash(ext.hashes[i], gaps)), sql_text(gaps)])?
     }
-    if !within_limits(ext.p) { ext.rows.clear() }
-    publish_streams(mut db, mut batch, mut ext)?
+    flush(mut db, mut batch)?
+    // Counters over a limit must not stand next to rows. No index exists yet.
+    if ext.full || !within_limits(ext.p) {
+        let _ = db.exec("DELETE FROM graph_streams")?
+        ext.p.entries = 0
+    }
+    let encoded = std.json.encode(ext.p)
+    let _ = db.exec_params("INSERT INTO graph_preparation VALUES (1, ?, ?)", [sql_text(encoded), sql_text(counters_digest(encoded))])?
 }
 
-priv fn coverage_digest(id: str, summary: str) -> str { text_digest([id.clone(), summary.clone()]) }
-
-priv fn graph_coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !valid_schema(mut db)? { fail .Corrupt }
-    let rows = db.query_params("SELECT summary, digest FROM graph_coverage WHERE endpoint = ?", [sql_text(id)])?
-    if rows.len() != 1 { fail .Corrupt }
-    let encoded = text_cell(rows, 0, 0)?
-    if encoded.len() > 1024 || text_cell(rows, 0, 1)? != coverage_digest(id, encoded) { fail .Corrupt }
-    let item = std.json.decode<Coverage>(encoded) ?? fail .Corrupt
-    if std.json.encode(item) != encoded || !covers(item.incoming, item.shared) || !covers(item.outgoing, item.shared) { fail .Corrupt }
-    move item
+/// The counts of incoming, outgoing and shared gaps in the order of the fields.
+priv fn coverage_text(item: Coverage) -> str {
+    let counts: Vec<u64> = []
+    for gaps in [item.incoming, item.outgoing, item.shared] {
+        for n in [gaps.missing, gaps.ambiguous, gaps.excluded, gaps.unsupported, gaps.other_roles] { counts.push(n) }
+    }
+    std.json.encode(counts)
 }
 
-// Shared gaps are counted on both sides, so neither side can hold fewer.
-priv fn covers(side: Gaps, shared: Gaps) -> bool {
-    shared.missing <= side.missing && shared.ambiguous <= side.ambiguous && shared.excluded <= side.excluded &&
-        shared.unsupported <= side.unsupported && shared.other_roles <= side.other_roles
-}
-
-priv fn fact_seal(path: str, encoded: str) -> str {
-    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str("${extraction_version(path)}:${path.len()}:$path$encoded")))
-}
+/// Bind the counts of a symbol to its public ID, by the hash of that ID.
+priv fn coverage_hash(id_hash: i64, gaps: str) -> i64 { hash64("$id_hash:$gaps") }
 
 priv fn site_key(site: UseSite) -> str {
     "${site.start}:${site.stop}:${site.role}"

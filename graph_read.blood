@@ -20,7 +20,7 @@ priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo
     let cell = meta.cell(0, 4) ?? fail .Corrupt
     let generation = cell.as_i64() ?? fail .Corrupt
     if generation < 1 || !valid_digest(instance) { fail .Corrupt }
-    let info = PublicationInfo { token: text_cell(meta, 0, 6)?, automatic: format == "vena-graph-discovery-v1" }
+    let info = PublicationInfo { token: text_cell(meta, 0, 6)?, automatic: format == FORMAT_DISCOVERY }
     let rows = db.query("SELECT path, digest, extractor FROM graph_files")?
     let entries: Vec<str> = []
     for i in 0..rows.len() {

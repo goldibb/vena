@@ -86,12 +86,12 @@ def check_db(db_path, where):
 
 
 def far_calls(db_path):
-    """Calls bound to a function of another file."""
+    """Calls bound to a function of another file. Relation 0 is a call."""
     uri = db_path.as_uri() + "?mode=ro"
     with sqlite3.connect(uri, uri=True) as db:
-        return db.execute("SELECT count(*) FROM graph_edges e JOIN graph_symbols s ON s.id = e.source "
-                          "JOIN graph_symbols t ON t.id = e.target "
-                          "WHERE e.relation = 'call' AND s.path <> t.path").fetchone()[0]
+        return db.execute("SELECT count(*) FROM graph_edges e JOIN graph_symbols s ON s.sym_id = e.source_sym "
+                          "JOIN graph_symbols t ON t.sym_id = e.target_sym "
+                          "WHERE e.relation = 0 AND s.file_id <> t.file_id").fetchone()[0]
 
 
 def run_index(args, cwd, where):

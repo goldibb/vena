@@ -58,10 +58,12 @@ test "search discards strict misses and ambiguity on the second observation" {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
         let batch = Batch {}
-        graph_schema(mut db)?
+        empty_graph_tables(mut db)?
         let info = PublicationInfo { token: "test", automatic: false }
         let symbols = Symbols {}
-        let p = Preparation {}
+        let ext = Extension {}
+        ext.files.insert("a.ts", 1)
+        ext.files.insert("b.ts", 2)
         let original = "function f() {}"
         let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(original)))
         for path in ["a.ts", "b.ts"] {
@@ -72,7 +74,7 @@ test "search discards strict misses and ambiguity on the second observation" {
             info.digests.insert(path.clone(), digest.clone())
             let _ = db.exec_params("INSERT INTO graph_files VALUES (?, ?, ?, ?)", [
                 sql_text(path), sql_text(digest), sql_text(extraction_version(path)), sql_text(std.json.encode(facts))])?
-            add_symbols(mut db, mut batch, mut p, mut symbols, path, facts)?
+            let _ = add_symbols(mut db, mut batch, mut ext, mut symbols, path, facts)?
             flush(mut db, mut batch)?
         }
         for name in ["missing", "f"] {

@@ -1,0 +1,90 @@
+namespace vena
+
+priv fn names_of(mut db: bsqlite.Database, sql: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(sql)?
+    let names: Vec<str> = []
+    for i in 0..rows.len() { names.push(text_cell(rows, i, 0)?) }
+    move names
+}
+
+test "a refresh replaces an older graph and keeps its instance" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        for format in GRAPH_OBSOLETE {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE graph_meta(format TEXT, root TEXT, instance TEXT, generation INTEGER, manifest TEXT, resolver TEXT, token TEXT)")?
+            let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, '/root', 'old', 7, 'manifest', ?, 'token')", [sql_text(format), sql_text(GRAPH_RESOLVER)])?
+            // A table and an index of the older format, which has no such table now.
+            let _ = db.exec("CREATE TABLE graph_seals(ref INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, digest TEXT NOT NULL)")?
+            let _ = db.exec("CREATE TABLE graph_symbols(id TEXT PRIMARY KEY, name TEXT)")?
+            let _ = db.exec("CREATE INDEX graph_names ON graph_symbols(name)")?
+            let state = sample_state()?
+            state.digests.clear()
+            load_graph(mut db, "/root", mut state)?
+            assert state.rebuild && state.instance == "old" && state.generation == 7 && state.previous.is_empty() && state.stored.is_empty() && state.digests.is_empty()
+            let fresh = sample_state()?
+            state.digests = move fresh.digests
+            publish_graph(mut db, "/root", state, "manifest")?
+            let meta = db.query("SELECT format, instance, generation, token FROM graph_meta")?
+            assert meta.len() == 1 && text_cell(meta, 0, 0)? == GRAPH_FORMAT && text_cell(meta, 0, 1)? == "old" && integer(meta, 0, 2)? == 8
+            assert text_cell(meta, 0, 3)? == graph_token("old", 8, "manifest")
+            assert names_of(mut db, "SELECT name FROM sqlite_master WHERE name IN ('graph_seals', 'graph_names')")?.is_empty()
+            assert valid_schema(mut db)? && complete_graph(mut db)?
+        }
+    }
+}
+
+test "a refresh refuses the graph of another root or an unknown format" {
+    provide { std.sys.Host } {
+        for (root, format) in [("/other", GRAPH_FORMAT), ("/root", "vena-graph-v9")] {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            empty_graph_tables(mut db)?
+            let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, ?, 'i', 1, 'm', 'r', 't', 1, 1, 1)", [sql_text(format), sql_text(root)])?
+            let state = GraphState {}
+            assert (try load_graph(mut db, "/root", mut state)) is .Err(.Unsupported)
+        }
+    }
+}
+
+test "a refresh builds a graph with lost parts again" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        let intact: Vec<str> = []
+        for sql in ["DROP INDEX graph_symbols_ord", "DROP TABLE graph_deps", "DELETE FROM graph_streams WHERE stream_id = 1", "DELETE FROM graph_coverage WHERE sym_id = 1",
+            "DELETE FROM graph_symbols WHERE sym_id = 2", "DELETE FROM graph_file_prep WHERE file_id = 1", "DELETE FROM graph_files WHERE file_id = 1", "DELETE FROM graph_preparation",
+            "UPDATE graph_preparation SET counters = replace(counters, '\"steps\":', '\"steps\":1')"] {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let state = sample_state()?
+            publish_graph(mut db, "/root", state, "manifest")?
+            let same = GraphState {}
+            load_graph(mut db, "/root", mut same)?
+            assert !same.rebuild && same.previous == "manifest" && same.stored.len() == 3
+            let _ = db.exec(sql)?
+            let lost = GraphState {}
+            load_graph(mut db, "/root", mut lost)?
+            if !lost.rebuild || lost.generation != 1 { intact.push(sql.clone()) }
+        }
+        assert std.text.join(intact, "; ") == ""
+    }
+}
+
+test "graph numbers follow the paths and not the order of the inputs" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        let dumps: Vec<str> = []
+        for turn in 0..2 {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let state = sample_state()?
+            if turn == 1 {
+                let facts = state.files.remove("b.ts") ?? fail bsqlite.Error.Corrupt
+                state.files.insert("b.ts", move facts)
+            }
+            publish_graph(mut db, "/root", state, "manifest")?
+            let rows = names_of(mut db, "SELECT sym_id || ':' || file_id || ':' || id_hash FROM graph_symbols ORDER BY sym_id")?
+            for row in names_of(mut db, "SELECT stream_id || ':' || endpoint_sym || ':' || row_hash FROM graph_streams ORDER BY stream_id")? { rows.push(row.clone()) }
+            dumps.push(std.text.join(rows, " "))
+        }
+        assert dumps[0] == dumps[1]
+    }
+}
