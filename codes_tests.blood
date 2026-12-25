@@ -93,6 +93,8 @@ test "codes: name_range bounds exact-name function keys" {
     // just outside at both ends
     assert !bytes_between(search_key(true, "sav", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
     assert !bytes_between(search_key(true, "saveAs", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
+    // A longer name can continue with the smallest byte.
+    assert !bytes_between(search_key(true, "save\u{1}", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
     // module key is outside every range
     assert !bytes_between(search_key(false, "save", "a.ts", 9).view_of(), lo.view_of(), hi.view_of())
 }
