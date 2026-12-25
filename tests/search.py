@@ -391,6 +391,15 @@ def corrupt_facts_outside_page():
     for mode in ("--strict", "--snapshot-only"):
         query("symbol", package["id"], mode, error="INDEX_UNAVAILABLE")
 
+    # Each declaration is well formed, but two cannot share a position.
+    db.write_bytes(image)
+    write({"q.ts": "function q() {}\nfunction r() {}"})
+    index()
+    spans = "start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start"
+    alter(db, f"update graph_symbols set ({spans}) = (select {spans} from graph_symbols where name='q') where name='r'", sealed="q.ts")
+    for mode in ("--strict", "--snapshot-only"):
+        query("symbol", "q", mode, error="INDEX_UNAVAILABLE")
+
 
 def numeric_order():
     write({"x.ts": "function f() {}"+" "*85+"function f() {}", "z.ts": "function saveA() {}",
