@@ -106,6 +106,12 @@ def damage_freelist(path):
     path.write_bytes(data)
 
 
+def scatter(path):
+    """Repeat a call and a declaration of a.ts after the rows of b.ts."""
+    damage_sql("insert into vena_calls select * from vena_calls where path like '%a.ts' limit 1",
+               "insert into vena_defs select * from vena_defs where path like '%a.ts' limit 1")(path)
+
+
 class RefreshCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -274,6 +280,7 @@ class RespellTest(RefreshCase):
             self.write(name, "function f() {}\nfunction g() { f(); f() }\n")
         absolute_a = str(self.root / "a.ts")
         self.db_list("a.ts", "b.ts")
+        scatter(db_file(self.base))
         before = state(self.base)
         proc = self.db_list(absolute_a, "b.ts")
         self.assertEqual(proc.stdout, "parsed=0 reused=2 removed=0\n")
@@ -281,7 +288,7 @@ class RespellTest(RefreshCase):
         with connect(self.base) as db:
             shown = db.execute("SELECT path, display FROM vena_calls ORDER BY path").fetchall()
         absolute_b = str(self.root / "b.ts")
-        self.assertEqual(shown, [(absolute_a, absolute_a)] * 2 + [(absolute_b, "b.ts")] * 2)
+        self.assertEqual(shown, [(absolute_a, absolute_a)] * 3 + [(absolute_b, "b.ts")] * 2)
 
 
 class RepairTest(RefreshCase):
@@ -312,6 +319,19 @@ class RepairTest(RefreshCase):
     def test_repair_call_display(self):
         # The other call of the file keeps its display, so the file has two.
         self.check_repair(damage_sql("update vena_calls set display='zzz' where rowid=1"))
+
+    def test_edit_replaces_scattered_rows(self):
+        self.seed("discover")
+        original = image(self.cache)
+        scatter(db_file(self.cache))
+        self.assertNotEqual(image(self.cache), original)
+        self.write("a.ts", "// edit\n")
+        self.assertEqual(self.discover().stdout, "parsed=1 reused=1 removed=0\n")
+        with connect(self.cache) as db:
+            left = [db.execute(f"SELECT DISTINCT path FROM {t}").fetchall() for t in ("vena_calls", "vena_defs")]
+        self.assertEqual(left, [[(str(self.root / "b.ts"),)]] * 2)
+        self.seed("discover")
+        self.assertEqual(image(self.cache), original)
 
     def test_repair_graph_resolver(self):
         self.check_repair(damage_sql("update graph_meta set resolver='old'"))
