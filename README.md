@@ -89,7 +89,7 @@ For a follow-up, copy the graph `snapshot` and the selected ID or `nextOffset` f
 ./vena search create --cache "$cache" --snapshot "$token" --offset "$next" --json
 ```
 
-Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. A deep page takes longer, because it walks over all matches before it. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
+Search defaults to 20 results (1–100). The 60,000-byte JSON limit can shorten a page. Stop when `nextOffset` is null. Memory grows with the offset. If a very deep page returns `RESULT_TOO_LARGE`, use a longer prefix. For an ambiguous name, continue via search at the number of choices received and stop at the first prefix match.
 
 Every lookup checks the list of files and compares counts, so a lost or added declaration stops it. It then reads and verifies the facts of the files on its page, or of the one file named in an ID. It does not notice a damaged row or index entry of another file, which can hide a hit. The next `vena index` run repairs such an entry. It stops on such a row, and `--full` then rebuilds the index.
 

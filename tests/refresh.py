@@ -365,6 +365,16 @@ class RepairTest(RefreshCase):
     def test_repair_graph_manifest(self):
         self.check_repair(damage_sql("update graph_meta set manifest='x'"))
 
+    def test_repair_unreadable_graph_meta(self):
+        for column in ("manifest", "resolver", "token"):
+            with self.subTest(column=column):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.check_repair(damage_sql(f"update graph_meta set {column}=x'ff'"))
+
+    def test_repair_graph_token(self):
+        self.check_repair(damage_sql("update graph_meta set token='x'"))
+        self.run_vena("search", "f", "--cache", self.cache)
+
 
 class RefusalTest(RefreshCase):
     """Group 5: corruption is refused with status 1 and Error.Corrupt, and the file stays untouched. A no-op does not notice a lost index entry."""
@@ -389,6 +399,20 @@ class RefusalTest(RefreshCase):
 
     def test_refuse_changed_seal(self):
         self.check_refusal(damage_sql("update graph_files set decl_seal='x' where file_id=1"))
+
+    def test_refuse_changed_module_row(self):
+        self.check_refusal(damage_sql("update graph_symbols set name='x', line_no=5 where flags=0 and file_id=1"))
+
+    def test_refuse_file_numbers_out_of_range(self):
+        # A new file gets the number after the highest one.
+        for number in (2**63-1, 2**62, 0, -1):
+            with self.subTest(number=number):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.check_refusal(damage_sql(f"update vena_files set file_id={number} where path like '%b.ts'"))
+                self.write("c.ts", "export function k() {}\n")
+                self.discover(status=1)
+                self.discover("--full")
+                (self.root / "c.ts").unlink()
 
     def test_refuse_scoped_index_as_db(self):
         self.seed("discover")

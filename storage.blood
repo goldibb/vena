@@ -230,6 +230,8 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     } else {
         for i in 0..old.len() {
             let file_id = integer(old, i, 0)?
+            // New files get the numbers after the highest one.
+            if file_id < 1 || file_id > std.i64.MAX / 2 { fail .Corrupt }
             if file_id > high { high = file_id }
             let path = text_cell(old, i, 1)?
             if !paths.contains(path) {

@@ -5,7 +5,7 @@ namespace vena
 // end of the relation: the source in incoming rows, the target in outgoing
 // rows, and the owner of the site in alternative and probe rows. The site ID
 // follows from path, start, stop and role.
-@derive(std.Json, std.Eq, std.Ord)
+@derive(std.Eq, std.Ord)
 priv struct StreamRow {
     tag: str, endpoint: u32, key: str, file: u32, start: u32, stop: u32, role: str,
     relation: str, peer: u32,
@@ -125,6 +125,14 @@ priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.F
     number(mut db, "SELECT count(*) FROM graph_$table")?
 }
 
+/// Whether the sort index has this many entries from the given key on, each with
+/// a row of its own. Without INDEXED BY the engine reads the table instead as
+/// soon as a few hundred entries match. With it, it takes about a million.
+priv fn sort_index_holds(mut db: bsqlite.Database, first_key: str, expected: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let hint = if expected <= 1000000 { "INDEXED BY graph_symbols_ord" } else { "" }
+    number(mut db, "SELECT count(*) FROM graph_symbols $hint WHERE search_ord >= $first_key")? == expected
+}
+
 /// Detect lost tables, indexes and rows before a refresh reuses the graph. It
 /// reads the facts of every file later. Readers check the other rows.
 priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -139,9 +147,9 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
     }
 }
 
-/// Whether the sort index leads to every symbol. The symbols must have been
-/// read, as this compares the index only with their rows. An entry can be
-/// damaged and still count, and a search would then miss a hit.
+/// Whether the sort index leads to every symbol and to nothing else. The symbols
+/// must have been read, as this compares the index only with their rows. An entry
+/// can be damaged and still count, and a search would then miss a hit.
 priv fn complete_sort_index(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     // One prepared search per key: the engine would answer a join without the index.
     let find = db.prepare("SELECT sym_id FROM graph_symbols WHERE search_ord = ?")?
@@ -159,6 +167,7 @@ priv fn complete_sort_index(mut db: bsqlite.Database) -> bool needs { std.sys.Fs
 
 priv fn finds_symbols(mut db: bsqlite.Database, mut find: bsqlite.Statement) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let total = row_count(mut db, "symbols")?
+    if !sort_index_holds(mut db, "x'00'", total)? { return false }
     let last: i64 = 0
     let seen: u64 = 0
     while seen < total {
@@ -180,9 +189,11 @@ priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs 
     let p = stored_preparation(mut db)?
     // Count through the sort index, which finds each row by its entry. Only
     // probe rows have a key and no endpoint. No stream would show another mix.
+    // The limits keep the number of entries below what INDEXED BY can take.
     let probe = code_of(TAGS, "probe") ?? fail .Corrupt
-    let readable = "tag >= 0 AND (tag = $probe) = (endpoint_sym = 0) AND (tag = $probe) = (probe_key <> '')"
-    if number(mut db, "SELECT count(*) FROM graph_streams WHERE $readable")? != p.entries { fail .Corrupt }
+    let typed = "typeof(tag) = 'integer' AND typeof(endpoint_sym) = 'integer' AND typeof(probe_key) = 'text' AND tag >= 0 AND tag < ${TAGS.len()}"
+    let mixed = "CASE WHEN tag = $probe THEN endpoint_sym = 0 AND probe_key <> '' ELSE endpoint_sym > 0 AND probe_key = '' END"
+    if number(mut db, "SELECT count(*) FROM graph_streams INDEXED BY graph_streams_ord WHERE $typed AND $mixed")? != p.entries { fail .Corrupt }
     if !within_limits(p) { fail .ResourceLimit }
     move p
 }

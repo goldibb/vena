@@ -30,7 +30,7 @@ This slice adds no MCP tools, indexing mode, parser, dependency or graph travers
 | [Scope](../scopes.blood) and [refresh](../storage.blood) | Canonical cwd selects the database under an external cache. Only scoped explicit and discovery indexes publish a graph. Manual databases and direct file scans cannot supply these results. |
 | [Graph storage](../graph_storage.blood) | Require one graph_meta row with the current graph format ([index format](INDEX_FORMAT.md)), resolver `syntax-v2` per the [read contract](GRAPH_READ_CONTRACT.md), matching root and current instance, generation, manifest and token. Input mode comes from vena_meta.format. graph_files holds relative path, digest, extractor, package, counts and seals. |
 | [Symbols](../graph_rows.blood) and [declarations](../graph.blood) | graph_symbols holds the spans, flags, name and sort key of each declaration, and one row for each module, which is no hit. The public ID follows from path, package and name and is not stored. Joining edges would lose unreferenced declarations and multiply popular ones. |
-| [Go extraction](../main.blood), [web extraction](../web.blood) and [web scanner](../native/web.c) | Syntax evidence includes Go functions, TS/TSX top-level functions, signatures and supported variable declarators with arrow or function values. Visibility is the stored label (`go`, `local`, `export`). It does not establish accessibility. Read Go package and conditional flag from FileFacts. |
+| [Go extraction](../main.blood), [web extraction](../web.blood) and [web scanner](../native/web.c) | Syntax evidence includes Go functions, TS/TSX top-level functions, signatures and supported variable declarators with arrow or function values. Visibility is the stored label (`go`, `local`, `export`). It does not establish accessibility. Go package and conditional flag are columns of graph_files. |
 | [Existing reader](../storage.blood) and [MCP](MCP.md) | Callers reads vena_snapshot.token and legacy tables. Its content token can recur on reversion. Graph publication hashes instance, generation, manifest and resolver into graph_meta.token. Use only this graph token for these two commands. Never accept a callers token as an alternative. |
 
 ## Proposed CLI
@@ -136,7 +136,7 @@ format had no other evidence that no row was missing. The
 D1-a).
 
 - **What is read.** Every lookup reads the schema, one short row per file and
-  the declaration counts. A name lookup then reads one page of the sort index
+  the sort index, whose entries it counts. A name lookup then reads one page of the sort index
   and the facts of the files on it. An ID names its file, so a hit and a miss
   both read at most one file. No lookup reads uses.
 - **What is not noticed.** A lost or added declaration of any file stops every
@@ -148,8 +148,10 @@ D1-a).
   source file twice per query, before and after the lookup. The storage format
   does not affect this work.
 - **Memory.** A lookup holds the list of files and the facts of one file at a
-  time. An offset walks over the sort index without sorting. The former limit
-  for deep offsets is gone, although memory still grows with the offset.
+  time. The engine keeps the numbers and sort key of every match before the page.
+  It refuses to keep more than 128 MiB, so a very deep offset can return
+  `RESULT_TOO_LARGE`, even when it came from `nextOffset`. A sort key holds
+  the name and the path, and the first version kept whole hits instead.
   Strict Discovery also holds all accepted sources at once, up to its 64 MiB
   total. Strict explicit indexes hold one source at a time, as raw bytes and
   as decoded text, so the peak is about twice the largest file. A file that
@@ -208,7 +210,8 @@ If necessary shorten a page or choice list from the tail, update omitted
 and nextOffset where applicable and continue from the actual returned count.
 If fewer than 20 choices fit, use that count for the search continuation.
 If even one required hit cannot fit or its ID exceeds the input cap, refuse
-with RESULT_TOO_LARGE. Never emit a partial object. Output I/O failure can
+with RESULT_TOO_LARGE. The same code reports an offset too deep for the
+engine, see [read cost](#read-cost). Never emit a partial object. Output I/O failure can
 prevent error delivery. In text mode print snapshot, freshness, coverage,
 omitted and next offset followed by one escaped `path:line name kind id`
 per hit and the three ranges. Send text errors and choices with available

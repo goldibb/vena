@@ -43,7 +43,7 @@ priv fn load_graph(mut db: bsqlite.Database, root: str, mut state: GraphState) n
         state.instance = std.enc.hex_32(std.crypto.sha256(std.sys.Random.bytes(32) ?? fail .Io))
         return
     }
-    let meta = db.query("SELECT format, root, instance, generation, manifest, resolver FROM graph_meta")?
+    let meta = db.query("SELECT format, root, instance, generation, manifest, resolver, token FROM graph_meta")?
     if meta.len() != 1 || text_cell(meta, 0, 1)? != root { fail .Unsupported }
     state.instance = text_cell(meta, 0, 2)?
     let cell = meta.cell(0, 3) ?? fail .Corrupt
@@ -60,7 +60,10 @@ priv fn load_graph(mut db: bsqlite.Database, root: str, mut state: GraphState) n
         state.rebuild = true
         return
     }
-    if text_cell(meta, 0, 5)? == GRAPH_RESOLVER { state.previous = text_cell(meta, 0, 4)? }
+    // Readers refuse a graph with another token, so it is not kept.
+    let manifest = readable(meta, 0, 4)? ?? ""
+    let token = graph_token(state.instance, state.generation, manifest)
+    if readable(meta, 0, 5)? == .Some(GRAPH_RESOLVER) && readable(meta, 0, 6)? == .Some(token) { state.previous = move manifest }
     // A full refresh reuses no file, so a damaged one must not stop it.
     if state.rebuild { return }
     for file in move stored_files(mut db)? {

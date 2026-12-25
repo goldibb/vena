@@ -2,7 +2,7 @@
 
 ## Implemented and tested
 
-Launch `./vena mcp --db /absolute/path/to/index.db` as a stdio subprocess. Use a trusted dedicated database. The v3 index stores absolute paths with symlink names preserved for freshness checks. Scoped results are relative to the verified checkout root. In explicit database mode, relative paths refer to the indexing directory. The server trusts the paths stored in the database. It does not sandbox or discover sources. Restrict remote agents to synthetic or public fixtures. Responses contain paths, line numbers and caller names.
+Launch `./vena mcp --db /absolute/path/to/index.db` as a stdio subprocess. Use a trusted dedicated database. The v4 index stores absolute paths with symlink names preserved for freshness checks. Scoped results are relative to the verified checkout root. In explicit database mode, relative paths refer to the indexing directory. The server trusts the paths stored in the database. It does not sandbox or discover sources. Restrict remote agents to synthetic or public fixtures. Responses contain paths, line numbers and caller names.
 
 Pass optional boolean `explain` to request [diagnostics](DIAGNOSTICS.md) on the same tool.
 

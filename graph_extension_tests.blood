@@ -597,6 +597,21 @@ test "extension cursors refuse every altered column" {
     }
 }
 
+test "extension refuses rows that no stream would show" {
+    provide { std.sys.Host } {
+        let accepted: Vec<str> = []
+        for (stream, change) in [(1i64, "tag = 9"), (1, "tag = 6"), (1, "tag = -1"), (1, "tag = 'bogus'"), (1, "tag = 3"), (1, "endpoint_sym = 0"), (1, "endpoint_sym = -5"),
+            (1, "endpoint_sym = 'x'"), (1, "probe_key = 'x'"), (1, "probe_key = x'78'"), (2, "probe_key = ''"), (2, "probe_key = x'78'"), (2, "endpoint_sym = 2"), (2, "tag = 1")] {
+            let db = stream_db([call_row("incoming", 2, 9), probe_row("key", 9)])?
+            defer bsqlite.Database.close(move db)
+            assert preparation(mut db)?.entries == 2
+            let changed = db.exec_params("UPDATE graph_streams SET $change WHERE stream_id = $stream", [])?
+            if changed != 1 || !((try preparation(mut db)) is .Err(.Corrupt)) { accepted.push("$stream: $change") }
+        }
+        assert std.text.join(accepted, "; ") == ""
+    }
+}
+
 test "extension cursors refuse malformed and disordered rows with a matching hash" {
     provide { std.sys.Host } {
         let good = site_order("a.ts", 9, 10, 0, 0)
@@ -706,6 +721,35 @@ priv fn stream_image(path: str, name: str, move rows: Vec<StreamRow>) -> (Vec<u8
         number(mut db, "SELECT rootpage FROM sqlite_master WHERE name = '$name'")?
     }
     (std.sys.Fs.read(path)?, root)
+}
+
+test "extension notices an entry lost from a sort index of many pages" {
+    provide { std.sys.MemFs } {
+        // The engine reads the table instead of an index it finds too long.
+        let rows: Vec<StreamRow> = []
+        for n in 0..2000u32 { rows.push(call_row("incoming", 2, n)) }
+        let (image, root) = stream_image("/many", "graph_streams_ord", move rows)?
+        let size = std.bytes.load_u16_be(image, 16).to_u64()
+        // Follow the last child of each inner page to the last leaf. Its last entry lies lowest.
+        let page = (root - 1) * size
+        let depth: u64 = 0
+        while image[page] == 2 {
+            page = (std.bytes.load_u32_be(image, page + 8).to_u64() - 1) * size
+            depth += 1
+        }
+        let count = std.bytes.load_u16_be(image, page + 3)
+        assert depth > 0 && image[page] == 10 && count > 1 && count % 256 != 0
+        let before = page + 4 + 2 * count.to_u64()
+        assert std.bytes.load_u16_be(image, before + 2) == std.bytes.load_u16_be(image, page + 5)
+        image[page + 4] -= 1
+        image[page + 5] = image[before]
+        image[page + 6] = image[before + 1]
+        std.sys.Fs.write("/fewer", image)?
+        let db = bsqlite.Database.open_rw("/fewer")?
+        defer bsqlite.Database.close(move db)
+        assert number(mut db, "SELECT count(*) FROM graph_streams WHERE tag >= 0")? == 2000
+        assert (try preparation(mut db)) is .Err(.Corrupt)
+    }
 }
 
 test "extension notices a row lost from the table or from the sort index" {

@@ -50,7 +50,7 @@ so the order equals that of the separate fields.
 | `graph_decisions` | use and relation | Outcome, reason, binding, alternatives as numbers. The numbers are files for the reason `module` and symbols otherwise |
 | `graph_edges` | bound relation | Source and target symbol |
 | `graph_deps` | file and probe | What a file looked up, with prefix `m:` for a module path and `v:` for a name |
-| `graph_coverage` | symbol | 15 counts of unresolved relations: incoming, outgoing, shared |
+| `graph_coverage` | symbol | 15 counts, five each for incoming, outgoing and shared: four kinds of unresolved calls, and all relations other than calls |
 | `graph_streams` | tag, endpoint, key and use | [Ordered reads](GRAPH_EXTENSIONS.md#cursors) |
 | `graph_preparation` | index | Counters of the [limits](GRAPH_EXTENSIONS.md#limits) |
 | `graph_file_prep` | file | The share of a file in these counters |
@@ -78,17 +78,26 @@ of every table that refer to a missing one. The tests also run
   The seals are SHA-256, the shorter `row_hash` and `id_hash` are its first 64
   bits.
 - **Derived columns.** Sort key, ID hash and duplicate flag follow from the facts.
-  They are compared with the facts and not covered by the seal.
+  They are compared with the facts and not covered by the seal. The ID hash
+  goes into the hashes of stream and coverage rows. Stage 4 can then compute
+  those without the ID.
 - **Rows of streams and coverage** carry a hash that includes the public IDs
   behind their numbers. A row that points to another symbol fails.
 - **Lost rows** show in counts: per file for declarations and uses, in
-  `graph_preparation` for streams.
+  `graph_preparation` for streams. The counts for search and streams go through
+  the sort index with `INDEXED BY` and visit the row of each entry. Without it
+  the engine reads the table instead as soon as a few hundred entries match.
 - **Search** compares the declaration counts of all files with the table and its
   sort index, and verifies the facts of the files it returns. By owner decision
   of 2026-12-25 it does not read other files. A name, sort key or index entry
   that was altered there can hide a hit until the next refresh.
 - **Refresh** reads the facts of every file. If nothing changed, it also looks up
-  each symbol in the sort index and builds the graph again if one is not found.
+  each symbol in the sort index and builds the graph again if one is not found
+  or the index has other entries.
+- **Limits.** `INDEXED BY` takes about a million entries. Streams have at most
+  1,000,000 rows. With more functions than that a search counts the table, and only
+  the refresh finds a lost entry. More symbols than that lead to the same for
+  added entries.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

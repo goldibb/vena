@@ -60,6 +60,11 @@ test "graph rows refuse any altered fact" {
         for column in ["flags", "start_byte", "end_byte", "line_no", "extent_start", "extent_end", "body_start", "body_end", "sig_end", "impl_start", "id_hash"] {
             changes.push("UPDATE graph_symbols SET $column = $column + 1 WHERE sym_id = 2")
         }
+        // A module has no flags, spans or name.
+        for column in ["flags", "start_byte", "end_byte", "line_no", "extent_start", "extent_end", "body_start", "body_end", "sig_end", "impl_start"] {
+            changes.push("UPDATE graph_symbols SET $column = 2 WHERE sym_id = 1")
+        }
+        changes.push("UPDATE graph_symbols SET name = 'x' WHERE sym_id = 1")
         for flag in [2i64, 4, 16, 64, 128, 256] { changes.push("UPDATE graph_symbols SET flags = flags + $flag WHERE sym_id = 4") }
         for column in ["owner_sym", "role_flags", "start_byte", "end_byte", "line_no", "line_start", "line_end", "gap", "spec_span", "imported_span"] {
             changes.push("UPDATE graph_sites SET $column = $column + 1 WHERE site_id = 1")

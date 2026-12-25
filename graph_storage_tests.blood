@@ -123,3 +123,42 @@ test "a refresh refuses a row that refers to a missing one" {
         assert std.text.join(unnoticed, "; ") == "" && checked == 16
     }
 }
+
+/// The next free numbers for files, symbols and uses.
+priv fn next_numbers(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    names_of(mut db, "SELECT next_file_id || ' ' || next_sym_id || ' ' || next_site_id FROM graph_meta")?
+}
+
+test "a graph stores what a refresh of one file will need" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let state = GraphState { instance: "i" }
+        publish_graph(mut db, "/root", state, "empty")?
+        assert next_numbers(mut db)? == ["1 1 1"]
+        for (path, src) in [("a.ts", SAMPLE_WEB), ("b.ts", "export function b() {}"), ("c.ts", "export function \\u0061() {}"), ("d.ts", "export function \\u0061(): void\n"),
+            ("e.ts", "import { b as \\u0061 } from \"./b\"\nexport function c() { b() }")] {
+            let graph = empty_graph()
+            graph.scoped = true
+            assert collect(mut graph, PathInput { key: path.clone(), display: path.clone() }, src)
+            state.digests.insert(path.clone(), "digest")
+            state.files.insert(path.clone(), move graph.facts)
+        }
+        publish_graph(mut db, "/root", state, "manifest")?
+        assert next_numbers(mut db)? == names_of(mut db, "SELECT (SELECT max(file_id) + 1 FROM graph_files) || ' ' || (SELECT max(sym_id) + 1 FROM graph_symbols) || ' ' || (SELECT max(site_id) + 1 FROM graph_sites)")?
+        // Why the names of a file stay unresolved.
+        let gaps: Vec<str> = []
+        for code in names_of(mut db, "SELECT path || ' ' || uncertain FROM graph_files ORDER BY path")? { gaps.push(code.clone()) }
+        assert gaps == ["a.ts 0", "b.ts 0", "c.ts 2", "d.ts 3", "e.ts 2"]
+        assert GAPS[0] == "" && GAPS[2] == "scope" && GAPS[3] == "prototype"
+        // The shares of the files add up to the counters.
+        let p = preparation(mut db)?
+        let sums = db.query("SELECT sum(decls), sum(decisions), sum(steps), sum(bytes), sum(entries), max(largest) FROM graph_file_prep")?
+        let totals = [p.declarations, p.decisions, p.steps, p.bytes, p.entries, p.largest]
+        for i in 0..totals.len() { assert totals[i] > 0 && integer(sums, 0, i)?.to_u64() == totals[i] }
+        // No two are equal, so none can take the place of another.
+        let distinct: Set<u64> = Set.new()
+        for total in totals { distinct.insert(total) }
+        assert distinct.len() == 6
+    }
+}

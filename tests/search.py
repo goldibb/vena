@@ -358,6 +358,74 @@ def corrupt_name_index():
     index()
     assert db.read_bytes() == image
 
+    # An entry too many: insert a row and delete it while the index is hidden.
+    def hidden_index(change):
+        con = sqlite3.connect(db)
+        con.execute("pragma writable_schema=on")
+        entry_of_index = con.execute("select * from sqlite_master where name='graph_symbols_ord'").fetchone()
+        con.execute("delete from sqlite_master where name='graph_symbols_ord'")
+        con.commit()
+        con.close()
+        con = sqlite3.connect(db)
+        con.execute(change)
+        con.execute("pragma writable_schema=on")
+        con.execute("insert into sqlite_master values (?,?,?,?,?)", entry_of_index)
+        con.commit()
+        con.close()
+
+    extra = entry("g", "a.ts", 99)
+    with sqlite3.connect(db) as con:
+        con.execute("insert into graph_symbols select 99, file_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, id_hash, name, ? from graph_symbols where sym_id=?",
+                    (search_key("g", "a.ts", 9), first))
+    con.close()
+    hidden_index("delete from graph_symbols where sym_id=99")
+    damaged = db.read_bytes()
+    assert damaged.count(extra) == 1
+    for new in (extra, entry("g", "a.ts", first)):      # leads to no row, leads to a row that has its own entry
+        db.write_bytes(damaged.replace(extra, new))
+        for mode in ("--strict", "--snapshot-only"):
+            query("search", "f", mode, error="INDEX_UNAVAILABLE")
+        index()
+        assert query("search", "f")["results"] == healthy
+        with sqlite3.connect(db) as con:
+            assert con.execute("pragma integrity_check").fetchone() == ("ok",)
+        con.close()
+
+
+def lost_name_entry():
+    # The engine reads the table instead of an index with a few hundred matches,
+    # unless the query forbids it. Then nobody notices that the index is short.
+    count = 2000
+    write({"a.ts": "".join(f"function f{i:04}() {{}}\n" for i in range(count))})
+    index()
+    db = next(cache.glob("*.db"))
+    healthy = query("search", "f1999")["results"]
+    assert len(healthy) == 1
+    with sqlite3.connect(db) as con:
+        root_page, = con.execute("select rootpage from sqlite_master where name='graph_symbols_ord'").fetchone()
+    con.close()
+    image = bytearray(db.read_bytes())
+    size = int.from_bytes(image[16:18], "big")
+
+    def number_at(place, width=2):
+        return int.from_bytes(image[place:place+width], "big")
+
+    page = (root_page-1)*size
+    assert image[page] == 2
+    while image[page] == 2:             # the last child of an inner page
+        page = (number_at(page+8, 4)-1)*size
+    entries = number_at(page+3)
+    last = page+8+2*(entries-1)
+    assert image[page] == 10 and entries > 1 and number_at(last) == number_at(page+5)
+    image[page+3:page+5] = (entries-1).to_bytes(2, "big")
+    image[page+5:page+7] = image[last-2:last]
+    db.write_bytes(image)
+    for mode in ("--strict", "--snapshot-only"):
+        for name in ("f1999", "f0000"):
+            query("search", name, mode, error="INDEX_UNAVAILABLE")
+    index()
+    assert query("search", "f1999")["results"] == healthy
+
 
 def corrupt_facts_outside_page():
     write({"a.ts": "function f() {}", "b.ts": "function g() {}", "c.ts": "function f() {}", "d.ts": "function f() {}"})
@@ -540,8 +608,8 @@ def deep_offsets():
     write({f"{i:02}.ts": "function a() {}" for i in range(files)})
     index()
     db = next(cache.glob("*.db"))
-    # The names of all matches take 35 MB and their keys as much. A page walks
-    # over the sort index and holds none of the rows before it.
+    # The names of all matches take 35 MB and their keys as much. A page holds
+    # the numbers of the rows before it, not their names.
     with sqlite3.connect(db) as con:
         con.execute("delete from graph_symbols where flags & 1")
         for i in range(files):
@@ -678,7 +746,7 @@ def bidi_display():
             assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
 
 
-for scenario in (corrupt_page_boundary, corrupt_name_index, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+for scenario in (corrupt_page_boundary, corrupt_name_index, lost_name_entry, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, deep_offsets, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:

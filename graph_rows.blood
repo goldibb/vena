@@ -141,7 +141,9 @@ priv fn key_path(id: str) -> Option<str> {
 /// key, the hash and the duplicate flag follow from them and are compared.
 priv fn stored_symbols(mut db: bsqlite.Database, file: StoredFile) -> StoredSymbols needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query_params("SELECT sym_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, name, id_hash, search_ord FROM graph_symbols WHERE file_id = ? ORDER BY sym_id", [.Int(file.id)])?
-    if rows.len() != file.declarations + 1 || integer(rows, 0, 1)? != 0 { fail .Corrupt }
+    if rows.len() != file.declarations + 1 || !text_cell(rows, 0, 11)?.is_empty() { fail .Corrupt }
+    // The first row is the module, without flags, spans and name.
+    for col in 1..11 { if integer(rows, 0, col)? != 0 { fail .Corrupt } }
     let found = StoredSymbols { facts: FileFacts { pkg: file.pkg.clone(), conditional: file.conditional }, module: integer(rows, 0, 0)? }
     found.facts.declarations = Vec.with_capacity(file.declarations)
     let check = declaration_seal(file.path, file.pkg, file.conditional)
