@@ -235,6 +235,14 @@ class PublishTest(RefreshCase):
         self.assertEqual(again.stdout, "parsed=0 reused=2 removed=0\n")
         self.assert_untouched(self.cache, settled)
 
+    def test_full_publishes_empty_checkout(self):
+        self.assertEqual(self.discover().stdout, "parsed=0 reused=0 removed=0\n")
+        before = state(self.cache)
+        self.discover()
+        self.assert_untouched(self.cache, before)
+        self.assertEqual(self.discover("--full").stdout, "parsed=0 reused=0 removed=0\n")
+        self.assert_published(self.cache, before)
+
     def test_discover_list_switch_publishes(self):
         self.seed("discover")
         before = state(self.cache)
@@ -316,6 +324,9 @@ class RepairTest(RefreshCase):
     def test_repair_snapshot_missing(self):
         self.check_repair(damage_sql("delete from vena_snapshot"))
 
+    def test_repair_format(self):
+        self.check_repair(damage_sql("update vena_meta set format='vena-graph-explicit-v1'"))
+
     def test_repair_call_display(self):
         # The other call of the file keeps its display, so the file has two.
         self.check_repair(damage_sql("update vena_calls set display='zzz' where rowid=1"))
@@ -363,6 +374,13 @@ class RefusalTest(RefreshCase):
 
     def test_refuse_changed_seal(self):
         self.check_refusal(damage_sql("update graph_seals set digest='x' where ref=1"))
+
+    def test_refuse_scoped_index_as_db(self):
+        self.seed("discover")
+        before = state(self.cache)
+        proc = self.run_vena("index", "--db", db_file(self.cache), "a.ts", "b.ts", status=1)
+        self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\n"))
+        self.assert_untouched(self.cache, before)
 
     def check_lost_index(self, index, table, edit):
         self.seed("discover")
@@ -438,7 +456,7 @@ class FifoTest(RefreshCase):
 
 
 class CostTest(RefreshCase):
-    """Group 7: a no-op takes less than a quarter of the processor time of --full."""
+    """Group 7: work must not grow with the number of files times the size of the index."""
 
     def cost(self, *flags):
         # Processor time, because other checks run beside this one.
@@ -447,13 +465,15 @@ class CostTest(RefreshCase):
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         return after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
 
-    def test_noop_cost(self):
+    def test_refresh_cost(self):
         calls = "f();\n" * 20
         for i in range(400):
             self.write(f"f{i}.ts", f"function f() {{}}\nfunction g() {{\n{calls}}}\n")
         self.discover()
         noop, full = self.cost(), self.cost("--full")
         self.assertLess(noop, full / 4, f"no-op {noop:.3f}s, full {full:.3f}s")
+        # About 8 times. Reading a whole table again for every file makes it 24.
+        self.assertLess(full, noop * 15, f"no-op {noop:.3f}s, full {full:.3f}s")
 
 
 if __name__ == "__main__":
