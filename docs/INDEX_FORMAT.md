@@ -126,11 +126,19 @@ or many files are gone, the writer packs the file before it publishes it.
     too. A refresh with a list of files can stop with "mixed Go packages".
   - Two files that exchanged their `file_id` and so their uses. Older formats
     stored the path in each row.
+- **Wrong message.** If `graph_meta` lost its row, has two or names another root,
+  `callers` says "snapshot outside checkout" and MCP answers `STALE_INDEX`. Older
+  formats did the same. `search` and `symbol` report the damage.
 - **Not noticed in the graph tables.** A lost or altered row of `graph_decisions`,
   `graph_edges` or `graph_deps`, and altered values in `graph_file_prep`,
   `graph_files.uncertain` and the next free numbers. No reader uses these yet. A
   refresh after any edit and `index --full` write all of them again. A refresh
   without changes refuses edges that refer to a missing row.
+- **Not repaired in the graph tables.** A refresh without changes accepts a
+  `sym_id` below 1 in the row of a module without edges, and leaves the coverage
+  row of the old number. It also misses the smallest 64-bit number if the entry of
+  its index is lost too. Vena writes only numbers from 1. No answer of a command
+  changes, and `index --full` repairs both.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

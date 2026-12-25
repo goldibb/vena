@@ -195,7 +195,7 @@ class RefreshCase(unittest.TestCase):
         proc = self.discover("--full", status=(0, 1))
         if proc.returncode:
             path = db_file(self.cache)
-            self.assertEqual(proc.stderr, f"index failed: Error.Corrupt\nThis index cannot be repaired. Delete {path.resolve()} and run the command again.\n")
+            self.assertEqual(proc.stderr, f"index failed: Error.Corrupt\nThis index cannot be repaired. Delete {path.resolve()} and run vena index again.\n")
             path.unlink()
             self.discover("--full")
         self.assertIn("a.ts:1 f", self.run_vena("symbol", "f", "--cache", self.cache).stdout)
@@ -684,6 +684,43 @@ class ObsoleteTest(RefreshCase):
             proc = self.run_vena("callers", "f", "--cache", self.cache, status=1)
             self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + advice)
 
+    def test_damaged_format_hint(self):
+        """A format that Vena never wrote to this place still gets advice."""
+        self.seed()
+        damaged = "This index is damaged. " + CACHE_REBUILD
+        for change, advice in (("graph_meta set format=''", UNKNOWN + "DIR for --cache.\n"), ("vena_meta set format='vena-callers-v4'", damaged),
+                               ("graph_meta set format='vena-graph-v2', resolver=x'ff'", OLDER + CACHE_REBUILD)):
+            with self.subTest(change=change):
+                self.discover("--full")
+                original = db_file(self.cache).read_bytes()
+                damage_sql(f"update {change}")(db_file(self.cache))
+                for args, status in ((("search", "f"), 4), (("callers", "f"), 1)):
+                    self.assertTrue(self.run_vena(*args, "--cache", self.cache, status=status).stderr.endswith("\n" + advice))
+                db_file(self.cache).write_bytes(original)
+
+    def test_file_that_is_no_database(self):
+        """Not even --full can build it again, so the advice is another one."""
+        self.seed()
+        self.db_list("a.ts", "b.ts")
+        broken = [(lambda data: data[:-4096], "Truncated"), (lambda data: data[:500], "Truncated"), (lambda data: b"x" + data[1:], "InvalidHeader"), (lambda data: b"# notes\n"*200, "InvalidHeader")]
+        for folder, flag, refresh in ((self.cache, "--cache", self.discover), (self.base, "--db", lambda *a, **k: self.db_list(*a, "a.ts", "b.ts", **k))):
+            path = db_file(folder)
+            original = path.read_bytes()
+            advice = f"This index cannot be repaired. Delete {path.resolve()} and run vena index again.\n" if flag == "--cache" else "This file is damaged or is not an index. Name another FILE for --db.\n"
+            for damage, error in broken:
+                with self.subTest(flag=flag, error=error):
+                    path.write_bytes(damage(original))
+                    before = path.read_bytes()
+                    target = folder if flag == "--cache" else path
+                    self.assertEqual(self.run_vena("callers", "f", flag, target, status=1).stderr, f"cannot read index: Error.{error}\n{advice}")
+                    if flag == "--cache":
+                        self.assertTrue(self.run_vena("search", "f", flag, target, status=4).stderr.endswith("\n" + advice))
+                    for full in ((), ("--full",)):
+                        self.assertEqual(refresh(*full, status=1).stderr, f"index failed: Error.{error}\n{advice}")
+                    self.assertEqual(path.read_bytes(), before)
+            path.unlink()
+            self.assertEqual(refresh().stdout, "parsed=2 reused=0 removed=0\n")
+
     def test_other_resolver_hint(self):
         self.seed()
         damage_sql("update graph_meta set resolver='old'")(db_file(self.cache))
@@ -855,6 +892,18 @@ class UnreadableTest(RefreshCase):
                 damage_sql(f"update graph_files set {change} where file_id=1")(db_file(self.cache))
                 self.discover("--full")
                 self.assertEqual(image(self.cache), original)
+
+    def test_damaged_counts_are_restored(self):
+        """Also counts that are too large to add. The graph is built again."""
+        for column in ("decl_count", "site_count"):
+            for value in (0, -5, 2**63 - 1):
+                with self.subTest(column=column, value=value):
+                    self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                    self.seed()
+                    original = image(self.cache)
+                    damage_sql(f"update graph_files set {column}={value} where file_id=1")(db_file(self.cache))
+                    self.discover()
+                    self.assertEqual(image(self.cache), original)
 
     def test_unreadable_values_are_restored(self):
         def check(table, damage):

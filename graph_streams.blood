@@ -128,16 +128,17 @@ priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.F
 /// Detect lost tables, indexes and rows before a refresh reuses the graph. It
 /// reads the facts of every file later. Readers check the other rows.
 priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    match try { stored_preparation(mut db)? } {
-        .Ok(p) => {
-            let files = row_count(mut db, "files")?
-            let symbols = row_count(mut db, "symbols")?
-            row_count(mut db, "streams")? == p.entries && row_count(mut db, "coverage")? == symbols && row_count(mut db, "file_prep")? == files &&
-                number(mut db, "SELECT coalesce(sum(decl_count), 0) + count(*) FROM graph_files")? == symbols &&
-                number(mut db, "SELECT coalesce(sum(site_count), 0) FROM graph_files")? == row_count(mut db, "sites")?
-        },
-        .Err(e) => { if e is .Corrupt { false } else { fail e } },
-    }
+    try {
+        let p = stored_preparation(mut db)?
+        let files = row_count(mut db, "files")?
+        let symbols = row_count(mut db, "symbols")?
+        row_count(mut db, "streams")? == p.entries && row_count(mut db, "coverage")? == symbols && row_count(mut db, "file_prep")? == files &&
+            number(mut db, "SELECT coalesce(sum(decl_count), 0) + count(*) FROM graph_files")? == symbols &&
+            number(mut db, "SELECT coalesce(sum(site_count), 0) FROM graph_files")? == row_count(mut db, "sites")?
+    } catch { e => {
+        // A damaged count can be too large to add.
+        if e is .Corrupt || e is .IntegerOverflow { false } else { fail e }
+    } }
 }
 
 /// The counters, if the stored rows can be read.

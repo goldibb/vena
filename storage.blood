@@ -515,23 +515,35 @@ priv fn cached(scope: IndexScope, target: str, mut diag: Diagnostic) -> u8 needs
 priv fn remedy(scope: IndexScope, e: bsqlite.Error) -> str needs { std.sys.Fs } {
     let cached = !scope.root.is_empty()
     let rebuild = if cached { "vena index --cache DIR --full --discover, or the list of files instead of --discover" } else { "vena index --db FILE --full, then the list of files" }
-    if e is .Corrupt { return "This index is damaged. Build it again: $rebuild." }
+    let damaged = "This index is damaged. Build it again: $rebuild."
+    if e is .Corrupt { return damaged }
+    if e is .Truncated || e is .InvalidHeader { return replacement(scope) }
     if !(e is .Unsupported) { return "" }
     let (format, graph, resolver) = stored_formats(scope.path) ?? return ""
     if !cached && is_scoped_format(format) { return "This index was written with --cache. Name another FILE for --db." }
     if code_of(FORMAT_OBSOLETE, format) is .Some || code_of(GRAPH_OBSOLETE, graph) is .Some || (graph == GRAPH_FORMAT && resolver != GRAPH_RESOLVER) {
         return "An older version of Vena wrote this index. Build it again: $rebuild."
     }
-    if is_current_format(format) && (graph.is_empty() || graph == GRAPH_FORMAT) { return "" }
+    // Only --db writes this format, so in a cache it is not the one Vena wrote.
+    if cached && format == FORMAT_CALLERS { return damaged }
+    if is_current_format(format) && graph == GRAPH_FORMAT { return "" }
     "This version of Vena does not know the format of this index. Choose another ${if cached { "DIR for --cache" } else { "FILE for --db" }}."
 }
 
-// The format of the callers tables, and format and resolver of the graph if there is one.
+/// What the user can do about an index that --full cannot build again. The
+/// cache belongs to Vena, but FILE can be any file of the user.
+priv fn replacement(scope: IndexScope) -> str {
+    if scope.root.is_empty() { return "This file is damaged or is not an index. Name another FILE for --db." }
+    "This index cannot be repaired. Delete ${terminal_line(scope.path)} and run vena index again."
+}
+
+// The format of the callers tables, and format and resolver of the graph. A
+// file without a graph counts as current, and an unreadable resolver is empty.
 priv fn stored_formats(path: str) -> (str, str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(path)?
     defer bsqlite.Database.close(move db)
     let format = text_cell(db.query("SELECT format FROM vena_meta")?, 0, 0)?
-    if db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?.is_empty() { return (move format, "", "") }
+    if db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?.is_empty() { return (move format, GRAPH_FORMAT, GRAPH_RESOLVER) }
     let graph = db.query("SELECT format, resolver FROM graph_meta")?
-    (move format, text_cell(graph, 0, 0)?, text_cell(graph, 0, 1)?)
+    (move format, text_cell(graph, 0, 0)?, readable(graph, 0, 1)? ?? "")
 }

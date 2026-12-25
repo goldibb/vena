@@ -235,9 +235,7 @@ pub fn main() -> u8 {
                 diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
                 std.sys.Stdio.eprintln("index failed: $e")
                 // After --full only a new file is left to try.
-                let hint = if e is .Corrupt && args[3] == "--full" {
-                    "This index cannot be repaired. Delete ${terminal_line(scope.path)} and run the command again."
-                } else { remedy(scope, e) }
+                let hint = if e is .Corrupt && args[3] == "--full" { replacement(scope) } else { remedy(scope, e) }
                 if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
                 1
             } }
