@@ -18,7 +18,7 @@ db="$(mktemp -d)/index.db"
 - Refresh reads each file, checks a versioned SHA-256 digest and parses only changed or new inputs. Bump the format or extractor version for incompatible changes. The full option bypasses reuse. Counts describe parser work, not bytes read.
 - A transaction replaces the affected file rows, definitions and call candidates. The Go package check also covers reused rows. A failed parse closes the writer before commit. No source body is persisted. Paths, names, import specifiers and caller locations are sensitive.
 - A query opens the committed database as a reader, reads the manifest and looks up definitions and call candidates by name. Resolution uses current snapshot visibility and relative module paths. This preserves unresolved sites for later edits without storing final target IDs. Scoped reads also resolve paths. Neither mode parses source files during lookup. Results are explicitly unchecked against disk.
-- Limitations include full manifest scans, sequential writes, per-call inserts, a single Go package and the [Go](GO_PROBE.md) and [web](WEB_PROBE.md) resolution limits. The [fifth probe](CONCURRENCY_PROBE.md) adds directory isolation and concurrent publication. There is no filesystem snapshot, change watcher or power-loss guarantee.
+- Limitations include full manifest scans, sequential writes, a single Go package and the [Go](GO_PROBE.md) and [web](WEB_PROBE.md) resolution limits. The [fifth probe](CONCURRENCY_PROBE.md) adds directory isolation and concurrent publication. There is no filesystem snapshot, change watcher or power-loss guarantee.
 
 ## Evidence
 

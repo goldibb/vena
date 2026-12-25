@@ -67,7 +67,7 @@ cache="$(mktemp -d)"
 
 To discover Go, TypeScript and TSX files from the current directory, run `./vena index --cache "$cache" --discover --explain`. Repeat it to refresh. Read the [discovery policy and limits](docs/DISCOVERY.md) before scanning a checkout.
 
-In explicit mode, refresh with the **complete file list**. Vena reuses unchanged parser results and removes omitted files. Readers can use the previous index while a writer prepares the next one. Each refresh currently copies the database. See [concurrent reads and recovery](docs/CONCURRENCY_PROBE.md).
+In explicit mode, refresh with the **complete file list**. Vena reuses unchanged parser results and removes omitted files. Readers can use the previous index while a writer prepares the next one. Each refresh currently copies the database. An unchanged refresh publishes nothing. See [concurrent reads and recovery](docs/CONCURRENCY_PROBE.md).
 
 ## Find a function
 
@@ -138,6 +138,8 @@ python3 tests/regressions.py ./vena
 python3 tests/publish.py
 python3 tests/worktree.py ./vena
 python3 tests/concurrency.py ./vena
+python3 tests/refresh.py ./vena
+python3 tests/refresh_parity.py ./vena
 python3 tests/discovery.py ./vena
 python3 tests/graph.py ./vena
 python3 tests/graph_extensions.py ./vena
