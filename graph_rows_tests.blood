@@ -105,3 +105,23 @@ test "graph rows find the path inside a public ID" {
     assert key_path("0000000000000000000000000000000000000001ff") is .None
     assert key_path("000000000000000000000000000000000000000161") == .Some("a")
 }
+
+test "graph rows give each symbol its own number" {
+    provide { std.sys.Host, GoParser, WebParser } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        publish_graph(mut db, "/root", sample_state()?, "manifest")?
+        let rows = db.query("SELECT sym_id FROM graph_symbols ORDER BY sym_id")?
+        // Three modules, four functions of a.ts, two of a_linux.go and one of b.ts.
+        assert rows.len() == 10
+        let ids: Set<str> = Set.new()
+        for i in 0..rows.len() {
+            let sym = integer(rows, i, 0)?
+            let names: Map<i64, str> = Map.new()
+            let id = symbol_name(mut db, mut names, sym)?
+            assert symbol_number(mut db, mut names, id)? == sym && ids.insert(id.clone())
+        }
+        let names: Map<i64, str> = Map.new()
+        assert (try symbol_number(mut db, mut names, symbol_key("b.ts", FileFacts {}, "missing"))) is .Err(.Corrupt)
+    }
+}
