@@ -71,6 +71,19 @@ test "a refresh builds a graph with lost parts again" {
     }
 }
 
+test "index verification visits both endpoints of the signed integer range" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE sample(id INTEGER PRIMARY KEY, label TEXT NOT NULL)")?
+        let _ = db.exec("CREATE UNIQUE INDEX sample_label ON sample(label)")?
+        let by = Lookup { table: "sample", id: "id", key: "label", index: "sample_label" }
+        assert finds_rows(mut db, by)?
+        let _ = db.exec_params("INSERT INTO sample VALUES (?, 'first'), (0, 'middle'), (?, 'last')", [.Int(std.i64.MIN), .Int(std.i64.MAX)])?
+        assert finds_rows(mut db, by)?
+    }
+}
+
 test "graph numbers follow the paths and not the order of the inputs" {
     provide { std.sys.Host, WebParser, GoParser } {
         let dumps: Vec<str> = []

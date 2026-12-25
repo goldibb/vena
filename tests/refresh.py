@@ -68,11 +68,8 @@ def state(folder):
     return (st.st_ino, st.st_mtime_ns, p.read_bytes(), p.with_name(p.name + ".next").exists())
 
 
-def lose(path, index, table, where):
-    """Hide the index, add a row it does not know, then show it again.
-
-    After this, the table holds a duplicate row that the index cannot see.
-    """
+def insert_without_index(path, index, sql, values=()):
+    """Hide one index while inserting a row, then restore it without that entry."""
     db = sqlite3.connect(path, isolation_level=None)
     row = db.execute("select type,name,tbl_name,rootpage,sql from sqlite_master where name=?",
                      (index,)).fetchone()
@@ -80,7 +77,8 @@ def lose(path, index, table, where):
     db.execute("delete from sqlite_master where name=?", (index,))
     db.close()
     db = sqlite3.connect(path, isolation_level=None)
-    db.execute(f"insert into {table} select * from {table} where {where} limit 1")
+    result = db.execute(sql, values)
+    assert result.rowcount == 1
     db.execute("pragma writable_schema=on")
     db.execute("insert into sqlite_master values(?,?,?,?,?)", row)
     version, = db.execute("pragma schema_version").fetchone()
@@ -273,6 +271,26 @@ class PublishTest(RefreshCase):
                     self.assertIn(reason, error)
                     self.assertIn(r"a\u009b\u202e.ts", error)
 
+    def test_control_characters_in_input_errors(self):
+        prefix = "bad\x1b[31m\u009b\u202e\u2028"
+        loop = prefix + "-loop.ts"
+        (self.root / loop).symlink_to(loop)
+        name = prefix + ".ts"
+        self.write(name, "function f() {}\n")
+        other = "sub/" + prefix + ".go"
+        self.write("a.go", "package p\n")
+        self.write(other, "package p\n")
+        for reason, status, files in (
+                ("unsupported extension: ", 2, [prefix + ".txt"]),
+                ("cannot resolve ", 1, [loop]),
+                ("ambiguous or duplicate input: ", 2, [name, name]),
+                ("expected one Go directory: ", 2, ["a.go", other])):
+            for args in (("callers", "f"), ("index", "--cache", self.cache)):
+                with self.subTest(reason=reason, verb=args[0]):
+                    proc = self.run_vena(*args, *files, status=status)
+                    self.assertEqual(proc.stdout, "")
+                    self.assertEqual(proc.stderr, reason + json.dumps(files[-1]) + "\n")
+
     def test_removed_file_publishes(self):
         self.check_publish_then_noop(
             lambda: (self.root / "b.ts").unlink(),
@@ -396,13 +414,12 @@ class RepairTest(RefreshCase):
         self.assertEqual(image(self.cache), original)
 
     def test_repair_out_of_range_ids(self):
-        # The first module, last function and unresolved sites have no edges.
-        # Moving them outwards leaves the order and seals intact.
+        # Moving an endpoint outside the range leaves the order and seals intact.
         self.write("a.ts", "function a() { missing(); other() }\nfunction idle() {}\n")
         self.discover()
         original = image(self.cache)
         clean = db_file(self.cache).read_bytes()
-        for table, key in (("graph_symbols", "sym_id"), ("graph_sites", "site_id")):
+        for table, key in (("graph_files", "file_id"), ("graph_symbols", "sym_id"), ("graph_sites", "site_id")):
             for end, value in (("min", 0), ("min", -(2**63)), ("max", 2**63 - 1)):
                 with self.subTest(table=table, value=value):
                     db_file(self.cache).write_bytes(clean)
@@ -411,6 +428,30 @@ class RepairTest(RefreshCase):
                     self.assertEqual(image(self.cache), original)
                     with connect(self.cache) as db:
                         self.assertEqual(db.execute("pragma foreign_key_check").fetchall(), [])
+
+    def test_repair_lowest_file_number_with_lost_path_entry(self):
+        # Keep all references valid and lose just the entry of the smallest
+        # possible integer key. A scan that starts strictly above it skips it.
+        self.write("a.ts", "function f() {}\n")
+        self.write("b.ts", "function g() {}\n")
+        self.discover()
+        original = image(self.cache)
+        path = db_file(self.cache)
+        with connect(self.cache) as db:
+            row = db.execute("select * from graph_files where path='a.ts'").fetchone()
+            db.execute("delete from graph_files where file_id=?", (row[0],))
+            for table in ("graph_symbols", "graph_file_prep"):
+                db.execute(f"update {table} set file_id=? where file_id=?", (-(2**63), row[0]))
+        db.close()
+        insert_without_index(path, "graph_files_path", "insert into graph_files values (?,?,?,?,?,?,?,?,?,?,?)",
+                             (-(2**63), *row[1:]))
+        with connect(self.cache) as db:
+            self.assertEqual(db.execute("pragma foreign_key_check").fetchall(), [])
+            self.assertIn("missing from index graph_files_path", str(db.execute("pragma integrity_check").fetchall()))
+        self.discover()
+        self.assertEqual(image(self.cache), original)
+        with connect(self.cache) as db:
+            self.assertEqual(db.execute("pragma integrity_check").fetchall(), [("ok",)])
 
     def test_repair_snapshot_token(self):
         self.check_repair(damage_sql("update vena_snapshot set token='x'"))
@@ -583,7 +624,8 @@ class RefusalTest(RefreshCase):
         source = db_file(self.cache)
         target = fresh / source.name
         target.write_bytes(source.read_bytes())
-        lose(target, index, table, "file_id = (select file_id from vena_files where path like '%a.ts')")
+        insert_without_index(target, index, f"insert into {table} select * from {table} "
+                             "where file_id = (select file_id from vena_files where path like '%a.ts') limit 1")
         damaged = state(fresh)
         if edit:
             self.write("a.ts", "export function f() {}\nexport function g() { f() }\n// edit\n")
@@ -758,6 +800,17 @@ class ObsoleteTest(RefreshCase):
                 for args, status in ((("search", "f"), 4), (("callers", "f"), 1)):
                     self.assertTrue(self.run_vena(*args, "--cache", self.cache, status=status).stderr.endswith("\n" + advice))
                 db_file(self.cache).write_bytes(original)
+
+    def test_cache_with_database_only_format_and_no_graph_header(self):
+        self.seed()
+        damage_sql("update vena_meta set format='vena-callers-v4'", "delete from graph_meta")(db_file(self.cache))
+        before = state(self.cache)
+        for verb, status in (("callers", 1), ("search", 4), ("symbol", 4)):
+            with self.subTest(verb=verb):
+                proc = self.run_vena(verb, "f", "--cache", self.cache, status=status)
+                self.assertTrue(proc.stderr.endswith("\nThis index is damaged. " + CACHE_REBUILD), proc.stderr)
+        self.assert_untouched(self.cache, before)
+        self.check_advice()
 
     def test_repair_advice_escapes_the_cache_path(self):
         self.cache = self.base / "cache\u009b\u202e\u2028"
