@@ -332,6 +332,12 @@ def corrupt_name_index():
     for mode in ("--strict", "--snapshot-only"):
         query("search", "f", mode, error="INDEX_UNAVAILABLE")
         query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+    # The whole entry of a.ts in both places: it fits its row, and the count stays.
+    twice = entry.replace(key, search_key("f", "a.ts", 9)) + bytes([first])
+    assert image.count(twice) == 1
+    db.write_bytes(image.replace(entry + bytes([second]), twice))
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, error="INDEX_UNAVAILABLE")
 
 
 def corrupt_facts_outside_page():
