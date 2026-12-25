@@ -19,6 +19,7 @@ from collections import Counter
 from pathlib import Path
 
 from compact import caller_rows
+from stdio_client import close_client, start_client
 
 binary = Path(sys.argv[1]).resolve()
 
@@ -409,6 +410,27 @@ class RepairTest(RefreshCase):
                 self.run_vena("search", "f", "--cache", self.cache)
                 self.check_like_new()
 
+    def test_repair_added_site(self):
+        self.seed()
+        original = image(self.cache)
+        with sqlite3.connect(db_file(self.cache)) as db:
+            columns = [row[1] for row in db.execute("pragma table_info(graph_sites)")]
+        db.close()
+        copied = ",".join({"site_id": "999", "file_id": "999"}.get(name, name) for name in columns)
+        damage_sql(f"insert into graph_sites select {copied} from graph_sites limit 1")(db_file(self.cache))
+        self.discover()
+        self.assertEqual(image(self.cache), original)
+
+    def test_oversized_fact_leaves_no_empty_pages(self):
+        """No stream is stored only to be deleted again."""
+        self.write("a.ts", "export function " + "\\u0041"*150000 + "() {}\n")
+        for i in range(30):
+            self.write(f"m{i}.ts", "export function f() {}\nexport function g() {\n" + "  f()\n"*1000 + "}\n")
+        self.discover()
+        with connect(self.cache) as db:
+            self.assertEqual(db.execute("select count(*) from graph_streams").fetchone(), (0,))
+            self.assertEqual(db.execute("pragma freelist_count").fetchone(), (0,))
+
     def test_repair_row_that_its_indexes_still_know(self):
         """The rows of a table are counted in the table, however small an index is."""
         self.write("a.ts", "export function f() {}\nexport function g() {\n" + "  f()\n"*500 + "}\n")
@@ -448,10 +470,14 @@ class RefusalTest(RefreshCase):
         self.check_advice()
 
     def test_refuse_index_without_format_or_root(self):
-        for damage in ("delete from vena_meta", "insert into vena_meta select * from vena_meta", "delete from graph_meta", "update graph_meta set root='/x'"):
+        for damage in ("delete from vena_meta", "insert into vena_meta select * from vena_meta", "delete from graph_meta", "insert into graph_meta select * from graph_meta",
+                       "update graph_meta set root='/x'"):
             with self.subTest(damage=damage):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
                 self.check_refusal(damage_sql(damage))
+                damage_sql(damage)(db_file(self.cache))
+                proc = self.run_vena("search", "f", "--cache", self.cache, status=4)
+                self.assertTrue(proc.stderr.endswith("\nThis index is damaged. " + CACHE_REBUILD))
 
     def test_refuse_corrupt_index_page(self):
         self.check_refusal(damage_page("graph_deps_probe"))
@@ -840,6 +866,15 @@ class UnreadableTest(RefreshCase):
     def test_wrong_file_and_no_change(self):
         self.check_wrong_file(lambda: None, "parsed=2 reused=0 removed=0\n")
 
+    def test_wrong_file_in_an_empty_checkout(self):
+        for table, values in (("vena_defs", "99, 1, 'f'"), ("vena_calls", "99, 'f', 1, '', ''")):
+            with self.subTest(table=table):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.discover()
+                damage_sql(f"insert into {table} values ({values})")(db_file(self.cache))
+                self.discover()
+                self.check_like_new()
+
     def test_wrong_file_and_a_new_file(self):
         self.check_wrong_file(lambda: self.write("c.ts", "export function k() {}\n"), "parsed=3 reused=0 removed=0\n")
 
@@ -856,6 +891,15 @@ class UnreadableTest(RefreshCase):
         proc = self.run_vena("callers", name, *where, status=status)
         return proc.stdout if status == 0 else proc.stderr
 
+    def mcp_callers(self, name, flag, target):
+        proc, timer, send, call = start_client(binary, target, flag, self.root)
+        try:
+            send("initialize", 1, {"protocolVersion": "2025-11-25"})
+            send("notifications/initialized")
+            return call(name)
+        finally:
+            close_client(proc, timer)
+
     def test_lost_file_row(self):
         """Callers refuse the index. A refresh must not store the uses of the file twice."""
         for name in ("a.ts", "b.ts"):
@@ -869,6 +913,7 @@ class UnreadableTest(RefreshCase):
                     damage_sql(f"delete from vena_files where path like '%{name}'")(db_file(folder))
                     rebuild = CACHE_REBUILD if mode == "--cache" else DB_REBUILD
                     self.assertEqual(self.callers("f", *where, status=1), "cannot read index: Error.Corrupt\nThis index is damaged. " + rebuild)
+                    self.assertEqual(self.mcp_callers("f", *where)["error"], "INDEX_UNAVAILABLE")
                     self.run_vena("index", *where, "a.ts", "b.ts")
                     self.assertEqual(self.callers("f", *where), "a.ts:2 g\nb.ts:2 h\n")
                     for unused in ("g", "h"):
@@ -883,6 +928,7 @@ class UnreadableTest(RefreshCase):
                     self.seed()
                     damage_sql(f"update vena_files set {change.format(name)} where path like '%{name}'")(db_file(self.cache))
                     self.assertIn("Error.Corrupt", self.callers("f", "--cache", self.cache, status=1))
+                    self.assertEqual(self.mcp_callers("f", "--cache", self.cache)["error"], "INDEX_UNAVAILABLE")
                     self.discover()
                     self.check_like_new()
 

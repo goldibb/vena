@@ -260,6 +260,8 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
         declared.push(add_symbols(mut db, mut batch, mut ext, mut symbols, path, state.files.get_view(path) ?? fail .Corrupt)?)
         parts.push(close_part(mut ext.p, before))
     }
+    // A share forgets the largest fact before it, which can end the streams already.
+    ext.full = !within_limits(ext.p)
     for i in 0..paths.len() {
         let path = paths[i]
         let facts = state.files.get_view(path) ?? fail .Corrupt

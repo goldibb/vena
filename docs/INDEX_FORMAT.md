@@ -82,10 +82,11 @@ of every table that refer to a missing one. The tests also run
   goes into the hashes of stream and coverage rows. Stage 4 can then compute
   those without the ID.
 - **Rows of streams and coverage** carry a hash that includes the public IDs
-  behind their numbers. A row that points to another symbol fails. A row whose
-  tag, endpoint or key changed to another valid one is missing from its own
-  stream without an error, and fails in the stream it moved to. No command reads
-  streams yet.
+  behind their numbers. A row that points to another symbol fails. A row is
+  missing from its own stream without an error if its tag, endpoint or key was
+  altered, or if its entry in the sort index was. The older format noticed that.
+  Another stream does not show the row either: it stops with an error. No command
+  reads streams yet.
 - **Lost rows** show in counts: per file for declarations and uses, in
   `graph_preparation` for streams. A cursor counts the streams in the table and
   through the sort index. That needs `INDEXED BY`, as the engine otherwise reads
@@ -94,7 +95,7 @@ of every table that refer to a missing one. The tests also run
 - **Sort keys** of all symbols have one digest, `graph_meta.sort_digest`, over
   the keys in the order of `sym_id`. A lookup computes it again from the table.
   A search by name also counts there how many keys match and how many come before
-  its last hit. Whatever is wrong with the sort index, an answer is
+  its first and last hit. Whatever is wrong with the sort index, an answer is
   then complete and in order, or an error.
 - **Search** verifies the facts of the files it returns. By owner decision of
   2026-12-25 it does not read other files. Damage to them that leaves the sort
@@ -122,8 +123,8 @@ of every table that refer to a missing one. The tests also run
 - **Not noticed in the graph tables.** A lost or altered row of `graph_decisions`,
   `graph_edges` or `graph_deps`, and altered values in `graph_file_prep`,
   `graph_files.uncertain` and the next free numbers. No reader uses these yet. A
-  refresh after any edit and `index --full` write all of them again. If an
-  altered row refers to a missing one, a refresh without changes fails.
+  refresh after any edit and `index --full` write all of them again. A refresh
+  without changes refuses edges that refer to a missing row.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

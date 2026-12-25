@@ -383,7 +383,7 @@ def corrupt_name_index():
         con.close()
 
     extra = entry("g", "a.ts", 99)
-    for key in (search_key("g", "a.ts", 9), "g", 1):
+    for key in (search_key("g", "a.ts", 9), "g", 7654321):
         db.write_bytes(image)
         with sqlite3.connect(db) as con:
             con.execute("insert into graph_symbols select 99, file_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, id_hash, name, ? from graph_symbols where sym_id=?",
@@ -393,13 +393,19 @@ def corrupt_name_index():
         damaged = db.read_bytes()
         assert damaged.count(extra) == isinstance(key, bytes)
         # The entry leads to no row, or to a row that has its own.
-        for new in (extra, entry("g", "a.ts", first)) if isinstance(key, bytes) else (extra,):
-            db.write_bytes(damaged.replace(extra, new))
+        if isinstance(key, bytes):
+            other = damaged.replace(extra, entry("g", "a.ts", first))
+        else:
+            old = bytes([3, 15, 1]) + b"g" + bytes([99]) if key == "g" else bytes([3, 3, 1]) + key.to_bytes(3, "big") + bytes([99])
+            assert damaged.count(old) == 1
+            other = damaged.replace(old, old[:-1] + bytes([first]))
+        for content in (damaged, other):
+            db.write_bytes(content)
             # No function is called g. The engine compares a key with the row
             # its entry leads to, and stops at an entry without a row.
             for mode in ("--strict", "--snapshot-only"):
                 assert query("search", "f", mode)["results"] == healthy
-                if new == extra and isinstance(key, bytes):
+                if content == damaged and isinstance(key, bytes):
                     query("search", "g", mode, error="INDEX_UNAVAILABLE")
                 else:
                     assert query("search", "g", mode)["results"] == []
@@ -488,6 +494,44 @@ def lost_name_entry():
         assert first["omitted"] == count-20 and [hit["name"] for hit in last["results"]] == ["f1997", "f1998", "f1999"]
     index()
     assert query("search", "f1999")["results"] == healthy
+
+
+def repeated_row_on_earlier_page():
+    # The entry of f190 leads to f127. The engine sorts up to 256 rows itself
+    # and then returns f127 twice, which moves f189 to the place of f190.
+    write({"a.ts": "".join(f"function f{i:03}() {{}}\n" for i in range(200))})
+    index()
+    db = next(cache.glob("*.db"))
+    token = query("search", "f")["snapshot"]
+    with sqlite3.connect(db) as con:
+        rows = {name: (sym, bytes(key)) for name, sym, key in con.execute("select name, sym_id, search_ord from graph_symbols")}
+    con.close()
+
+    def entry(key, sym):
+        return bytes([3, 12 + 2*len(key), 2]) + key + sym.to_bytes(2, "big")
+
+    sym, key = rows["f190"]
+    image = db.read_bytes()
+    assert image.count(entry(key, sym)) == 1
+    db.write_bytes(image.replace(entry(key, sym), entry(key, rows["f127"][0])))
+    for mode in ("--strict", "--snapshot-only"):
+        query("search", "f", mode, "--limit", "100", "--offset", "190", "--snapshot", token, error="INDEX_UNAVAILABLE")
+
+
+def moved_key_border():
+    # The first byte of a key goes to the end of the one before it.
+    write({"a.ts": "function alpha() {}", "b.ts": "function beta() {}"})
+    index()
+    db = next(cache.glob("*.db"))
+    with sqlite3.connect(db) as con:
+        keys = [bytes(key) for key, in con.execute("select search_ord from graph_symbols order by sym_id")]
+    con.close()
+    assert len(keys) == 4
+    alter(db, "update graph_symbols set search_ord=? where sym_id=3", keys[2] + keys[3][:1])
+    alter(db, "update graph_symbols set search_ord=? where sym_id=4", keys[3][1:])
+    for mode in ("--strict", "--snapshot-only"):
+        for command in ("search", "symbol"):
+            query(command, "beta", mode, error="INDEX_UNAVAILABLE")
 
 
 def corrupt_facts_outside_page():
@@ -805,7 +849,7 @@ def bidi_display():
             assert chr(code) not in output and f"a\\u{code:04x}b.ts" in output, hex(code)
 
 
-for scenario in (corrupt_page_boundary, corrupt_name_index, lost_name_entry, altered_sort_key, lost_path_entry, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
+for scenario in (corrupt_page_boundary, corrupt_name_index, lost_name_entry, repeated_row_on_earlier_page, moved_key_border, altered_sort_key, lost_path_entry, corrupt_facts_outside_page, bidi_display, lookup_and_refresh, inventory_and_safe_reads, numeric_order,
                  concurrent_publication, page_limits, deep_offsets, grouping_and_signatures,
                  oversized_and_invalid_storage):
     with tempfile.TemporaryDirectory() as tmp:

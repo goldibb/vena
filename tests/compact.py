@@ -156,5 +156,5 @@ def reseal(db, path):
         return hashlib.sha256((text + "".join("%d%s" % (n, compact(fact)) for n, fact in facts)).encode()).hexdigest()
     db.execute("UPDATE graph_files SET decl_seal = ?, site_seal = ?, decl_count = ?, site_count = ? WHERE file_id = ?",
                (seal("declarations:%s:%s" % (str(bool(conditional)).lower(), pkg), declared), seal("sites", used), len(declared), len(used), file))
-    keys = b"".join(bytes(key) for key, in db.execute("SELECT search_ord FROM graph_symbols ORDER BY sym_id"))
+    keys = b"".join(len(key).to_bytes(8, "big") + bytes(key) for key, in db.execute("SELECT search_ord FROM graph_symbols ORDER BY sym_id"))
     db.execute("UPDATE graph_meta SET sort_digest = ?", (hashlib.sha256(keys).hexdigest(),))

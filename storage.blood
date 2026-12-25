@@ -326,7 +326,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     if !root.is_empty() && !state.rebuild && state.previous == manifest && !complete_lookups(mut db)? { state.rebuild = true }
     // Closing the copy unpublished then leaves the index as it is.
     changed = parsed + removed > 0 || respelled || prior != format || snapshot.len() != 1 ||
-        readable(snapshot, 0, 0)? != .Some(token.clone()) || readable(snapshot, 0, 1)? != .Some(root.clone()) || state.rebuild || state.previous != manifest
+        readable(snapshot, 0, 0)? != .Some(token.clone()) || readable(snapshot, 0, 1)? != .Some(root.clone()) || prepared.rebuild || state.rebuild || state.previous != manifest
     if changed {
         let _ = db.exec_params("UPDATE vena_meta SET format = ?", [sql_text(format)])?
         let _ = db.exec("DELETE FROM vena_snapshot")?
@@ -399,23 +399,31 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     let start = if diag.start != 0 { std.sys.Clock.now() } else { 0u64 }
     if automatic && scope.root.is_empty() { return .None }
     let manifest = db.query("SELECT file_id, path, digest, display, pkg FROM vena_files")?
-    let sources: Map<str, str> = Map.new()
-    if automatic && strict {
-        let current = discover(mut diag.data) ?? return .None
-        sources = move current.sources
-        if sources.len() != manifest.len() { return .None }
-    }
     let by_id: Map<i64, FileRow> = Map.new()
     let identity: Vec<str> = []
     let packages: Map<str, str> = Map.new()
     for i in 0..manifest.len() {
         let file_id = integer(manifest, i, 0)?
         let file = text_cell(manifest, i, 1)?
+        let display = text_cell(manifest, i, 3)?
+        identity.push(input_identity(file, text_cell(manifest, i, 2)?, display))
+        by_id.insert(file_id, FileRow { path: file.clone(), display: move display })
+        files.insert(std.path.normalize(file))
+        if automatic { packages.insert(file.clone(), text_cell(manifest, i, 4)?) }
+    }
+    // No file is lost, and none has another path than when it was read. Only
+    // then is a path of the index good enough to open.
+    if input_token(mut identity, automatic) != token { fail .Corrupt }
+    let sources: Map<str, str> = Map.new()
+    if automatic && strict {
+        let current = discover(mut diag.data) ?? return .None
+        sources = move current.sources
+        if sources.len() != manifest.len() { return .None }
+    }
+    for i in 0..manifest.len() {
+        let file = text_cell(manifest, i, 1)?
         if !automatic && !scoped_input(file, scope.root) { return .None }
-        if automatic {
-            if !is_within(file, scope.root) || std.path.normalize(file) != file { return .None }
-            packages.insert(file.clone(), text_cell(manifest, i, 4)?)
-        }
+        if automatic && (!is_within(file, scope.root) || std.path.normalize(file) != file) { return .None }
         if strict {
             let src = if automatic {
                 sources.lookup(std.path.relative(scope.root, file)) ?? return .None
@@ -423,13 +431,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
             let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
             if text_cell(manifest, i, 2)? != "v3.1:$hash" { return .None }
         }
-        let display = text_cell(manifest, i, 3)?
-        identity.push(input_identity(file, text_cell(manifest, i, 2)?, display))
-        by_id.insert(file_id, FileRow { path: file.clone(), display: move display })
-        files.insert(std.path.normalize(file))
     }
-    // No file is lost, and none has another path than when it was read.
-    if input_token(mut identity, automatic) != token { fail .Corrupt }
     if start != 0 { diag.data.manifest_ns = std.sys.Clock.now() - start }
     // Disk drift takes precedence. A stale client must never scan another generation.
     if expected is .Some(previous) {

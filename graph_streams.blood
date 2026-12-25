@@ -133,7 +133,8 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
             let files = row_count(mut db, "files")?
             let symbols = row_count(mut db, "symbols")?
             row_count(mut db, "streams")? == p.entries && row_count(mut db, "coverage")? == symbols && row_count(mut db, "file_prep")? == files &&
-                number(mut db, "SELECT coalesce(sum(decl_count), 0) + count(*) FROM graph_files")? == symbols
+                number(mut db, "SELECT coalesce(sum(decl_count), 0) + count(*) FROM graph_files")? == symbols &&
+                number(mut db, "SELECT coalesce(sum(site_count), 0) FROM graph_files")? == row_count(mut db, "sites")?
         },
         .Err(e) => { if e is .Corrupt { false } else { fail e } },
     }
@@ -214,12 +215,11 @@ priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Op
         // Plain columns only: a subquery would make the engine read the whole rest of the stream.
         let rows = db.query_params("SELECT file_id, peer_sym, row_hash, site_ord FROM graph_streams WHERE tag = ? AND endpoint_sym = ? AND probe_key = ? AND site_ord > ? ORDER BY site_ord LIMIT $STREAM_PAGE",
             [.Int(cursor.tag), .Int(cursor.endpoint), sql_text(cursor.key), .Blob(cursor.last.clone())])?
-        cursor.page.clear()
+        // After a refused row the cursor must not show the rows before it.
+        let page: Vec<StreamEntry> = []
+        for i in 0..rows.len() { page.push(stream_entry(mut db, mut cursor, rows, i)?) }
+        cursor.page = move page
         cursor.at = 0
-        for i in 0..rows.len() {
-            let entry = stream_entry(mut db, mut cursor, rows, i)?
-            cursor.page.push(move entry)
-        }
         cursor.ended = rows.len() < STREAM_PAGE
         if rows.is_empty() { return .None }
     }

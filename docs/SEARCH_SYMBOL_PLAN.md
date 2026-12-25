@@ -55,7 +55,8 @@ common options = [--json] [--strict | --snapshot-only] [--snapshot TOKEN]
   for symbol targets. Accept 1–32768 bytes after the prefix, even-length
   lowercase hex with optional single `@N` suffix (canonical unsigned decimal
   u32). Reject malformed IDs. A syntactically valid absent key is a miss. Strip only
-  the prefix and bind the entire key, never decode a path or retry as a name.
+  the prefix. The path in the key only finds the file, then the entire key must
+  equal the ID of a symbol in it. Never retry as a name.
   Raw unprefixed strings use name rules. No ID truncation or abbreviation.
 - Token is 64 lowercase hex characters. Limit defaults to 20, range 1–100.
   Offset defaults to 0, range 0–2147483647. Accept ASCII decimal digits only,
@@ -141,7 +142,7 @@ D1-a).
   miss both read at most one file. No lookup reads uses.
 - **What stops a lookup.** A lost or added declaration of any file and an altered
   sort key, by a digest of all keys. A name lookup also counts the keys that
-  match and those before its last hit. An index entry that is missing or leads
+  match and those before its first and last hit. An index entry that is missing or leads
   elsewhere therefore gives `INDEX_UNAVAILABLE`, never a shorter answer.
 - **What is not noticed.** Other damage in a file that is not on the page. It does
   not change the answer. The next refresh reads the facts of every file.

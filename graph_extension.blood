@@ -38,7 +38,7 @@ priv fn count_gap(mut gaps: Gaps, relation: str, outcome: str) {
 
 // Hold no rows once the image is over a limit. Counting goes on.
 priv fn push_row(mut ext: Extension, move row: StreamRow) {
-    if within_limits(ext.p) { ext.rows.push(move row) } else { ext.rows.clear() }
+    if !ext.full && within_limits(ext.p) { ext.rows.push(move row) } else { ext.rows.clear() }
 }
 
 priv fn extend_decision(mut ext: Extension, symbols: Symbols, site: UseSite, refs: SiteRefs, relation: str, d: Decision) fails { bsqlite.Error } {

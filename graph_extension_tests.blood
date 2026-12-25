@@ -674,6 +674,23 @@ test "extension cursors refuse malformed and disordered rows with a matching has
     }
 }
 
+test "extension cursors show no row of a refused page" {
+    provide { std.sys.Host } {
+        let db = stream_db([call_row("outgoing", 2, 9), call_row("outgoing", 2, 109)])?
+        defer bsqlite.Database.close(move db)
+        let id = id_of(mut db, 2)?
+        assert db.exec_params("UPDATE graph_streams SET row_hash = row_hash + 1 WHERE stream_id = 2", [])? == 1
+        let cursor = open_stream(mut db, "outgoing", id)?
+        for _ in 0..2 { assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt) }
+    }
+}
+
+test "extension holds no rows after a limit" {
+    let ext = Extension { full: true }
+    push_row(mut ext, call_row("outgoing", 2, 9))
+    assert ext.rows.is_empty()
+}
+
 test "extension readers refuse a stream whose reference moved" {
     provide { std.sys.Host } {
         // Lose the number of the function of a.ts, or trade it with the one of

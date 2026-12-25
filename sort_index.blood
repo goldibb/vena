@@ -1,14 +1,13 @@
 namespace vena
 
 /// Which sort keys to count: those from lo up to but not including hi, and
-/// among them those before the last row of a page.
-priv struct KeyRange { lo: Vec<u8> = [], hi: Vec<u8> = [], last: Vec<u8> = [] }
+/// among them those before the first and before the last row of a page.
+priv struct KeyRange { lo: Vec<u8> = [], hi: Vec<u8> = [], first: Vec<u8> = [], last: Vec<u8> = [] }
 
-priv struct KeyScan { digest: str, symbols: u64 = 0, matches: u64 = 0, before_last: u64 = 0 }
+priv struct KeyScan { digest: str, symbols: u64 = 0, matches: u64 = 0, before_first: u64 = 0, before_last: u64 = 0 }
 
 /// Read the sort key of every symbol from the table, not from the sort index.
-/// Keys end with a fixed length after a zero byte, so the digest of all keys
-/// in a row keeps their borders.
+/// The digest covers the length of each key, so no byte can move to the next.
 priv fn scan_keys(mut db: bsqlite.Database, range: KeyRange) -> KeyScan needs { std.sys.Fs } fails { bsqlite.Error } {
     let keys = db.prepare("SELECT search_ord FROM graph_symbols ORDER BY sym_id")?
     let scan = try { read_keys(mut db, mut keys, range)? }
@@ -22,10 +21,14 @@ priv fn read_keys(mut db: bsqlite.Database, mut keys: bsqlite.Statement, range: 
     while keys.step(mut db)? is .Row {
         let cell = keys.column(0)?
         let key = cell.as_blob() ?? fail .Corrupt
+        let size = std.bytes.Bytes.new()
+        size.push_u64_be(key.len())
+        hash.update(size.view_of())
         hash.update(key)
         scan.symbols += 1
         if key_before(key, range.lo.view_of()) || !key_before(key, range.hi.view_of()) { continue }
         scan.matches += 1
+        if key_before(key, range.first.view_of()) { scan.before_first += 1 }
         if key_before(key, range.last.view_of()) { scan.before_last += 1 }
     }
     scan.digest = std.enc.hex_32(hash.finish())
@@ -74,7 +77,7 @@ priv fn finds_rows(mut db: bsqlite.Database, by: Lookup) -> bool needs { std.sys
 
 /// The number of rows, if the search finds each of them by its key.
 priv fn count_found(mut db: bsqlite.Database, mut find: bsqlite.Statement, by: Lookup) -> Option<u64> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let last: i64 = 0
+    let last = std.i64.MIN
     let seen: u64 = 0
     while true {
         let rows = db.query_params("SELECT ${by.id}, ${by.key} FROM ${by.table} WHERE ${by.id} > ? ORDER BY ${by.id} LIMIT 1000", [.Int(last)])?
