@@ -57,8 +57,9 @@ test "forget deletes only inside the range" {
         defer bsqlite.Database.close(move db)
         let extents = narrow_extents(mut db)?
         forget(mut db, mut extents, "a.ts")?
-        let rows = db.query("SELECT group_concat(rowid) FROM vena_calls")?
-        assert text_cell(rows, 0, 0)? == "1,3,5"
+        let rows = db.query("SELECT rowid FROM vena_calls ORDER BY rowid")?
+        assert rows.len() == 3
+        assert int_cell(rows, 0, 0)? == 1 && int_cell(rows, 1, 0)? == 3 && int_cell(rows, 2, 0)? == 5
     }
 }
 
@@ -70,7 +71,8 @@ test "refresh_displays writes only inside the range" {
         let displays: Map<str, str> = Map.new()
         displays.insert("a.ts", "new")
         assert refresh_displays(mut db, mut extents, displays)?
-        let rows = db.query("SELECT group_concat(rowid) FROM vena_calls WHERE display = 'new'")?
-        assert text_cell(rows, 0, 0)? == "2,4"
+        let rows = db.query("SELECT rowid FROM vena_calls WHERE display = 'new' ORDER BY rowid")?
+        assert rows.len() == 2
+        assert int_cell(rows, 0, 0)? == 2 && int_cell(rows, 1, 0)? == 4
     }
 }
