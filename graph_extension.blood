@@ -126,6 +126,37 @@ priv fn coverage_text(item: Coverage) -> str {
 /// Bind the counts of a symbol to its public ID, by the hash of that ID.
 priv fn coverage_hash(id_hash: i64, gaps: str) -> i64 { hash64("$id_hash:$gaps") }
 
+/// The coverage of the symbol with this public ID.
+priv fn graph_coverage(mut db: bsqlite.Database, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !valid_schema(mut db)? { fail .Corrupt }
+    let names: Map<i64, str> = Map.new()
+    let sym = symbol_number(mut db, mut names, id)?
+    stored_coverage(mut db, sym, id)?
+}
+
+/// Read and verify one row. Its hash proves that the number belongs to the ID.
+priv fn stored_coverage(mut db: bsqlite.Database, sym: i64, id: str) -> Coverage needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query_params("SELECT row_hash, gaps FROM graph_coverage WHERE sym_id = ?", [.Int(sym)])?
+    if rows.len() != 1 { fail .Corrupt }
+    let gaps = text_cell(rows, 0, 1)?
+    if integer(rows, 0, 0)? != coverage_hash(hash64(id), gaps) { fail .Corrupt }
+    let n = std.json.decode<Vec<u64>>(gaps) ?? fail .Corrupt
+    if n.len() != 15 { fail .Corrupt }
+    let item = Coverage { incoming: gaps_at(n, 0), outgoing: gaps_at(n, 5), shared: gaps_at(n, 10) }
+    if coverage_text(item) != gaps || !covers(item.incoming, item.shared) || !covers(item.outgoing, item.shared) { fail .Corrupt }
+    move item
+}
+
+priv fn gaps_at(n: Vec<u64>, at: u64) -> Gaps {
+    Gaps { missing: n[at], ambiguous: n[at + 1], excluded: n[at + 2], unsupported: n[at + 3], other_roles: n[at + 4] }
+}
+
+// Shared gaps are counted on both sides, so neither side can hold fewer.
+priv fn covers(side: Gaps, shared: Gaps) -> bool {
+    shared.missing <= side.missing && shared.ambiguous <= side.ambiguous && shared.excluded <= side.excluded &&
+        shared.unsupported <= side.unsupported && shared.other_roles <= side.other_roles
+}
+
 priv fn site_key(site: UseSite) -> str {
     "${site.start}:${site.stop}:${site.role}"
 }

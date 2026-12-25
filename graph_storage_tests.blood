@@ -50,7 +50,7 @@ test "a refresh refuses the graph of another root or an unknown format" {
 test "a refresh builds a graph with lost parts again" {
     provide { std.sys.Host, WebParser, GoParser } {
         let intact: Vec<str> = []
-        for sql in ["DROP INDEX graph_symbols_ord", "DROP TABLE graph_deps", "DELETE FROM graph_streams WHERE stream_id = 1", "DELETE FROM graph_coverage WHERE sym_id = 1",
+        for sql in ["DROP INDEX graph_symbols_ord", "DROP TABLE graph_deps", "DROP TABLE graph_file_prep", "DELETE FROM graph_streams WHERE stream_id = 1", "DELETE FROM graph_coverage WHERE sym_id = 1",
             "DELETE FROM graph_symbols WHERE sym_id = 2", "DELETE FROM graph_file_prep WHERE file_id = 1", "DELETE FROM graph_files WHERE file_id = 1", "DELETE FROM graph_preparation",
             "UPDATE graph_preparation SET counters = replace(counters, '\"steps\":', '\"steps\":1')"] {
             let db = bsqlite.Database.open_memory_rw()?

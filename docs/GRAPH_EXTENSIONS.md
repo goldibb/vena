@@ -135,7 +135,12 @@ covers tag, endpoint, key and use. A hash binds the row to these and to the
 public IDs behind its numbers. An altered name or number therefore fails with
 Corrupt instead of relabeling rows, and a lost row fails the count when a cursor
 opens. Readers check schema, counters, hash and order on the rows they visit.
-They do not audit unrelated rows.
+They do not audit unrelated rows. A row whose tag, endpoint or key was altered
+stands in another stream. The cursor of that stream refuses it, and its own
+stream lacks it without an error.
+
+A cursor reads 32 rows at a time. It verifies the whole file of each symbol it
+names and keeps the public IDs of these files until it is dropped.
 
 Owner decision of 2026-12-24: the digests protect the local database against
 accidental damage, such as a crash, a torn write or a bug. A deliberate edit

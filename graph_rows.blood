@@ -25,8 +25,9 @@ priv fn yes_no(rows: bsqlite.RowSet, i: u64, col: u64) -> bool fails { bsqlite.E
     n == 1
 }
 
-priv fn stored_files(mut db: bsqlite.Database) -> Vec<StoredFile> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let rows = db.query("SELECT file_id, path, digest, extractor, pkg, conditional, decl_count, site_count, decl_seal, site_seal FROM graph_files ORDER BY file_id")?
+priv const FILE_QUERY: str = "SELECT file_id, path, digest, extractor, pkg, conditional, decl_count, site_count, decl_seal, site_seal FROM graph_files"
+
+priv fn file_rows(rows: bsqlite.RowSet) -> Vec<StoredFile> fails { bsqlite.Error } {
     let files: Vec<StoredFile> = []
     for i in 0..rows.len() {
         files.push(StoredFile { id: integer(rows, i, 0)?, path: text_cell(rows, i, 1)?, digest: text_cell(rows, i, 2)?,
@@ -35,6 +36,10 @@ priv fn stored_files(mut db: bsqlite.Database) -> Vec<StoredFile> needs { std.sy
             decl_seal: text_cell(rows, i, 8)?, site_seal: text_cell(rows, i, 9)? })
     }
     move files
+}
+
+priv fn stored_files(mut db: bsqlite.Database) -> Vec<StoredFile> needs { std.sys.Fs } fails { bsqlite.Error } {
+    file_rows(db.query("$FILE_QUERY ORDER BY file_id")?)?
 }
 
 /// Digest of the facts of one file in stored order. Add each fact once, with
@@ -161,6 +166,35 @@ priv fn stored_symbols(mut db: bsqlite.Database, file: StoredFile) -> StoredSymb
         found.ids.push(move id)
     }
     move found
+}
+
+/// Read the symbols of the one file in rows and add their public IDs to names.
+priv fn named_symbols(mut db: bsqlite.Database, mut names: Map<i64, str>, rows: bsqlite.RowSet) -> StoredSymbols needs { std.sys.Fs } fails { bsqlite.Error } {
+    let files = file_rows(rows)?
+    if files.len() != 1 { fail .Corrupt }
+    let symbols = stored_symbols(mut db, files[0])?
+    names.insert(symbols.module, symbols.module_id.clone())
+    for (sym, at) in symbols.places.entries() { names.insert(sym, symbols.ids[at].clone()) }
+    move symbols
+}
+
+/// The number of the symbol with this public ID. Names gets all symbols of its file.
+priv fn symbol_number(mut db: bsqlite.Database, mut names: Map<i64, str>, id: str) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let path = key_path(id) ?? fail .Corrupt
+    let rows = db.query_params("$FILE_QUERY WHERE path = ?", [sql_text(path)])?
+    let symbols = named_symbols(mut db, mut names, rows)?
+    if symbols.module_id == id { return symbols.module }
+    for (sym, at) in symbols.places.entries() { if symbols.ids[at] == id { return sym } }
+    fail .Corrupt
+}
+
+/// The public ID of the symbol with this number. Names holds whole files, so a
+/// reader that keeps it reads no file twice.
+priv fn symbol_name(mut db: bsqlite.Database, mut names: Map<i64, str>, sym: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    if names.lookup(sym) is .Some(id) { return id }
+    let rows = db.query_params("$FILE_QUERY WHERE file_id = (SELECT file_id FROM graph_symbols WHERE sym_id = ?)", [.Int(sym)])?
+    let _ = named_symbols(mut db, mut names, rows)?
+    names.lookup(sym) ?? fail .Corrupt
 }
 
 /// Read and verify the facts of a file as the extractor returned them.

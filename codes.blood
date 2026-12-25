@@ -24,6 +24,14 @@ priv fn name_of(names: [str], code: i64) -> Option<str> {
     .Some(names[code.to_u64()].clone())
 }
 
+// The order in which SQLite sorts BLOBs: by unsigned bytes, a prefix first.
+priv fn key_before(a: [u8], b: [u8]) -> bool {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] { return a[i] < b[i] }
+    }
+    a.len() < b.len()
+}
+
 // One BLOB sort key for a symbol row: kind byte, name, NUL, path, NUL,
 // start as four bytes big endian. Binary order matches (kind, name, path, start).
 priv fn search_key(function: bool, name: str, path: str, start: u32) -> Vec<u8> {

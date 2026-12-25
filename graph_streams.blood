@@ -138,3 +138,80 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
         .Err(e) => { if e is .Corrupt { false } else { fail e } },
     }
 }
+
+/// The counters, if the stored rows can be read.
+priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs } fails { bsqlite.Error } {
+    let p = stored_preparation(mut db)?
+    // The second count reads the sort index, which can lose an entry too. Only
+    // probe rows have a key and no endpoint. No stream would show another mix.
+    let probe = code_of(TAGS, "probe") ?? fail .Corrupt
+    let readable = "tag >= 0 AND (tag = $probe) = (endpoint_sym = 0) AND (tag = $probe) = (probe_key <> '')"
+    if row_count(mut db, "streams")? != p.entries || number(mut db, "SELECT count(*) FROM graph_streams WHERE $readable")? != p.entries { fail .Corrupt }
+    if !within_limits(p) { fail .ResourceLimit }
+    move p
+}
+
+/// One stream row with the names its numbers stand for.
+@derive(std.Eq)
+priv struct StreamEntry {
+    tag: str, endpoint: str, key: str, path: str, start: u32, stop: u32, role: str,
+    relation: str, peer: str,
+}
+
+/// Internal cursors belong to one pinned transaction. Names holds the public
+/// IDs of the files read so far, last the sort key of the last row read.
+priv struct StreamCursor {
+    tag: i64, endpoint: i64, key: str, names: Map<i64, str>,
+    page: Vec<StreamEntry> = [], at: u64 = 0, last: Vec<u8> = [], ended: bool = false,
+}
+
+priv const STREAM_PAGE: u64 = 32
+
+/// Open the stream of a symbol by its public ID, or a probe stream by its
+/// stream_key. An unknown symbol cannot pass for one without uses.
+priv fn open_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> StreamCursor needs { std.sys.Fs } fails { bsqlite.Error } {
+    let code = code_of(TAGS, tag) ?? fail .Corrupt
+    if endpoint.is_empty() { fail .Corrupt }
+    let _ = preparation(mut db)?
+    let names: Map<i64, str> = Map.new()
+    if tag == "probe" { return StreamCursor { tag: code, endpoint: 0, key: endpoint.clone(), names: move names } }
+    let sym = symbol_number(mut db, mut names, endpoint)?
+    // A symbol whose number moved would seem to have no rows.
+    let _ = stored_coverage(mut db, sym, endpoint)?
+    StreamCursor { tag: code, endpoint: sym, key: "", names: move names }
+}
+
+/// Verify one row of a page: its order, its file and its hash.
+priv fn stream_entry(mut db: bsqlite.Database, mut cursor: StreamCursor, rows: bsqlite.RowSet, i: u64) -> StreamEntry needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cell = rows.cell(i, 3) ?? fail .Corrupt
+    let order = cell.as_blob() ?? fail .Corrupt
+    let site = read_site_order(order) ?? fail .Corrupt
+    if site.path != text_cell(rows, i, 0)? || !key_before(cursor.last.view_of(), order) { fail .Corrupt }
+    let endpoint = if cursor.endpoint == 0 { "" } else { cursor.names.lookup(cursor.endpoint) ?? fail .Corrupt }
+    let peer = symbol_name(mut db, mut cursor.names, integer(rows, i, 1)?)?
+    let endpoint_hash = if cursor.endpoint == 0 { 0 } else { hash64(endpoint) }
+    if integer(rows, i, 2)? != stream_hash(cursor.tag, endpoint_hash, hash64(peer), cursor.key, order) { fail .Corrupt }
+    cursor.last.clear()
+    cursor.last.push_bytes(order)
+    StreamEntry { tag: name_of(TAGS, cursor.tag) ?? fail .Corrupt, endpoint: move endpoint, key: cursor.key.clone(),
+        path: move site.path, start: site.start, stop: site.stop, role: move site.role, relation: move site.relation, peer: move peer }
+}
+
+/// The next row of the stream. An ended cursor stays ended.
+priv fn advance_stream(mut db: bsqlite.Database, mut cursor: StreamCursor) -> Option<StreamEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if cursor.at == cursor.page.len() {
+        if cursor.ended { return .None }
+        let rows = db.query_params("SELECT (SELECT path FROM graph_files f WHERE f.file_id = s.file_id), peer_sym, row_hash, site_ord FROM graph_streams s WHERE tag = ? AND endpoint_sym = ? AND probe_key = ? AND site_ord > ? ORDER BY site_ord LIMIT $STREAM_PAGE",
+            [.Int(cursor.tag), .Int(cursor.endpoint), sql_text(cursor.key), .Blob(cursor.last.clone())])?
+        cursor.page.clear()
+        cursor.at = 0
+        for i in 0..rows.len() {
+            let entry = stream_entry(mut db, mut cursor, rows, i)?
+            cursor.page.push(move entry)
+        }
+        cursor.ended = rows.len() < STREAM_PAGE
+        if rows.is_empty() { return .None }
+    }
+    cursor.at += 1
+    .Some(cursor.page[cursor.at - 1].clone())
+}

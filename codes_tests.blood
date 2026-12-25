@@ -1,18 +1,7 @@
 namespace vena
 
-// SQLite compares BLOBs byte by byte as unsigned values; a shorter prefix
-// comes first. This helper mirrors that order for test assertions.
-priv fn bytes_before(a: [u8], b: [u8]) -> bool {
-    let n = std.num.min(a.len(), b.len())
-    for i in 0..n {
-        if a[i] < b[i] { return true }
-        if a[i] > b[i] { return false }
-    }
-    a.len() < b.len()
-}
-
 priv fn bytes_between(key: [u8], lo: [u8], hi: [u8]) -> bool {
-    !bytes_before(key, lo) && bytes_before(key, hi)
+    !key_before(key, lo) && key_before(key, hi)
 }
 
 priv fn tuple_before(a_path: str, a_start: u32, a_stop: u32, a_role: i64, a_relation: i64,
@@ -59,29 +48,29 @@ test "codes: code_of and name_of reject unknown text and bad codes" {
 
 test "codes: search_key orders names, starts, paths and modules" {
     // save before saveAs and before saveAt
-    assert bytes_before(search_key(true, "save", "a.ts", 9).view_of(),
+    assert key_before(search_key(true, "save", "a.ts", 9).view_of(),
                         search_key(true, "saveAs", "a.ts", 9).view_of())
-    assert bytes_before(search_key(true, "save", "a.ts", 9).view_of(),
+    assert key_before(search_key(true, "save", "a.ts", 9).view_of(),
                         search_key(true, "saveAt", "a.ts", 9).view_of())
     // start 9 before 109 and 255 before 256
-    assert bytes_before(search_key(true, "f", "a.ts", 9).view_of(),
+    assert key_before(search_key(true, "f", "a.ts", 9).view_of(),
                         search_key(true, "f", "a.ts", 109).view_of())
-    assert bytes_before(search_key(true, "f", "a.ts", 255).view_of(),
+    assert key_before(search_key(true, "f", "a.ts", 255).view_of(),
                         search_key(true, "f", "a.ts", 256).view_of())
     // a.ts before b.ts for one name
-    assert bytes_before(search_key(true, "f", "a.ts", 9).view_of(),
+    assert key_before(search_key(true, "f", "a.ts", 9).view_of(),
                         search_key(true, "f", "b.ts", 9).view_of())
     // name decides before path: a in z.ts before b in a.ts
-    assert bytes_before(search_key(true, "a", "z.ts", 9).view_of(),
+    assert key_before(search_key(true, "a", "z.ts", 9).view_of(),
                         search_key(true, "b", "a.ts", 9).view_of())
     // a path that is the beginning of another one
-    assert bytes_before(search_key(true, "f", "a.ts", 9).view_of(),
+    assert key_before(search_key(true, "f", "a.ts", 9).view_of(),
                         search_key(true, "f", "a.tsx", 9).view_of())
     // non-ASCII names: café before cafê (UTF-8 byte order)
-    assert bytes_before(search_key(true, "café", "a.ts", 9).view_of(),
+    assert key_before(search_key(true, "café", "a.ts", 9).view_of(),
                         search_key(true, "cafê", "a.ts", 9).view_of())
     // module key (first byte 0) sorts before every function key (first byte 1)
-    assert bytes_before(search_key(false, "", "a.ts", 0).view_of(),
+    assert key_before(search_key(false, "", "a.ts", 0).view_of(),
                         search_key(true, "a", "a.ts", 0).view_of())
 }
 
@@ -161,7 +150,7 @@ test "codes: site_order keys sort like (path, start, stop, role, relation) tuple
         let curr = rows[indices[i]]
         let k1 = site_order(prev.0, prev.1, prev.2, prev.3, prev.4)
         let k2 = site_order(curr.0, curr.1, curr.2, curr.3, curr.4)
-        assert bytes_before(k1.view_of(), k2.view_of())
+        assert key_before(k1.view_of(), k2.view_of())
     }
 }
 

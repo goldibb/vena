@@ -12,6 +12,8 @@ import unicodedata
 import unittest
 from pathlib import Path
 
+from compact import graph_rows, reseal
+
 binary = Path(sys.argv[1]).resolve()
 repository = Path(__file__).resolve().parent.parent
 GAPS = ("missing", "ambiguous", "excluded", "unsupported", "other_roles")
@@ -23,20 +25,20 @@ def connect(folder):
 
 
 def image(folder):
+    """The graph with public IDs and paths, and the stored values that depend on them."""
     with connect(folder) as db:
-        return {name: sorted(db.execute("SELECT * FROM graph_" + name))
-                for name in ("streams", "preparation", "coverage", "seals", "symbols", "files")}
+        rows = graph_rows(db)
+        rows["preparation"] = db.execute("SELECT * FROM graph_preparation").fetchall()
+        rows["shares"] = db.execute("SELECT f.path, p.decls, p.decisions, p.steps, p.largest, p.bytes, p.entries FROM graph_file_prep p "
+                                    "JOIN graph_files f ON f.file_id = p.file_id ORDER BY f.path").fetchall()
+        for table in ("streams", "coverage"):
+            rows[table + " hashes"] = db.execute("SELECT row_hash FROM graph_%s ORDER BY row_hash" % table).fetchall()
+        return rows
 
 
 def streams(result):
-    """Replace the references in every stream row by the names they stand for."""
-    symbols = {ref: endpoint for ref, endpoint, *_ in result["coverage"]} | {0: ""}
-    files = {ref: path for ref, path, _ in result["seals"]}
-    rows = [json.loads(row[-1]) for row in result["streams"]]
-    for row in rows:
-        row.update(endpoint=symbols[row["endpoint"]], peer=symbols[row["peer"]], path=files[row["file"]])
-        row["site"] = "{path}:{start}:{stop}:{role}".format(**row)
-    return rows
+    """The stream rows with the ID of their site, which follows from path, start, stop and role."""
+    return [row | {"site": "{path}:{start}:{stop}:{role}".format(**row)} for row in result["streams"]]
 
 
 class GraphCase(unittest.TestCase):
@@ -71,7 +73,7 @@ class GraphCase(unittest.TestCase):
         return actual
 
     def facts(self):
-        return {path: json.loads(raw) for path, _, _, raw in image(self.cache)["files"]}
+        return {file["path"]: file["facts"] for file in image(self.cache)["files"]}
 
     def exposures(self, path):
         return {d["name"]: d["exposure"] for d in self.facts()[path]["declarations"]}
@@ -100,7 +102,7 @@ class RebuildTest(GraphCase):
 
     def test_published_facts(self):
         result = self.result
-        names = {name: key for key, path, name, kind, _ in result["symbols"] if kind == "function"}
+        names = {s["name"]: s["id"] for s in result["symbols"] if s["kind"] == "function"}
         files = self.facts()
         upper, lower = files["f.go"]["declarations"]
         self.assertEqual((upper["extent"], upper["signature_end"], upper["exposure"]), (10, 32, "export"))
@@ -109,8 +111,7 @@ class RebuildTest(GraphCase):
         self.assertEqual((arrow["extent"], arrow["signature_end"], arrow["body"], arrow["implementation"], arrow["body_end"]), (13, 31, 17, 32, 37))
         self.assertEqual((caller["exposure"], default["exposure"]), ("local", "default"))
         rows = streams(result)
-        with connect(self.cache) as db:
-            self.assertLessEqual({r["site"] for r in rows}, {key for key, in db.execute("SELECT id FROM graph_sites")})
+        self.assertLessEqual({r["site"] for r in rows}, {site["id"] for site in result["sites"]})
         tuples = [tuple(row[k] for k in ORDER) for row in rows]
         self.assertEqual(tuples, sorted(set(tuples)))
         self.assertEqual([r["path"] for r in rows if r["tag"] == "incoming" and r["endpoint"] == names["f"]],
@@ -129,35 +130,27 @@ class RebuildTest(GraphCase):
 
     def test_incomplete_extension_is_rebuilt(self):
         for statements in (
-            ("DROP INDEX graph_stream_unique", "CREATE INDEX graph_stream_unique ON graph_streams(digest)"),
+            ("DROP INDEX graph_streams_ord", "CREATE INDEX graph_streams_ord ON graph_streams(tag, endpoint_sym, probe_key, site_ord)"),
             ("DROP TABLE graph_coverage",),
             ("DELETE FROM graph_preparation",),
             ("DELETE FROM graph_coverage",),
-            ("DELETE FROM graph_streams WHERE seq = 2",),
-            ("DELETE FROM graph_seals WHERE path = 'web.ts'",),
+            ("DELETE FROM graph_streams WHERE stream_id = 2",),
+            ("DELETE FROM graph_files WHERE path = 'web.ts'",),
         ):
             with self.subTest(statements):
                 self.damage(*statements)
                 self.assertEqual(self.check(3), self.result)
 
-    def test_v1_cache_answers_before_and_after_migration(self):
+    def test_older_graph_answers_callers_until_a_refresh(self):
         before = self.run_vena("callers", "f", "--cache", self.cache)
         self.assertIn("web.ts:3", before)
         search = ("search", "f", "--cache", self.cache, "--json")
         found = json.loads(self.run_vena(*search))["results"]
         self.assertEqual([(hit["path"], hit["bodySpan"]) for hit in found], [("web.ts", [17, 37])])
-        added = ("signature_end", "implementation", "exposure")
-        with connect(self.cache) as db:
-            for path, raw in db.execute("SELECT path, facts FROM graph_files").fetchall():
-                facts = json.loads(raw)
-                facts["declarations"] = [{k: v for k, v in d.items() if k not in added} for d in facts["declarations"]]
-                facts["sites"] = [{k: v for k, v in s.items() if not k.startswith("line_")} for s in facts["sites"]]
-                db.execute("UPDATE graph_files SET facts=? WHERE path=?", (json.dumps(facts, separators=(",", ":")), path))
-        self.damage("UPDATE graph_meta SET format='vena-graph-v1'",
+        # The tables of the callers are current and those of the graph are not.
+        self.damage("UPDATE graph_meta SET format='vena-graph-v2'",
                     "UPDATE graph_files SET extractor=replace(extractor, 'extractor12', 'extractor11')",
-                    "UPDATE graph_symbols SET declaration=json_remove(declaration, '$.signature_end', '$.implementation', '$.exposure')"
-                    " WHERE kind='function'",
-                    *("DROP TABLE graph_" + t for t in ("streams", "preparation", "coverage", "seals")))
+                    *("DROP TABLE graph_" + t for t in ("streams", "preparation", "coverage", "file_prep")))
         self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache), before)
         # Search needs the facts of its own format and never repairs a cache.
         for mode in ("--strict", "--snapshot-only"):
@@ -167,19 +160,21 @@ class RebuildTest(GraphCase):
         self.assertEqual(json.loads(self.run_vena(*search))["results"], found)
 
     def test_changed_facts_stop_the_refresh(self):
+        # Still well formed, so only the seal can reject it: "f" is no longer exported.
         with connect(self.cache) as db:
-            raw, = db.execute("SELECT facts FROM graph_files WHERE path='web.ts'").fetchone()
-            facts = json.loads(raw)
-            # Still well formed, so only the seal can reject it.
-            facts["declarations"][0]["exposure"] = "local"
-            db.execute("UPDATE graph_files SET facts=? WHERE path='web.ts'",
-                       (json.dumps(facts, ensure_ascii=False, separators=(",", ":")),))
+            changed = db.execute("UPDATE graph_symbols SET flags = flags - 16 WHERE name = 'f' AND flags / 16 % 4 = 1").rowcount
+        self.assertEqual(changed, 1)
         path = next(self.cache.glob("*.db"))
         original = path.read_bytes()
         self.refresh(status=1)
         self.assertEqual(original, path.read_bytes())
         self.refresh("--full")
         self.assertEqual(image(self.cache), self.result)
+        # The same change with new seals passes, so nothing else was wrong with it.
+        with connect(self.cache) as db:
+            db.execute("UPDATE graph_symbols SET flags = flags - 16 WHERE name = 'f' AND flags / 16 % 4 = 1")
+            reseal(db, "web.ts")
+        self.refresh()
 
     def test_foreign_metadata_stops_the_refresh(self):
         path = next(self.cache.glob("*.db"))
@@ -196,11 +191,9 @@ class RebuildTest(GraphCase):
 
     def test_facts_stay_with_their_file(self):
         with connect(self.cache) as db:
-            facts = dict(db.execute("SELECT path, facts FROM graph_files"))
-            seals = dict(db.execute("SELECT path, digest FROM graph_seals"))
-            for path, other in (("web.ts", "u.ts"), ("u.ts", "web.ts")):
-                db.execute("UPDATE graph_files SET facts=? WHERE path=?", (facts[other], path))
-                db.execute("UPDATE graph_seals SET digest=? WHERE path=?", (seals[other], path))
+            files = dict(db.execute("SELECT path, digest FROM graph_files"))
+            for path, other in (("web.ts", "swap"), ("u.ts", "web.ts"), ("swap", "u.ts")):
+                db.execute("UPDATE graph_files SET path=?, digest=? WHERE path=?", (other, files.get(other, ""), path))
         self.refresh(status=1)
 
 
@@ -219,8 +212,8 @@ class CoverageTest(GraphCase):
         self.write("go/y.go", "package p\nfunc d() {}\n")
         self.result = self.check(7)
         self.ids = {}
-        for key, path, name, _, _ in self.result["symbols"]:
-            self.ids.setdefault((path, name), []).append(key)
+        for symbol in self.result["symbols"]:
+            self.ids.setdefault((symbol["path"], symbol["name"]), []).append(symbol["id"])
 
     def test_gap_counts(self):
         # Incoming, outgoing and shared gaps, each in GAPS order.
@@ -243,14 +236,13 @@ class CoverageTest(GraphCase):
             ("go/y.go", "d"): ((0, 1, 0, 0, 0), none, none),
         }
         self.assertEqual(set(self.ids), set(expected))
-        summaries = {endpoint: summary for _, endpoint, summary, _ in self.result["coverage"]}
+        summaries = {row["endpoint"]: row["summary"] for row in self.result["coverage"]}
         self.assertEqual(len(summaries), len(self.result["symbols"]))
         for symbol, keys in self.ids.items():
             for key in keys:
-                summary = json.loads(summaries[key])
+                summary = summaries[key]
                 actual = tuple(tuple(summary[side][gap] for gap in GAPS) for side in ("incoming", "outgoing", "shared"))
                 self.assertEqual(actual, expected[symbol], symbol)
-                self.assertTrue(summary["partial"])
 
     def test_stream_rows(self):
         def rows(tag, endpoint):
@@ -278,12 +270,12 @@ class CoverageTest(GraphCase):
         encode = lambda *parts: json.dumps(parts, separators=(",", ":"))
         self.assertEqual(rows("alternative", key("m.ts")), unresolved)
         self.assertEqual(rows("alternative", key("m.tsx")), unresolved)
-        self.assertEqual(rows("probe", encode("module", "m.ts")), unresolved)
-        self.assertEqual(rows("probe", encode("module", "lib.ts")), [
+        self.assertEqual(rows("probe", "m:m.ts"), unresolved)
+        self.assertEqual(rows("probe", "m:lib.ts"), [
             ("use.ts", "import", named["over"], use), ("use.ts", "call", at["over"], g)])
-        self.assertEqual(rows("probe", encode("value", encode("use.ts", "", "nope"))),
+        self.assertEqual(rows("probe", "v:" + encode("use.ts", "", "nope")),
                          [("use.ts", "call", at["nope"], g)])
-        self.assertEqual(rows("probe", encode("value", encode("lib.ts", "", "over"))), [
+        self.assertEqual(rows("probe", "v:" + encode("lib.ts", "", "over")), [
             ("use.ts", "import", named["over"], use), ("use.ts", "call", at["over"], g)])
 
 
@@ -345,15 +337,15 @@ class AdapterTest(GraphCase):
         self.write("lib.ts", "export function f() {}\n")
         self.write("dup.ts", 'import { f } from "./lib";\nimport { f } from "./lib";\n')
         self.refresh()
-        probes = {json.loads(row["key"])[0] for row in streams(image(self.cache))
+        probes = {row["key"][:2] for row in streams(image(self.cache))
                   if row["tag"] == "probe" and row["relation"] == "import"}
-        self.assertEqual(probes, {"module"})
+        self.assertEqual(probes, {"m:"})
 
     def test_constrained_file_explains_its_calls(self):
         self.write("a.go", "//go:build linux\n\npackage p\nfunc F() { F() }\n")
         self.refresh()
-        with connect(self.cache) as db:
-            self.assertEqual(list(db.execute("SELECT relation, reason FROM graph_decisions")), [("call", "build")])
+        decisions = [(d["relation"], d["reason"]) for d in image(self.cache)["decisions"]]
+        self.assertEqual(decisions, [("call", "build")])
 
     def test_module_lines(self):
         safe = ("f();\n", "f(); // c\n", "const x = f();\n", "wrap(() => f());\n", "if (true) { f(); }\n",
@@ -470,8 +462,10 @@ class LimitTest(GraphCase):
         self.assertEqual((counts["decisions"], counts["entries"]), (calls, 2 * calls))
         self.assertLess(counts["bytes"], 33554432)
         self.assertEqual(len(result["streams"]), 2 * calls)
-        # A row does not grow with the path or the symbol names.
-        self.assertLess(max(len(row[-1]) for row in result["streams"]), 256)
+        # A row holds the path of its use once and no symbol ID.
+        with connect(self.cache) as db:
+            longest, = db.execute("SELECT max(length(site_ord) + length(CAST(probe_key AS BLOB))) FROM graph_streams").fetchone()
+        self.assertEqual(longest, len(f"{folder}/a.ts") + 11)
 
 
 class UppercaseTest(unittest.TestCase):

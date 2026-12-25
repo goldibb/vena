@@ -173,6 +173,22 @@ test "extension counters keep the largest fact" {
     assert p.largest == 5 && p.bytes == 13
 }
 
+test "extension shares of files add up to the counters" {
+    let p = Preparation { declarations: 1 }
+    charge(mut p, 7, 1)
+    let shares: Vec<Preparation> = []
+    for size in [5u64, 9, 4] {
+        let before = open_part(mut p)
+        p.decisions += size
+        charge(mut p, size, 2)
+        shares.push(close_part(mut p, before))
+    }
+    assert p.largest == 9 && p.bytes == 43 && p.decisions == 18
+    // The largest fact of a share is its own, not the largest one so far.
+    assert shares[0].largest == 5 && shares[1].largest == 9 && shares[2].largest == 4
+    assert shares[0].bytes == 10 && shares[2].decisions == 4 && shares[2].declarations == 0
+}
+
 // An image without symbols and files, which is complete.
 priv fn write_empty_image(path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
@@ -278,4 +294,466 @@ test "extension lists each alternative once and names the module probes" {
     let keys: Vec<str> = []
     for row in ext.rows { keys.push(row.key.clone()) }
     assert keys == ["", stream_key("value", "f"), stream_key("module", "m"), stream_key("value", "g")]
+}
+
+// A graph of two files without uses. Symbols 1 and 3 are the modules of a.ts
+// and b.ts, 2 and 4 their functions "f".
+priv fn publish_functions(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let state = GraphState { instance: std.text.repeat("ab", 32) }
+    for path in ["a.ts", "b.ts"] {
+        let decl = Declaration { name: "f", visibility: "local", exposure: "local", start: 9, stop: 10, line: 1, extent: 0, end: 15,
+            signature_end: 12, implementation: 13, body: 13, body_end: 15 }
+        state.digests.insert(path.clone(), std.text.repeat("cd", 32))
+        state.files.insert(path.clone(), FileFacts { declarations: [move decl] })
+    }
+    publish_graph(mut db, "/root", state, "manifest")?
+}
+
+priv fn two_functions() -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer bsqlite.Database.close(move db)
+    publish_functions(mut db)?
+    move db
+}
+
+priv fn id_of(mut db: bsqlite.Database, sym: i64) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let names: Map<i64, str> = Map.new()
+    symbol_name(mut db, mut names, sym)?
+}
+
+/// Remove what write_extension stores and return the extension that can store it again.
+priv fn reopened(mut db: bsqlite.Database) -> Extension needs { std.sys.Fs } fails { bsqlite.Error } {
+    for table in ["streams", "coverage", "preparation"] { let _ = db.exec("DELETE FROM graph_$table")? }
+    let ext = Extension {}
+    ext.files.insert("a.ts", 1)
+    ext.files.insert("b.ts", 2)
+    for sym in 1..5i64 { let _ = new_symbol(mut ext, id_of(mut db, sym)?) }
+    move ext
+}
+
+/// Store the given stream rows of a.ts.
+priv fn publish_rows(mut db: bsqlite.Database, move rows: Vec<StreamRow>) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let batch = Batch {}
+    let ext = reopened(mut db)?
+    ext.p.decisions = rows.len()
+    ext.rows = move rows
+    store_streams(mut db, mut batch, mut ext, "a.ts")?
+    write_extension(mut db, mut batch, mut ext)?
+}
+
+priv fn stream_db(move rows: Vec<StreamRow>) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = two_functions()?
+    errdefer bsqlite.Database.close(move db)
+    publish_rows(mut db, move rows)?
+    move db
+}
+
+// A call in a.ts whose other end is its function.
+priv fn call_row(tag: str, endpoint: u32, start: u32) -> StreamRow {
+    StreamRow { tag: tag.clone(), endpoint, key: "", file: 1, start, stop: start + 1, role: "call", relation: "call", peer: 2 }
+}
+
+priv fn probe_row(key: str, start: u32) -> StreamRow {
+    let row = call_row("probe", 0, start)
+    row.key = key.clone()
+    move row
+}
+
+priv fn read_stream(mut db: bsqlite.Database, tag: str, endpoint: str) -> Vec<StreamEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let cursor = open_stream(mut db, tag, endpoint)?
+    let entries: Vec<StreamEntry> = []
+    while true {
+        let entry = advance_stream(mut db, mut cursor)? ?? break
+        entries.push(move entry)
+    }
+    assert advance_stream(mut db, mut cursor)? is .None
+    move entries
+}
+
+priv fn starts(entries: Vec<StreamEntry>) -> Vec<u32> {
+    let all: Vec<u32> = []
+    for entry in entries { all.push(entry.start) }
+    move all
+}
+
+/// Read the stream of every stored row.
+priv fn read_streams(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT DISTINCT tag, endpoint_sym, probe_key FROM graph_streams ORDER BY tag, endpoint_sym, probe_key")?
+    for i in 0..rows.len() {
+        let sym = integer(rows, i, 1)?
+        let endpoint = if sym == 0 { text_cell(rows, i, 2)? } else { id_of(mut db, sym)? }
+        assert !read_stream(mut db, name_of(TAGS, integer(rows, i, 0)?) ?? fail .Corrupt, endpoint)?.is_empty()
+    }
+}
+
+priv fn replace_counters(mut db: bsqlite.Database, counters: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE graph_preparation SET counters = ?, digest = ?", [sql_text(counters), sql_text(counters_digest(counters))])?
+}
+
+test "extension cursor rejects missing and invalid access and orders numeric sites" {
+    provide { std.sys.Host } {
+        let db = stream_db([call_row("incoming", 4, 109), call_row("incoming", 4, 9), call_row("incoming", 4, 9)])?
+        defer bsqlite.Database.close(move db)
+        let id = id_of(mut db, 4)?
+        let entries = read_stream(mut db, "incoming", id)?
+        assert starts(entries) == [9, 109]
+        assert entries[0] == StreamEntry { tag: "incoming", endpoint: id.clone(), key: "", path: "a.ts", start: 9, stop: 10,
+            role: "call", relation: "call", peer: id_of(mut db, 2)? }
+        // A name the file does not have, a file the graph does not have, no ID.
+        for unknown in [symbol_key("b.ts", FileFacts {}, "g"), symbol_key("c.ts", FileFacts {}, "f"), "AA", ""] {
+            assert (try open_stream(mut db, "incoming", unknown)) is .Err(.Corrupt)
+        }
+        assert (try open_stream(mut db, "sideways", id)) is .Err(.Corrupt)
+        assert (try open_stream(mut db, "probe", "")) is .Err(.Corrupt)
+        let _ = db.exec("DROP INDEX graph_streams_ord")?
+        assert (try open_stream(mut db, "incoming", id)) is .Err(.Corrupt)
+    }
+}
+
+test "extension cursors find each stream and latch its end" {
+    provide { std.sys.Host } {
+        let rows: Vec<StreamRow> = []
+        for n in [109u32, 9u32] {
+            for sym in [4u32, 1u32, 2u32] {
+                for tag in ["reference-out", "reference-in", "outgoing", "incoming", "alternative"] { rows.push(call_row(tag, sym, n)) }
+                rows.push(probe_row("key$sym", n))
+            }
+        }
+        let db = stream_db(move rows)?
+        defer bsqlite.Database.close(move db)
+        let peer = id_of(mut db, 2)?
+        for sym in [1i64, 2, 4] {
+            for tag in TAGS {
+                let probe = tag == "probe"
+                let endpoint = if probe { "key$sym" } else { id_of(mut db, sym)? }
+                let entries = read_stream(mut db, tag, endpoint)?
+                assert starts(entries) == [9, 109]
+                for entry in entries {
+                    assert entry.tag == tag && entry.path == "a.ts" && entry.peer == peer
+                    assert if probe { entry.key == endpoint && entry.endpoint.is_empty() } else { entry.endpoint == endpoint && entry.key.is_empty() }
+                }
+            }
+        }
+        let idle = id_of(mut db, 3)?
+        for tag in ["incoming", "outgoing", "alternative"] { assert read_stream(mut db, tag, idle)?.is_empty() }
+        assert read_stream(mut db, "probe", "key3")?.is_empty()
+    }
+}
+
+test "extension cursors read every page once" {
+    provide { std.sys.Host } {
+        for size in [1u32, 31, 32, 33, 64, 65] {
+            let rows: Vec<StreamRow> = []
+            let expected: Vec<u32> = []
+            for i in 0..size {
+                rows.push(call_row("outgoing", 2, 2 * (size - i)))
+                rows.push(call_row("outgoing", 4, 7 + i))
+                expected.push(2 * (i + 1))
+            }
+            let db = stream_db(move rows)?
+            defer bsqlite.Database.close(move db)
+            let id = id_of(mut db, 2)?
+            assert starts(read_stream(mut db, "outgoing", id)?) == expected
+        }
+    }
+}
+
+test "extension orders the relations of one use" {
+    provide { std.sys.Host } {
+        let rows: Vec<StreamRow> = []
+        for relation in ["module", "import"] {
+            let row = call_row("reference-out", 1, 9)
+            row.role = "import"
+            row.relation = relation.clone()
+            rows.push(move row)
+        }
+        let db = stream_db(move rows)?
+        defer bsqlite.Database.close(move db)
+        let module = id_of(mut db, 1)?
+        let entries = read_stream(mut db, "reference-out", module)?
+        assert entries.len() == 2 && entries[0].relation == "import" && entries[1].relation == "module"
+        assert entries[0].role == "import" && entries[1].role == "import" && entries[1].start == 9
+    }
+}
+
+test "extension over a limit publishes coverage but no streams" {
+    provide { std.sys.Host } {
+        for excess in 0..2 {
+            let db = two_functions()?
+            defer bsqlite.Database.close(move db)
+            let batch = Batch {}
+            let ext = reopened(mut db)?
+            let owner = id_of(mut db, 2)?
+            let target = id_of(mut db, 4)?
+            let site = UseSite { spelling: "f", role: "call", start: 9, stop: 10, line: 1 }
+            let e = Evidence { copies: 1, id: "a.ts:9", path: "a.ts", owner: owner.clone() }
+            let d = Decision { outcome: "bound", reason: "declaration", target: target.clone() }
+            ext.p.bytes = MAX_IMAGE - std.json.encode(d).len() + excess
+            extend_decision(mut ext, Symbols {}, site, e, "call", d)?
+            if excess == 1 {
+                assert ext.rows.is_empty()
+                // A later fact can cross the limit while rows are still held.
+                ext.rows.push(call_row("incoming", 4, 9))
+            }
+            store_streams(mut db, mut batch, mut ext, "a.ts")?
+            write_extension(mut db, mut batch, mut ext)?
+            if excess == 0 {
+                assert read_stream(mut db, "incoming", target)?.len() == 1 && read_stream(mut db, "outgoing", owner)?.len() == 1
+                assert preparation(mut db)?.entries == 2
+            } else {
+                assert (try open_stream(mut db, "incoming", target)) is .Err(.ResourceLimit)
+                let p = stored_preparation(mut db)?
+                assert p.bytes == MAX_IMAGE + 1 && p.decisions == 1 && p.entries == 0
+                assert row_count(mut db, "streams")? == 0
+                // Lowered counters must not turn a skipped image into an empty one.
+                let _ = db.exec("UPDATE graph_preparation SET counters = replace(counters, '\"bytes\":67108865', '\"bytes\":1')")?
+                assert (try open_stream(mut db, "incoming", target)) is .Err(.Corrupt)
+            }
+            assert graph_coverage(mut db, owner)?.partial
+        }
+    }
+}
+
+test "extension over a limit in a later file removes the rows of the files before" {
+    provide { std.sys.Host } {
+        let db = two_functions()?
+        defer bsqlite.Database.close(move db)
+        let batch = Batch {}
+        let ext = reopened(mut db)?
+        ext.p.decisions = 1
+        ext.rows.push(call_row("outgoing", 2, 9))
+        store_streams(mut db, mut batch, mut ext, "a.ts")?
+        flush(mut db, mut batch)?
+        let _ = db.exec("UPDATE graph_file_prep SET entries = 1 WHERE file_id = 1")?
+        assert row_count(mut db, "streams")? == 1 && ext.p.entries == 1
+        charge(mut ext.p, MAX_FACT + 1, 1)
+        ext.rows.push(call_row("outgoing", 4, 9))
+        store_streams(mut db, mut batch, mut ext, "b.ts")?
+        write_extension(mut db, mut batch, mut ext)?
+        assert row_count(mut db, "streams")? == 0 && stored_preparation(mut db)?.entries == 0
+        assert number(mut db, "SELECT coalesce(sum(entries), 0) FROM graph_file_prep")? == 0
+    }
+}
+
+test "extension folds raw duplicates before coverage but charges every decision" {
+    provide { std.sys.Host } {
+        let db = two_functions()?
+        defer bsqlite.Database.close(move db)
+        let batch = Batch {}
+        let ext = reopened(mut db)?
+        let module = id_of(mut db, 1)?
+        let symbols = Symbols {}
+        symbols.modules.insert("a.ts", module.clone())
+        let site = UseSite { spelling: "g", role: "call", start: 9, stop: 10, line: 1 }
+        let _ = add_sites(mut db, mut batch, mut ext, symbols, "a.ts", FileFacts { sites: [site.clone(), site.clone()] })?
+        assert ext.p.decisions == 2 && ext.p.steps == 2 && ext.rows.len() == 1
+        store_streams(mut db, mut batch, mut ext, "a.ts")?
+        write_extension(mut db, mut batch, mut ext)?
+        assert graph_coverage(mut db, module)?.outgoing.missing == 1
+        assert preparation(mut db)?.entries == 1
+        let conflict = site.clone()
+        conflict.gap = "parameter"
+        assert (try site_counts(FileFacts { sites: [move site, move conflict] })) is .Err(.Corrupt)
+    }
+}
+
+test "extension cursors refuse damage on a later page and lost rows" {
+    provide { std.sys.Host } {
+        let rows: Vec<StreamRow> = []
+        for n in 0..102u32 { rows.push(call_row("outgoing", 2, 110 - n)) }
+        let db = stream_db(move rows)?
+        defer bsqlite.Database.close(move db)
+        let id = id_of(mut db, 2)?
+        let cursor = open_stream(mut db, "outgoing", id)?
+        for i in 0..96u32 {
+            let entry = advance_stream(mut db, mut cursor)? ?? fail bsqlite.Error.Corrupt
+            assert entry.start == 9 + i
+        }
+        let _ = db.exec("UPDATE graph_streams SET row_hash = row_hash + 1 WHERE stream_id = 102")?
+        assert (try advance_stream(mut db, mut cursor)) is .Err(.Corrupt)
+        let _ = db.exec("DELETE FROM graph_streams WHERE stream_id = 102")?
+        assert (try open_stream(mut db, "outgoing", id)) is .Err(.Corrupt)
+        // Rows cannot exist next to counters over a limit.
+        let p = stored_preparation(mut db)?
+        p.bytes = MAX_IMAGE + 1
+        replace_counters(mut db, std.json.encode(p))?
+        assert (try open_stream(mut db, "outgoing", id)) is .Err(.Corrupt)
+    }
+}
+
+test "extension cursors refuse every altered column" {
+    provide { std.sys.Host } {
+        let accepted: Vec<str> = []
+        for (stream, change) in [(1i64, "file_id = 2"), (1, "file_id = 9"), (1, "endpoint_sym = 4"), (1, "endpoint_sym = 9"), (1, "tag = tag + 1"), (1, "tag = 9"),
+            (1, "peer_sym = 4"), (1, "peer_sym = 9"), (1, "row_hash = row_hash + 1"), (1, "probe_key = 'x'"), (1, "site_ord = x'00'"),
+            (1, "site_ord = (SELECT site_ord FROM graph_streams WHERE stream_id = 2)"), (3, "probe_key = 'x'"), (3, "endpoint_sym = 2"), (3, "peer_sym = 4")] {
+            let db = stream_db([call_row("outgoing", 2, 9), call_row("incoming", 2, 19), probe_row("key", 9)])?
+            defer bsqlite.Database.close(move db)
+            read_streams(mut db)?
+            let changed = db.exec_params("UPDATE graph_streams SET $change WHERE stream_id = $stream", [])?
+            if changed != 1 || !((try read_streams(mut db)) is .Err(.Corrupt)) { accepted.push("$stream: $change") }
+        }
+        assert std.text.join(accepted, "; ") == ""
+    }
+}
+
+test "extension cursors refuse malformed and disordered rows with a matching hash" {
+    provide { std.sys.Host } {
+        let good = site_order("a.ts", 9, 10, 0, 0)
+        let refused: u64 = 0
+        for order in [good.clone(), site_order("a.ts", 9, 9, 0, 0), site_order("a.ts", 9, 10, 3, 0), site_order("a.ts", 9, 10, 0, 4), site_order("b.ts", 9, 10, 0, 0)] {
+            let db = stream_db([call_row("outgoing", 2, 9)])?
+            defer bsqlite.Database.close(move db)
+            let id = id_of(mut db, 2)?
+            let hash = stream_hash(code_of(TAGS, "outgoing") ?? fail bsqlite.Error.Corrupt, hash64(id), hash64(id), "", order.view_of())
+            let _ = db.exec_params("UPDATE graph_streams SET site_ord = ?, row_hash = ?", [.Blob(order.clone()), .Int(hash)])?
+            if (try read_stream(mut db, "outgoing", id)) is .Err(.Corrupt) { refused += 1 } else { assert order == good }
+        }
+        assert refused == 4
+        // The engine sorts the rows of a page. A row that is not after the last one is refused.
+        let db = stream_db([call_row("outgoing", 2, 9)])?
+        defer bsqlite.Database.close(move db)
+        let id = id_of(mut db, 2)?
+        let rows = db.query("SELECT 'a.ts', peer_sym, row_hash, site_ord FROM graph_streams")?
+        let cursor = open_stream(mut db, "outgoing", id)?
+        assert stream_entry(mut db, mut cursor, rows, 0)?.start == 9
+        assert (try stream_entry(mut db, mut cursor, rows, 0)) is .Err(.Corrupt)
+    }
+}
+
+test "extension readers refuse a stream whose reference moved" {
+    provide { std.sys.Host } {
+        // Lose the number of the function of a.ts, or trade it with the one of
+        // b.ts, which has no rows. Its rows must not disappear without an error.
+        for sql in ["UPDATE graph_symbols SET sym_id = 99 WHERE sym_id = 2",
+            "UPDATE graph_symbols SET sym_id = 99 WHERE sym_id = 2; UPDATE graph_symbols SET sym_id = 2 WHERE sym_id = 4; UPDATE graph_symbols SET sym_id = 4 WHERE sym_id = 99"] {
+            let db = stream_db([call_row("incoming", 2, 9), call_row("incoming", 1, 9)])?
+            defer bsqlite.Database.close(move db)
+            let id = id_of(mut db, 2)?
+            assert read_stream(mut db, "incoming", id)?.len() == 1
+            for part in sql.split("; ") { let _ = db.exec(part)? }
+            assert (try read_stream(mut db, "incoming", id)) is .Err(.Corrupt)
+            assert (try graph_coverage(mut db, id)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "extension readers refuse rows and summaries that trade places" {
+    provide { std.sys.Host } {
+        let db = stream_db([call_row("incoming", 1, 9), call_row("incoming", 2, 9), call_row("incoming", 4, 9)])?
+        defer bsqlite.Database.close(move db)
+        let ids = [id_of(mut db, 1)?, id_of(mut db, 2)?]
+        // The table holds one copy of a row, whatever its number.
+        let again = try { db.exec("INSERT INTO graph_streams SELECT 9, file_id, endpoint_sym, tag, peer_sym, row_hash, probe_key, site_ord FROM graph_streams WHERE stream_id = 1")? }
+        assert again is .Err(.Constraint)
+        for sql in ["UPDATE graph_streams SET endpoint_sym = 9 WHERE stream_id = 1", "UPDATE graph_streams SET endpoint_sym = 1 WHERE stream_id = 2",
+            "UPDATE graph_streams SET endpoint_sym = 2 WHERE stream_id = 1"] { let _ = db.exec(sql)? }
+        for id in ids { assert (try read_stream(mut db, "incoming", id)) is .Err(.Corrupt) }
+        let item = Coverage {}
+        item.outgoing.missing = 1
+        let _ = db.exec_params("UPDATE graph_coverage SET gaps = ? WHERE sym_id = 1", [sql_text(coverage_text(item))])?
+        assert (try graph_coverage(mut db, ids[0])) is .Err(.Corrupt)
+        // A summary does not fit another symbol, even with its hash.
+        assert graph_coverage(mut db, ids[1])?.partial
+        let _ = db.exec("UPDATE graph_coverage SET row_hash = (SELECT row_hash FROM graph_coverage WHERE sym_id = 4) WHERE sym_id = 2")?
+        assert (try graph_coverage(mut db, ids[1])) is .Err(.Corrupt)
+    }
+}
+
+test "extension rows need their own names" {
+    provide { std.sys.Host } {
+        for sql in ["UPDATE graph_symbols SET name = 'g' WHERE sym_id = 4", "UPDATE graph_symbols SET name = 'g' WHERE sym_id = 2", "UPDATE graph_files SET path = 'c.ts' WHERE file_id = 1",
+            "UPDATE graph_files SET path = 'c.ts' WHERE file_id = 2", "DELETE FROM graph_symbols WHERE sym_id = 4", "DELETE FROM graph_symbols WHERE sym_id = 2",
+            "DELETE FROM graph_files WHERE file_id = 1", "DELETE FROM graph_files WHERE file_id = 2", "DELETE FROM graph_coverage WHERE sym_id = 4"] {
+            let db = stream_db([call_row("incoming", 4, 9)])?
+            defer bsqlite.Database.close(move db)
+            let id = id_of(mut db, 4)?
+            assert read_stream(mut db, "incoming", id)?.len() == 1
+            let _ = db.exec(sql)?
+            assert (try read_stream(mut db, "incoming", id)) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "extension counters must match the stored rows" {
+    provide { std.sys.Host } {
+        for sql in ["DELETE FROM graph_streams WHERE stream_id = 1", "UPDATE graph_preparation SET id = 2",
+            "INSERT INTO graph_preparation SELECT 2, counters, digest FROM graph_preparation",
+            "INSERT INTO graph_streams SELECT 9, file_id, 4, tag, peer_sym, row_hash, probe_key, site_ord FROM graph_streams WHERE stream_id = 1"] {
+            let db = stream_db([call_row("incoming", 2, 9), call_row("incoming", 2, 109)])?
+            defer bsqlite.Database.close(move db)
+            let _ = preparation(mut db)?
+            assert db.exec_params(sql, [])? == 1
+            assert (try preparation(mut db)) is .Err(.Corrupt)
+        }
+        let db = stream_db([call_row("incoming", 2, 9), call_row("incoming", 2, 109)])?
+        defer bsqlite.Database.close(move db)
+        for counters in ["{\"bytes\":67108865,\"bogus\":1}", std.json.encode(Preparation { decisions: 2, entries: 18446744073709551615 }),
+            std.json.encode(Preparation { entries: 2 })] {
+            replace_counters(mut db, counters)?
+            assert (try preparation(mut db)) is .Err(.Corrupt)
+        }
+    }
+}
+
+/// Write a graph with these stream rows. Return the bytes of the database and the root page of the sort index.
+priv fn stream_image(path: str, move rows: Vec<StreamRow>) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+    let root = {
+        let db = bsqlite.Database.open_rw(path)?
+        defer bsqlite.Database.close(move db)
+        publish_functions(mut db)?
+        publish_rows(mut db, move rows)?
+        number(mut db, "SELECT rootpage FROM sqlite_master WHERE name = 'graph_streams_ord'")?
+    }
+    (std.sys.Fs.read(path)?, root)
+}
+
+test "extension counts the rows in the sort index too" {
+    provide { std.sys.MemFs } {
+        let (image, root) = stream_image("/two", [call_row("incoming", 2, 9), call_row("incoming", 2, 109)])?
+        let (fewer, same) = stream_image("/one", [call_row("incoming", 2, 9)])?
+        assert root == same && image.len() == fewer.len()
+        // Put the index page with one entry next to the table with two rows.
+        let size = std.bytes.load_u16_be(image, 16).to_u64()
+        for i in (root - 1) * size..root * size { image[i] = fewer[i] }
+        std.sys.Fs.write("/lost", image)?
+        let db = bsqlite.Database.open_rw("/lost")?
+        defer bsqlite.Database.close(move db)
+        let id = id_of(mut db, 2)?
+        assert row_count(mut db, "streams")? == 2
+        assert (try open_stream(mut db, "incoming", id)) is .Err(.Corrupt)
+    }
+}
+
+// Give a symbol a summary with a matching hash.
+priv fn replace_summary(mut db: bsqlite.Database, sym: i64, id: str, gaps: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params("UPDATE graph_coverage SET gaps = ?, row_hash = ? WHERE sym_id = ?", [sql_text(gaps), .Int(coverage_hash(hash64(id), gaps)), .Int(sym)])?
+}
+
+test "extension coverage rejects malformed summaries" {
+    provide { std.sys.Host } {
+        let db = two_functions()?
+        defer bsqlite.Database.close(move db)
+        let id = id_of(mut db, 2)?
+        assert (try graph_coverage(mut db, symbol_key("a.ts", FileFacts {}, "g"))) is .Err(.Corrupt)
+        // Different counts, so a comparison with another field fails too.
+        let even: Vec<u64> = [1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
+        let text = std.json.encode(even)
+        for bad in ["{}", "[]", text.replace("[1,", "["), text.replace("[1,", "[1,1,"), text.replace("[1,", "[1, "), text.replace("[1,", "[-1,")] {
+            replace_summary(mut db, 2, id, bad)?
+            assert (try graph_coverage(mut db, id)) is .Err(.Corrupt)
+        }
+        replace_summary(mut db, 2, id, text)?
+        assert coverage_text(graph_coverage(mut db, id)?) == text
+        // Neither side can count less than both share.
+        for i in 0..10u64 {
+            let fewer = even.clone()
+            fewer[i] -= 1
+            replace_summary(mut db, 2, id, std.json.encode(fewer))?
+            assert (try graph_coverage(mut db, id)) is .Err(.Corrupt)
+        }
+        replace_summary(mut db, 2, id, text)?
+        let _ = db.exec("DROP INDEX graph_streams_ord")?
+        assert (try graph_coverage(mut db, id)) is .Err(.Corrupt)
+    }
 }
