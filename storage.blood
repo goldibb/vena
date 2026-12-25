@@ -45,35 +45,50 @@ priv fn setup(mut db: bsqlite.Database, full: bool) needs { std.sys.Fs } fails {
     let _ = db.exec("CREATE INDEX vena_defs_path ON vena_defs(path)")?
 }
 
-// The engine reads the whole table for a write that filters by path. Only
-// SELECT uses the path index, so find the rows first and write by row number.
-priv fn rows_of(mut db: bsqlite.Database, table: str, path: str) -> Vec<bsqlite.OwnedVal> needs { std.sys.Fs } fails { bsqlite.Error } {
-    let found = db.query_params("SELECT rowid FROM vena_$table WHERE path = ?", [sql_text(path)])?
-    let ids: Vec<bsqlite.OwnedVal> = []
-    for i in 0..found.len() { ids.push((found.cell(i, 0) ?? fail .Corrupt).to_owned()) }
-    move ids
+/// Where the rows of each file lie. A write that filters by path alone reads
+/// the whole table, so writes also name the range of row numbers.
+priv struct Extents { loaded: bool = false, rows: Map<str, (i64, i64)> = Map.new() }
+
+/// First and last row number of one file in one table. The numbers come from
+/// the tables, because a damaged path index may have lost an entry. Each range
+/// is handed out once, so no file is written twice.
+priv fn extent(mut db: bsqlite.Database, mut extents: Extents, table: str, path: str) -> Option<(i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
+    if !extents.loaded {
+        for name in ["calls", "defs", "files"] {
+            let found = db.query("SELECT path, min(rowid), max(rowid) FROM vena_$name NOT INDEXED GROUP BY path")?
+            for i in 0..found.len() {
+                let key = text_cell(found, i, 0)?
+                let lo = (found.cell(i, 1) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
+                let hi = (found.cell(i, 2) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
+                extents.rows.insert("$name:$key", (lo, hi))
+            }
+        }
+        extents.loaded = true
+    }
+    extents.rows.remove("$table:$path")
 }
 
-priv fn forget(mut db: bsqlite.Database, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn forget(mut db: bsqlite.Database, mut extents: Extents, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     for table in ["calls", "defs", "files"] {
-        for id in rows_of(mut db, table, path)? {
-            let _ = db.exec_params("DELETE FROM vena_$table WHERE rowid = ?", [id.clone()])?
-        }
+        let range = extent(mut db, mut extents, table, path)? ?? continue
+        // The path filter keeps the statement right when rows of other files
+        // lie inside the range.
+        let _ = db.exec_params("DELETE FROM vena_$table WHERE rowid BETWEEN ? AND ? AND path = ?", [.Int(range.0), .Int(range.1), sql_text(path)])?
     }
 }
 
 /// Show reused calls under the current spelling of their input. Returns
 /// whether any row had another one.
-priv fn refresh_displays(mut db: bsqlite.Database, displays: Map<str, str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn refresh_displays(mut db: bsqlite.Database, mut extents: Extents, displays: Map<str, str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    if displays.len() == 0 { return false }
     let stored = db.query("SELECT DISTINCT path, display FROM vena_calls")?
     let changed = false
     for i in 0..stored.len() {
         let path = text_cell(stored, i, 0)?
         let display = displays.lookup(path) ?? continue
         if text_cell(stored, i, 1)? == display { continue }
-        for id in rows_of(mut db, "calls", path)? {
-            let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE rowid = ?", [sql_text(display), id.clone()])?
-        }
+        let range = extent(mut db, mut extents, "calls", path)? ?? continue
+        let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE rowid BETWEEN ? AND ? AND path = ?", [sql_text(display), .Int(range.0), .Int(range.1), sql_text(path)])?
         changed = true
     }
     changed
@@ -165,6 +180,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
     let batch = Batch {}
+    let extents = Extents {}
     let state = GraphState {}
     if !root.is_empty() { let _ = db.exec("PRAGMA foreign_keys = ON")? }
     setup(mut db, full)?
@@ -182,7 +198,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     for i in 0..old.len() {
         let path = text_cell(old, i, 0)?
         if !paths.contains(path) {
-            forget(mut db, path)?
+            forget(mut db, mut extents, path)?
             removed += 1
         } else {
             previous.insert(move path, text_cell(old, i, 1)?)
@@ -230,7 +246,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             std.sys.Stdio.eprintln("parse failure or node limit exceeded: ${terminal_line(path)}")
             return 1
         }
-        forget(mut db, path)?
+        forget(mut db, mut extents, path)?
         save_file(mut db, mut batch, path, digest, graph)?
         if !root.is_empty() {
             state.rebuild = true
@@ -239,12 +255,14 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         parsed += 1
     }
     flush(mut db, mut batch)?
-    let respelled = refresh_displays(mut db, reused)?
-    let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
-    if !automatic && packages.len() > 1 {
-        data.outcome = "MIXED_PACKAGES"
-        std.sys.Stdio.eprintln("mixed Go packages")
-        return 1
+    let respelled = refresh_displays(mut db, mut extents, reused)?
+    if !automatic {
+        let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
+        if packages.len() > 1 {
+            data.outcome = "MIXED_PACKAGES"
+            std.sys.Stdio.eprintln("mixed Go packages")
+            return 1
+        }
     }
     let format = if automatic { "vena-graph-discovery-v1" } else if root.is_empty() { "vena-callers-v3" } else { "vena-graph-explicit-v1" }
     if automatic {

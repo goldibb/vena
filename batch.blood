@@ -6,23 +6,32 @@ priv const BATCH_ROWS: u64 = 100
 priv const BATCH_BYTES: u64 = 262144
 
 /// Rows waiting for one table.
-priv struct Pending { table: str, width: u64, values: Vec<bsqlite.OwnedVal> = [] }
+priv struct Pending { table: str, width: u64, values: Vec<bsqlite.OwnedVal> = [], bytes: u64 = 0 }
 
 /// Tables stand in the order of their first row. A row that refers to
 /// another one must be added after it, so its table also comes later.
 priv struct Batch { tables: Vec<Pending> = [], places: Map<str, u64> = Map.new(), bytes: u64 = 0 }
 
 priv fn add_row(mut db: bsqlite.Database, mut batch: Batch, table: str, values: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    if values.len() == 0 { fail .Usage }
     let at = batch.places.lookup(table) ?? batch.tables.len()
     if at == batch.tables.len() {
         batch.places.insert(table.clone(), at)
-        batch.tables.push(Pending { table: table.clone(), width: values.len })
+        batch.tables.push(Pending { table: table.clone(), width: values.len() })
+    } else if batch.tables[at].width != values.len() {
+        fail .Usage
     }
     for value in values {
-        if value is .Text(bytes) { batch.bytes += bytes.len() }
+        let size = match value {
+            .Text(bytes) => bytes.len(),
+            .Blob(bytes) => bytes.len(),
+            _ => 0,
+        }
+        batch.bytes += size
+        batch.tables[at].bytes += size
         batch.tables[at].values.push(value.clone())
     }
-    if batch.tables[at].values.len() >= BATCH_ROWS * values.len || batch.bytes >= BATCH_BYTES { flush(mut db, mut batch)? }
+    if batch.tables[at].values.len() >= BATCH_ROWS * values.len() || batch.bytes >= BATCH_BYTES { flush(mut db, mut batch)? }
 }
 
 /// Store every waiting row.
@@ -34,7 +43,10 @@ priv fn flush(mut db: bsqlite.Database, mut batch: Batch) needs { std.sys.Fs } f
         let row = "(${std.text.join(Vec.filled(width, "?"), ",")})"
         let sql = "INSERT INTO ${batch.tables[i].table} VALUES ${std.text.join(Vec.filled(rows, row), ",")}"
         let _ = db.exec_params(sql, batch.tables[i].values)?
+        // Only a stored table stops waiting, so a failed insert leaves its
+        // rows and bytes counted.
+        batch.bytes -= batch.tables[i].bytes
+        batch.tables[i].bytes = 0
         batch.tables[i].values.clear()
     }
-    batch.bytes = 0
 }
