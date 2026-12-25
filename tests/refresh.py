@@ -721,6 +721,17 @@ class ObsoleteTest(RefreshCase):
             path.unlink()
             self.assertEqual(refresh().stdout, "parsed=2 reused=0 removed=0\n")
 
+    def test_unwritable_header(self):
+        """Readers accept this schema format and a refresh does not. The stored formats are not to blame."""
+        self.seed()
+        self.db_list("a.ts", "b.ts")
+        for folder, refresh in ((self.cache, self.discover), (self.base, lambda **k: self.db_list("a.ts", "b.ts", **k))):
+            with self.subTest(folder=folder):
+                data = bytearray(db_file(folder).read_bytes())
+                data[47] = 0
+                db_file(folder).write_bytes(data)
+                self.assertEqual(refresh(status=1).stderr, "index failed: Error.Unsupported\n")
+
     def test_other_resolver_hint(self):
         self.seed()
         damage_sql("update graph_meta set resolver='old'")(db_file(self.cache))
