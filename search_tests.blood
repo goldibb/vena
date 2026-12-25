@@ -53,42 +53,64 @@ test "search distinguishes engine limits from corruption and internal errors" {
     assert prefix_end("a$max") == "b"
 }
 
+// Build a GraphState from (path, source) pairs, parsing each source.
+priv fn state_of(files: [(str, str)]) -> GraphState needs { WebParser, GoParser } fails { bsqlite.Error } {
+    let state = GraphState { instance: std.text.repeat("ab", 32) }
+    for (path, src) in files {
+        let graph = empty_graph()
+        graph.scoped = true
+        if !collect(mut graph, PathInput { key: path.clone(), display: path.clone() }, src) { fail .Corrupt }
+        state.digests.insert(path.clone(), std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src))))
+        state.files.insert(path.clone(), move graph.facts)
+    }
+    move state
+}
+
+// Build a GraphState from hand-made facts, for precise control of names and starts.
+priv fn facts_state(files: [(str, FileFacts)]) -> GraphState {
+    let state = GraphState { instance: std.text.repeat("ab", 32) }
+    for (path, facts) in files {
+        state.digests.insert(path.clone(), std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(path))))
+        state.files.insert(path.clone(), facts.clone())
+    }
+    move state
+}
+
+// PublicationInfo as read_publication would return it, without the vena_* tables.
+priv fn info_of(mut db: bsqlite.Database, token: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
+    let info = PublicationInfo { token: token.clone(), automatic: false }
+    for file in move stored_files(mut db)? {
+        info.digests.insert(file.path.clone(), file.digest.clone())
+        info.paths.insert(file.id, file.path.clone())
+        info.files.insert(file.path.clone(), move file)
+    }
+    move info
+}
+
+// One declaration with the given name and start, in one file.
+priv fn decl(name: str, start: u32) -> Declaration {
+    Declaration { name: name.clone(), visibility: "local", line: 1, start: start, stop: start + name.len().to_u32(),
+        extent: 0, end: start + name.len().to_u32() + 6, signature_end: start + name.len().to_u32() + 3,
+        implementation: start + name.len().to_u32() + 4, exposure: "local",
+        body: start + name.len().to_u32() + 4, body_end: start + name.len().to_u32() + 6 }
+}
+
 test "search discards strict misses and ambiguity on the second observation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, WebParser, GoParser } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
-        let batch = Batch {}
-        empty_graph_tables(mut db)?
-        let info = PublicationInfo { token: "test", automatic: false }
-        let symbols = Symbols {}
-        let ext = Extension {}
-        ext.files.insert("a.ts", 1)
-        ext.files.insert("b.ts", 2)
-        let original = "function f() {}"
-        let digest = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(original)))
-        for path in ["a.ts", "b.ts"] {
-            let facts = FileFacts { declarations: [Declaration {
-                name: "f", visibility: "local", line: 1, start: 9, stop: 10,
-                extent: 0, end: 15, signature_end: 12, implementation: 13, exposure: "local", body: 13, body_end: 15,
-            }] }
-            info.digests.insert(path.clone(), digest.clone())
-            let _ = db.exec_params("INSERT INTO graph_files VALUES (?, ?, ?, ?)", [
-                sql_text(path), sql_text(digest), sql_text(extraction_version(path)), sql_text(std.json.encode(facts))])?
-            let _ = add_symbols(mut db, mut batch, mut ext, mut symbols, path, facts)?
-            flush(mut db, mut batch)?
-        }
+        let state = state_of([("a.ts", "function f() {}"), ("b.ts", "function f() {}")])?
+        publish_graph(mut db, "/root", state, "manifest")?
+        let info = info_of(mut db, "test")?
         for name in ["missing", "f"] {
             let opts = SearchOptions { target: name.clone(), symbol: true, by_id: false }
             let stable = query_publication(mut db, opts, info) { _checks => true }?
             assert stable.code == (if name == "f" { "AMBIGUOUS_TARGET" } else { "TARGET_NOT_FOUND" })
-            let source = original.clone()
             let observations: u64 = 0
             let page = query_publication(mut db, opts, info) { checks =>
                 observations += 1
                 if observations == 2 && name == "f" { assert checks.len() == 2 }
-                let current = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(source)))
-                source = "function g() {}"
-                current == digest
+                observations == 1
             }?
             assert observations == 2 && page.code == "STALE_INDEX"
             assert page.token.is_empty() && page.hits.is_empty() && page.freshness == "stale"
@@ -96,20 +118,215 @@ test "search discards strict misses and ambiguity on the second observation" {
     }
 }
 
-priv fn order_row(name: str, path: str, start: u32) -> SymbolRow {
-    SymbolRow {
-        id: "00", path: path.clone(), name: name.clone(),
-        decl: Declaration { name: name.clone(), visibility: "local", line: 1, start: start, stop: start + 1, extent: 0, end: 200, signature_end: 200, implementation: 0, exposure: "local", body: 0, body_end: 0 },
+test "search keys sort names, paths and starts like the index" {
+    // f before fa, a.ts before b.ts, start 9 before 109 and 255 before 256.
+    assert key_before(search_key(true, "f", "a.ts", 9).view_of(), search_key(true, "fa", "a.ts", 9).view_of())
+    assert key_before(search_key(true, "f", "a.ts", 9).view_of(), search_key(true, "f", "b.ts", 9).view_of())
+    assert key_before(search_key(true, "f", "a.ts", 9).view_of(), search_key(true, "f", "a.ts", 109).view_of())
+    assert key_before(search_key(true, "f", "a.ts", 255).view_of(), search_key(true, "f", "a.ts", 256).view_of())
+    // Repeated keys are not strictly ascending.
+    assert !key_before(search_key(true, "f", "a.ts", 9).view_of(), search_key(true, "f", "a.ts", 9).view_of())
+    // A reversed pair is not in order.
+    assert !key_before(search_key(true, "f", "a.ts", 109).view_of(), search_key(true, "f", "a.ts", 9).view_of())
+    assert !key_before(search_key(true, "f", "b.ts", 9).view_of(), search_key(true, "f", "a.ts", 9).view_of())
+    assert !key_before(search_key(true, "fa", "a.ts", 9).view_of(), search_key(true, "f", "a.ts", 9).view_of())
+}
+
+test "search pages order hits by name, path and start across offsets" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        // a.ts has f at 9 and 109, fa at 20; b.ts has f at 9, 255 and 256.
+        let state = facts_state([
+            ("a.ts", FileFacts { declarations: [decl("f", 9), decl("f", 109), decl("fa", 20)] }),
+            ("b.ts", FileFacts { declarations: [decl("f", 9), decl("f", 255), decl("f", 256)] }),
+        ])
+        publish_graph(mut db, "/root", state, "manifest")?
+        let info = info_of(mut db, "test")?
+        // One page holds all six rows in key order: f before fa, a.ts before b.ts.
+        let full = name_page(mut db, SearchOptions { target: "f", symbol: false, by_id: false, limit: 100 }, info, mut Map.new())?
+        assert full.code.is_empty() && full.hits.len() == 6
+        for i in 0..5 { assert full.hits[i].name == "f" }
+        assert full.hits[5].name == "fa"
+        assert full.hits[0].path == "a.ts" && full.hits[0].name_span[0] == 9
+        assert full.hits[1].path == "a.ts" && full.hits[1].name_span[0] == 109
+        assert full.hits[2].path == "b.ts" && full.hits[2].name_span[0] == 9
+        assert full.hits[3].path == "b.ts" && full.hits[3].name_span[0] == 255
+        assert full.hits[4].path == "b.ts" && full.hits[4].name_span[0] == 256
+        assert full.hits[5].path == "a.ts"
+        // Across pages with offset: each page continues where the last ended.
+        for offset in 0..6 {
+            let opts = SearchOptions { target: "f", symbol: false, by_id: false, limit: 2, offset: offset }
+            let page = name_page(mut db, opts, info, mut Map.new())?
+            assert page.hits.len() == std.num.min(2, 6 - offset)
+            for j in 0..page.hits.len() {
+                assert page.hits[j].id == full.hits[offset + j].id
+            }
+        }
     }
 }
 
-test "search rejects repeated and reversed rows inside a page" {
-    assert in_order([]) && in_order([order_row("f", "a.ts", 9)])
-    assert in_order([order_row("f", "a.ts", 9), order_row("f", "a.ts", 109), order_row("f", "b.ts", 9), order_row("fa", "a.ts", 9)])
-    assert !in_order([order_row("f", "a.ts", 9), order_row("f", "a.ts", 9)])
-    assert !in_order([order_row("f", "a.ts", 109), order_row("f", "a.ts", 9)])
-    assert !in_order([order_row("f", "b.ts", 9), order_row("f", "a.ts", 9)])
-    assert !in_order([order_row("fa", "a.ts", 9), order_row("f", "a.ts", 9)])
+test "search prefix with the maximal scalar U+10FFFF has an upper bound" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let max = ""
+        max.push_scalar(1114111)
+        let state = facts_state([("a.ts", FileFacts { declarations: [decl(max, 9), decl("a", 30)] })])
+        publish_graph(mut db, "/root", state, "manifest")?
+        let info = info_of(mut db, "test")?
+        let opts = SearchOptions { target: max.clone(), symbol: false, by_id: false }
+        let page = name_page(mut db, opts, info, mut Map.new())?
+        assert page.hits.len() == 1 && page.hits[0].name == max
+        // The smaller name is below the lower bound of the maximal prefix.
+        let opts = SearchOptions { target: "a", symbol: false, by_id: false }
+        let page = name_page(mut db, opts, info, mut Map.new())?
+        assert page.hits.len() == 1 && page.hits[0].name == "a"
+    }
+}
+
+test "search exact name that is a prefix of another" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let state = facts_state([("a.ts", FileFacts { declarations: [decl("f", 9), decl("fa", 30)] })])
+        publish_graph(mut db, "/root", state, "manifest")?
+        let info = info_of(mut db, "test")?
+        // Symbol search for "f" finds only f, not fa.
+        let opts = SearchOptions { target: "f", symbol: true, by_id: false }
+        let page = name_page(mut db, opts, info, mut Map.new())?
+        assert page.code.is_empty() && page.hits.len() == 1 && page.hits[0].name == "f"
+        // Prefix search for "f" finds both.
+        let opts = SearchOptions { target: "f", symbol: false, by_id: false }
+        let page = name_page(mut db, opts, info, mut Map.new())?
+        assert page.hits.len() == 2 && page.hits[0].name == "f" && page.hits[1].name == "fa"
+    }
+}
+
+test "search symbol by ID finds duplicates and rejects misses" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        // Two declarations named f at different starts: both are duplicates.
+        let state = facts_state([("a.ts", FileFacts { declarations: [decl("f", 9), decl("f", 30)] })])
+        publish_graph(mut db, "/root", state, "manifest")?
+        let info = info_of(mut db, "test")?
+        let symbols = file_symbols(mut db, info, "a.ts")?
+        assert symbols.ids.len() == 2
+        assert symbols.ids[0].ends_with("@9") && symbols.ids[1].ends_with("@30")
+        // Each duplicate ID finds its own hit.
+        for i in 0..2 {
+            let opts = SearchOptions { target: symbols.ids[i].clone(), symbol: true, by_id: true }
+            let page = id_page(mut db, opts, info, mut Map.new())?
+            assert page.code.is_empty() && page.hits.len() == 1
+            assert page.hits[0].name_span[0] == symbols.facts.declarations[i].start
+        }
+        // The ID without @start matches neither duplicate.
+        let base = symbols.ids[0].split("@")[0].clone()
+        let opts = SearchOptions { target: base.clone(), symbol: true, by_id: true }
+        let page = id_page(mut db, opts, info, mut Map.new())?
+        assert page.code == "TARGET_NOT_FOUND"
+        // A wrong @start is TARGET_NOT_FOUND.
+        let opts = SearchOptions { target: "${base}@10", symbol: true, by_id: true }
+        let page = id_page(mut db, opts, info, mut Map.new())?
+        assert page.code == "TARGET_NOT_FOUND"
+        // The module ID is TARGET_NOT_FOUND.
+        let opts = SearchOptions { target: symbols.module_id.clone(), symbol: true, by_id: true }
+        let page = id_page(mut db, opts, info, mut Map.new())?
+        assert page.code == "TARGET_NOT_FOUND"
+        // An ID of an unpublished path is TARGET_NOT_FOUND.
+        let facts = FileFacts {}
+        let other = symbol_key("other.ts", facts, "f")
+        let opts = SearchOptions { target: other, symbol: true, by_id: true }
+        let page = id_page(mut db, opts, info, mut Map.new())?
+        assert page.code == "TARGET_NOT_FOUND"
+        // A changed last digit of a real ID is TARGET_NOT_FOUND.
+        let last = symbols.ids[0][symbols.ids[0].len() - 1..symbols.ids[0].len()].clone()
+        let changed = symbols.ids[0][0..symbols.ids[0].len() - 1].clone()
+        changed.push(if last == "0" { "1" } else { "0" })
+        let opts = SearchOptions { target: changed, symbol: true, by_id: true }
+        let page = id_page(mut db, opts, info, mut Map.new())?
+        assert page.code == "TARGET_NOT_FOUND"
+    }
+}
+
+test "search read_publication refuses each count of the completeness check wrong by one" {
+    provide { std.sys.Host } {
+        for sql in [
+            "DELETE FROM graph_symbols WHERE sym_id = 2",
+            "INSERT INTO graph_symbols SELECT 99, file_id, flags, start_byte, end_byte, line_no, extent_start, extent_end, body_start, body_end, sig_end, impl_start, id_hash, name, search_ord || x'00' FROM graph_symbols WHERE sym_id = 2",
+            "UPDATE graph_symbols SET search_ord = x'00' WHERE sym_id = 2",
+        ] {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let state = facts_state([("a.ts", FileFacts { declarations: [decl("f", 9)] })])
+            let digest = state.digests.get_view("a.ts") ?? fail bsqlite.Error.Corrupt
+            let entries: Vec<str> = [graph_entry("a.ts", digest)]
+            let manifest = graph_manifest(mut entries, FORMAT_EXPLICIT)
+            publish_graph(mut db, "/root", state, manifest)?
+            let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
+            let _ = db.exec_params("INSERT INTO vena_meta VALUES (?)", [sql_text(FORMAT_EXPLICIT)])?
+            let _ = db.exec("CREATE TABLE vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
+            let _ = db.exec_params("INSERT INTO vena_snapshot VALUES ('t', '/root')", [])?
+            let _ = db.exec(sql)?
+            assert (try read_publication(mut db, "/root")) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "search refuses an altered row of a hit file" {
+    provide { std.sys.Host } {
+        // Two declarations: the search hits "f", the mutations target "g".
+        // The file still contributes a hit, so all its rows are verified.
+        for sql in [
+            "UPDATE graph_symbols SET name = 'h' WHERE sym_id = 3",
+            "UPDATE graph_symbols SET search_ord = x'0167' WHERE sym_id = 3",
+            "UPDATE graph_symbols SET flags = flags + 4 WHERE sym_id = 3",
+            "UPDATE graph_symbols SET file_id = 99 WHERE sym_id = 3",
+            "UPDATE graph_symbols SET sym_id = 0 WHERE sym_id = 3",
+        ] {
+            let db = bsqlite.Database.open_memory_rw()?
+            defer bsqlite.Database.close(move db)
+            let state = facts_state([("a.ts", FileFacts { declarations: [decl("f", 9), decl("g", 30)] })])
+            publish_graph(mut db, "/root", state, "manifest")?
+            let info = info_of(mut db, "test")?
+            let _ = db.exec(sql)?
+            let opts = SearchOptions { target: "f", symbol: true, by_id: false }
+            assert (try name_page(mut db, opts, info, mut Map.new())) is .Err(.Corrupt)
+        }
+    }
+}
+
+test "search does not notice an altered row of a file without a hit" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let state = facts_state([
+            ("a.ts", FileFacts { declarations: [decl("f", 9)] }),
+            ("b.ts", FileFacts { declarations: [decl("g", 9)] }),
+        ])
+        publish_graph(mut db, "/root", state, "manifest")?
+        let info = info_of(mut db, "test")?
+        // Alter a row of b.ts, which contributes no hit for "f". The counts
+        // still agree, so the search answers as before; the next refresh
+        // notices the alteration.
+        let _ = db.exec("UPDATE graph_symbols SET name = 'h' WHERE sym_id = 3")?
+        let opts = SearchOptions { target: "f", symbol: true, by_id: false }
+        let page = name_page(mut db, opts, info, mut Map.new())?
+        assert page.code.is_empty() && page.hits.len() == 1 && page.hits[0].path == "a.ts"
+    }
+}
+
+test "search read_publication refuses an older graph format as Unsupported" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
+        let _ = db.exec_params("INSERT INTO vena_meta VALUES (?)", [sql_text(FORMAT_EXPLICIT)])?
+        let _ = db.exec("CREATE TABLE graph_meta(format TEXT NOT NULL, root TEXT NOT NULL, instance TEXT NOT NULL, generation INTEGER NOT NULL, manifest TEXT NOT NULL, resolver TEXT NOT NULL, token TEXT NOT NULL, next_file_id INTEGER NOT NULL, next_sym_id INTEGER NOT NULL, next_site_id INTEGER NOT NULL)")?
+        let _ = db.exec_params("INSERT INTO graph_meta VALUES ('vena-graph-v2', '/root', 'i', 1, 'm', ?, 't', 1, 1, 1)", [sql_text(GRAPH_RESOLVER)])?
+        assert (try read_publication(mut db, "/root")) is .Err(.Unsupported)
+    }
 }
 
 test "search source reads refuse by size before growing the buffer" {

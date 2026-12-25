@@ -2,34 +2,45 @@ namespace vena
 
 priv struct PublicationInfo {
     token: str, automatic: bool, digests: Map<str, str> = Map.new(),
+    files: Map<str, StoredFile> = Map.new(), paths: Map<i64, str> = Map.new(),
 }
 
 priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo needs { std.sys.Fs } fails { bsqlite.Error } {
     let format = check_format(mut db)?
     if !format.starts_with("vena-graph-") { fail .Unsupported }
-    // A page boundary can hide repeated keys. Require the publisher's
-    // primary key before relying on ID uniqueness anywhere in this image.
-    let schema = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'graph_symbols'")?
-    if schema.len() != 1 || text_cell(schema, 0, 0)? != GRAPH_SYMBOL_SCHEMA { fail .Corrupt }
-    let snapshot = db.query("SELECT root FROM vena_snapshot")?
-    if snapshot.len() != 1 || text_cell(snapshot, 0, 0)? != root { fail .Corrupt }
+    // Check the format first, so that an older graph is Unsupported and not Corrupt.
     let meta = db.query("SELECT format, root, resolver, instance, generation, manifest, token FROM graph_meta")?
     if meta.len() != 1 || text_cell(meta, 0, 0)? != GRAPH_FORMAT || text_cell(meta, 0, 1)? != root ||
         text_cell(meta, 0, 2)? != GRAPH_RESOLVER { fail .Unsupported }
+    if !valid_schema(mut db)? { fail .Corrupt }
+    let snapshot = db.query("SELECT root FROM vena_snapshot")?
+    if snapshot.len() != 1 || text_cell(snapshot, 0, 0)? != root { fail .Corrupt }
     let instance = text_cell(meta, 0, 3)?
     let cell = meta.cell(0, 4) ?? fail .Corrupt
     let generation = cell.as_i64() ?? fail .Corrupt
     if generation < 1 || !valid_digest(instance) { fail .Corrupt }
     let info = PublicationInfo { token: text_cell(meta, 0, 6)?, automatic: format == FORMAT_DISCOVERY }
-    let rows = db.query("SELECT path, digest, extractor FROM graph_files")?
+    for file in move stored_files(mut db)? {
+        let path = file.path.clone()
+        if info.files.contains(path.clone()) || info.paths.contains(file.id) { fail .Corrupt }
+        if !supported(path) || path.starts_with("/") || path.starts_with("../") || std.path.normalize(path) != path ||
+            !valid_digest(file.digest) || file.extractor != extraction_version(path) { fail .Corrupt }
+        if path.ends_with(".go") {
+            if file.pkg.is_empty() || (conditional_go(path) && !file.conditional) { fail .Corrupt }
+        } else if !file.pkg.is_empty() || file.conditional { fail .Corrupt }
+        info.digests.insert(path.clone(), file.digest.clone())
+        info.paths.insert(file.id, path.clone())
+        info.files.insert(move path, move file)
+    }
+    // No declaration is missing from the sort index or the table. A search
+    // reads the facts of the files it returns. It does not notice altered facts
+    // of another file, but the next refresh does.
+    let declared = number(mut db, "SELECT coalesce(sum(decl_count), 0) FROM graph_files")?
+    if number(mut db, "SELECT count(*) FROM graph_symbols WHERE search_ord >= x'01'")? != declared ||
+        row_count(mut db, "symbols")? != declared + info.files.len() { fail .Corrupt }
     let entries: Vec<str> = []
-    for i in 0..rows.len() {
-        let path = text_cell(rows, i, 0)?
-        let digest = text_cell(rows, i, 1)?
-        if info.digests.contains(path) || !supported(path) || path.starts_with("/") || path.starts_with("../") || std.path.normalize(path) != path ||
-            !valid_digest(digest) || text_cell(rows, i, 2)? != extraction_version(path) { fail .Corrupt }
-        entries.push(graph_entry(path, digest))
-        info.digests.insert(move path, move digest)
+    for path in info.digests.keys_view() {
+        entries.push(graph_entry(path, info.digests.get_view(path) ?? fail .Corrupt))
     }
     let manifest = graph_manifest(mut entries, format)
     if manifest != text_cell(meta, 0, 5)? || info.token != graph_token(instance, generation.to_u64(), manifest) { fail .Corrupt }

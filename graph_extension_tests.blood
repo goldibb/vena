@@ -696,32 +696,33 @@ test "extension counters must match the stored rows" {
     }
 }
 
-/// Write a graph with these stream rows. Return the bytes of the database and the root page of the sort index.
-priv fn stream_image(path: str, move rows: Vec<StreamRow>) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
+/// Write a graph with these stream rows. Return the bytes of the database and the root page of the table or index.
+priv fn stream_image(path: str, name: str, move rows: Vec<StreamRow>) -> (Vec<u8>, u64) needs { std.sys.Fs } fails { bsqlite.Error, std.sys.IoError } {
     let root = {
         let db = bsqlite.Database.open_rw(path)?
         defer bsqlite.Database.close(move db)
         publish_functions(mut db)?
         publish_rows(mut db, move rows)?
-        number(mut db, "SELECT rootpage FROM sqlite_master WHERE name = 'graph_streams_ord'")?
+        number(mut db, "SELECT rootpage FROM sqlite_master WHERE name = '$name'")?
     }
     (std.sys.Fs.read(path)?, root)
 }
 
-test "extension counts the rows in the sort index too" {
+test "extension notices a row lost from the table or from the sort index" {
     provide { std.sys.MemFs } {
-        let (image, root) = stream_image("/two", [call_row("incoming", 2, 9), call_row("incoming", 2, 109)])?
-        let (fewer, same) = stream_image("/one", [call_row("incoming", 2, 9)])?
-        assert root == same && image.len() == fewer.len()
-        // Put the index page with one entry next to the table with two rows.
-        let size = std.bytes.load_u16_be(image, 16).to_u64()
-        for i in (root - 1) * size..root * size { image[i] = fewer[i] }
-        std.sys.Fs.write("/lost", image)?
-        let db = bsqlite.Database.open_rw("/lost")?
-        defer bsqlite.Database.close(move db)
-        let id = id_of(mut db, 2)?
-        assert row_count(mut db, "streams")? == 2
-        assert (try open_stream(mut db, "incoming", id)) is .Err(.Corrupt)
+        for name in ["graph_streams", "graph_streams_ord"] {
+            let (image, root) = stream_image("/two-$name", name, [call_row("incoming", 2, 9), call_row("incoming", 2, 109)])?
+            let (fewer, same) = stream_image("/one-$name", name, [call_row("incoming", 2, 9)])?
+            assert root == same && image.len() == fewer.len()
+            // Put a page with one row or entry into the database with two.
+            let size = std.bytes.load_u16_be(image, 16).to_u64()
+            for i in (root - 1) * size..root * size { image[i] = fewer[i] }
+            std.sys.Fs.write("/$name", image)?
+            let db = bsqlite.Database.open_rw("/$name")?
+            defer bsqlite.Database.close(move db)
+            assert stored_preparation(mut db)?.entries == 2
+            assert (try preparation(mut db)) is .Err(.Corrupt)
+        }
     }
 }
 
