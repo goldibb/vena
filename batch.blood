@@ -8,8 +8,8 @@ priv const BATCH_BYTES: u64 = 262144
 /// Rows waiting for one table.
 priv struct Pending { table: str, width: u64, values: Vec<bsqlite.OwnedVal> = [], bytes: u64 = 0 }
 
-/// Tables stand in the order of their first row. A row that refers to
-/// another one must be added after it, so its table also comes later.
+/// Tables stand in the order of their first row. With foreign keys on, a row
+/// that refers to another one must be added after it.
 priv struct Batch { tables: Vec<Pending> = [], places: Map<str, u64> = Map.new(), bytes: u64 = 0 }
 
 priv fn add_row(mut db: bsqlite.Database, mut batch: Batch, table: str, values: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { bsqlite.Error } {

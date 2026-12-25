@@ -234,7 +234,8 @@ pub fn main() -> u8 {
             try { refresh(args, scope, mut diag.data)? } catch { e => {
                 diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
                 std.sys.Stdio.eprintln("index failed: $e")
-                let hint = refresh_hint(e)
+                // Only this case has a remedy that the user has not just tried.
+                let hint = if args[1] == "--db" && args[3] != "--full" { refresh_hint(e) } else { "" }
                 if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
                 1
             } }

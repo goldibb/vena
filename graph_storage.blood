@@ -56,11 +56,13 @@ priv fn load_graph(mut db: bsqlite.Database, root: str, mut state: GraphState) n
         state.rebuild = true
         return
     }
-    if !complete_graph(mut db)? {
+    if !state.rebuild && !complete_graph(mut db)? {
         state.rebuild = true
         return
     }
     if text_cell(meta, 0, 5)? == GRAPH_RESOLVER { state.previous = text_cell(meta, 0, 4)? }
+    // A full refresh reuses no file, so a damaged one must not stop it.
+    if state.rebuild { return }
     for file in move stored_files(mut db)? {
         if file.extractor == extraction_version(file.path) {
             state.digests.insert(file.path.clone(), file.digest.clone())
@@ -87,9 +89,12 @@ priv fn declaration_key(path: str, facts: FileFacts, duplicate: Set<str>, decl: 
     move id
 }
 
-/// Store the module and the functions of one file. Returns the seal of its
-/// declarations and the code of the gap that hides its names.
-priv fn add_symbols(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension, mut symbols: Symbols, path: str, facts: FileFacts) -> (str, i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// What graph_files says about the declarations of a file. Gap is the code of
+/// the gap that hides their names.
+priv struct Declared { seal: str, gap: i64, count: u64 }
+
+/// Store the module and the functions of one file.
+priv fn add_symbols(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension, mut symbols: Symbols, path: str, facts: FileFacts) -> Declared needs { std.sys.Fs } fails { bsqlite.Error } {
     let file = (ext.files.lookup(path) ?? fail .Corrupt).to_i64()
     let module_id = symbol_key(path, facts, "")
     let module = new_symbol(mut ext, module_id)
@@ -111,6 +116,7 @@ priv fn add_symbols(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extensi
     if !gap.is_empty() { symbols.uncertain_modules.insert(path.clone(), move gap) }
     ext.p.declarations += facts.declarations.len()
     let copies = declaration_counts(facts)?
+    let distinct = copies.len()
     let check = declaration_seal(path, facts.pkg, facts.conditional)
     for decl in facts.declarations {
         // Charge every copy, but two declarations cannot share a position.
@@ -127,7 +133,7 @@ priv fn add_symbols(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extensi
         options.push(Target { id: move id, exported: decl.visibility == "export", executable: decl.body != 0, conditional: facts.conditional })
         symbols.names.insert(move key, move options)
     }
-    (sealed(check), uncertain)
+    Declared { seal: sealed(check), gap: uncertain, count: distinct }
 }
 
 /// How often each declaration occurs, by its start.
@@ -242,7 +248,7 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
     paths.sort()
     for i in 0..paths.len() { ext.files.insert(paths[i].clone(), (i + 1).to_u32()) }
     let parts: Vec<Preparation> = []
-    let declared: Vec<(str, i64)> = []
+    let declared: Vec<Declared> = []
     for path in paths {
         let before = open_part(mut ext.p)
         declared.push(add_symbols(mut db, mut batch, mut ext, mut symbols, path, state.files.get_view(path) ?? fail .Corrupt)?)
@@ -258,12 +264,13 @@ priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, ma
         let file = (i + 1).to_i64()
         add_row(mut db, mut batch, "graph_files", [
             .Int(file), sql_text(path), sql_text(state.digests.lookup(path) ?? fail .Corrupt), sql_text(extraction_version(path)), sql_text(facts.pkg),
-            bsqlite.OwnedVal.bool(facts.conditional), .Int(declared[i].1), .Int(declaration_counts(facts)?.len().to_i64()), .Int(used.1.to_i64()),
-            sql_text(declared[i].0), sql_text(used.0)])?
+            bsqlite.OwnedVal.bool(facts.conditional), .Int(declared[i].gap), .Int(declared[i].count.to_i64()), .Int(used.1.to_i64()),
+            sql_text(declared[i].seal), sql_text(used.0)])?
         add_row(mut db, mut batch, "graph_file_prep", part_row(file, parts[i], part))?
     }
     write_extension(mut db, mut batch, mut ext)?
     graph_indexes(mut db)?
+    refuse_orphans(mut db, GRAPH_ORPHANS)?
     let generation = if changed { state.generation + 1 } else { state.generation }
     let token = graph_token(state.instance, generation, manifest)
     let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", [

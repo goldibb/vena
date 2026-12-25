@@ -250,6 +250,9 @@ hand-labelled expectations, independently of the query code.
 
 ## Gaps and minimal delivery order after approval
 
+This section records the plan for the first version, with the graph format of
+that time. [Read cost](#read-cost) describes the current one.
+
 1. One test owner freezes the cases above in a new synthetic CLI suite using
    the [graph test](../tests/graph.py) harness pattern. Capture the initial
    usage failures. Verify graph rows independently before blaming lookup.

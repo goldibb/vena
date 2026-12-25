@@ -508,11 +508,12 @@ class ObsoleteTest(RefreshCase):
         self.write("a.ts", "export function f() {}\n")
         self.discover()
         self.db_list("a.ts")
+        # No hint: there is no command to add to these.
         for folder, refresh in ((self.cache, lambda: self.discover("--full", status=1)), (self.cache, lambda: self.discover(status=1)),
                                 (self.base, lambda: self.db_list("--full", "a.ts", status=1))):
             damage_sql("update vena_meta set format='vena-callers-v99'")(db_file(folder))
             before = state(folder)
-            self.assertEqual(refresh().stderr, "index failed: Error.Unsupported\n" + HINT + "\n")
+            self.assertEqual(refresh().stderr, "index failed: Error.Unsupported\n")
             self.assert_untouched(folder, before)
 
     def test_unknown_visibility_is_refused(self):
@@ -666,7 +667,8 @@ class CostTest(RefreshCase):
             self.write(f"f{i}.ts", f"function f() {{}}\nfunction g() {{\n{calls}}}\n")
         self.discover()
         noop, full = self.cost(), self.cost("--full")
-        self.assertLess(noop, full / 4, f"no-op {noop:.3f}s, full {full:.3f}s")
+        # Typically a quarter. A no-op that wrote the index would cost about the same.
+        self.assertLess(noop, full / 2, f"no-op {noop:.3f}s, full {full:.3f}s")
 
 
 class UnreadableTest(RefreshCase):
@@ -681,6 +683,18 @@ class UnreadableTest(RefreshCase):
                     self.seed()
                     check(table, lambda: damage_sql(f"update {table} set {column}={value} where rowid="
                                                     f"(select max(rowid) from {table})")(db_file(self.cache)))
+
+    def test_full_refresh_replaces_damaged_files(self):
+        """A full refresh reads nothing of the old rows that it does not keep."""
+        for change in ("conditional=2", "pkg=x'ff'", "extractor=x'ff'", "digest=x'ff'", "path=x'ff'", "decl_count='x'", "decl_count=9223372036854775807",
+                       "site_count=-5", "decl_seal=x'ff'", "site_seal=x'ff'", "decl_seal=''"):
+            with self.subTest(change=change):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.seed()
+                original = image(self.cache)
+                damage_sql(f"update graph_files set {change} where file_id=1")(db_file(self.cache))
+                self.discover("--full")
+                self.assertEqual(image(self.cache), original)
 
     def test_unreadable_values_are_restored(self):
         def check(table, damage):

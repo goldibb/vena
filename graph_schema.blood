@@ -5,8 +5,8 @@ priv const GRAPH_SYMBOL_SCHEMA: str = "CREATE TABLE graph_symbols(sym_id INTEGER
 // Names of enums and flags are in codes.blood and graph_rows.blood. No table
 // has more than 16 columns, and file_id comes before other numbers: the engine
 // checks and deletes such rows fastest. The three next_* numbers,
-// graph_deps and graph_file_prep are not read yet. They let a later refresh
-// change the graph of one file without a new format.
+// uncertain, graph_decisions, graph_deps and graph_file_prep are not read yet.
+// They let a later refresh change the graph of one file without a new format.
 priv const GRAPH_TABLES: [str; 11] = [
     "CREATE TABLE graph_meta(format TEXT NOT NULL, root TEXT NOT NULL, instance TEXT NOT NULL, generation INTEGER NOT NULL, manifest TEXT NOT NULL, resolver TEXT NOT NULL, token TEXT NOT NULL, next_file_id INTEGER NOT NULL, next_sym_id INTEGER NOT NULL, next_site_id INTEGER NOT NULL)",
     "CREATE TABLE graph_preparation(id INTEGER PRIMARY KEY, counters TEXT NOT NULL, digest TEXT NOT NULL)",
@@ -34,6 +34,29 @@ priv const GRAPH_INDEXES: [str; 11] = [
     "CREATE UNIQUE INDEX graph_streams_ord ON graph_streams(tag, endpoint_sym, probe_key, site_ord)",
     "CREATE INDEX graph_streams_file ON graph_streams(file_id)",
 ]
+
+// Rows that refer to a missing one, for every reference declared above. The
+// tables are loaded with foreign keys off. PRAGMA foreign_key_check needs about
+// ten times as long as these joins.
+priv const GRAPH_ORPHANS: [str; 7] = [
+    "graph_symbols c LEFT JOIN graph_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
+    "graph_file_prep c LEFT JOIN graph_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
+    "graph_deps c LEFT JOIN graph_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
+    "graph_coverage c LEFT JOIN graph_symbols s ON s.sym_id = c.sym_id WHERE s.sym_id IS NULL",
+    "graph_sites c LEFT JOIN graph_files f ON f.file_id = c.file_id LEFT JOIN graph_symbols s ON s.sym_id = c.owner_sym WHERE f.file_id IS NULL OR s.sym_id IS NULL",
+    "graph_decisions c LEFT JOIN graph_files f ON f.file_id = c.file_id LEFT JOIN graph_sites u ON u.site_id = c.site_id WHERE f.file_id IS NULL OR u.site_id IS NULL",
+    "graph_streams c LEFT JOIN graph_files f ON f.file_id = c.file_id LEFT JOIN graph_symbols s ON s.sym_id = c.peer_sym WHERE f.file_id IS NULL OR s.sym_id IS NULL",
+]
+// Every refresh looks for these, also one that keeps the graph.
+priv const EDGE_ORPHANS: [str; 1] = [
+    "graph_edges c LEFT JOIN graph_files f ON f.file_id = c.file_id LEFT JOIN graph_symbols s ON s.sym_id = c.source_sym LEFT JOIN graph_symbols t ON t.sym_id = c.target_sym LEFT JOIN graph_sites u ON u.site_id = c.site_id WHERE f.file_id IS NULL OR s.sym_id IS NULL OR t.sym_id IS NULL OR u.site_id IS NULL",
+]
+
+priv fn refuse_orphans(mut db: bsqlite.Database, orphans: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for rows in orphans {
+        if !db.query("SELECT 1 FROM $rows LIMIT 1")?.is_empty() { fail .Corrupt }
+    }
+}
 
 priv fn run_all(mut db: bsqlite.Database, statements: [str]) needs { std.sys.Fs } fails { bsqlite.Error } {
     for sql in statements { let _ = db.exec(sql)? }

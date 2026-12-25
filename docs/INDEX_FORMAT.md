@@ -17,7 +17,8 @@ as they do and what a reader may rely on.
 | `vena-graph-v3` | `graph_meta.format` | Graph tables |
 
 No reader accepts an older format, and none migrates. `index --cache` replaces
-an older index in its transaction, `index --db` only with `--full`. The graph
+an older index in its transaction, `index --db` only with `--full` and never one
+that was written with `--cache`, such as the old `vena-discovery-v1`. The graph
 keeps its instance and raises its generation, so a token of the older graph
 is recognized as old. Nothing else of the older index is reused.
 
@@ -54,8 +55,11 @@ so the order equals that of the separate fields.
 | `graph_preparation` | index | Counters of the [limits](GRAPH_EXTENSIONS.md#limits) |
 | `graph_file_prep` | file | The share of a file in these counters |
 
-The next free numbers, `graph_deps` and `graph_file_prep` have no reader yet.
-They let a later version change the graph of one file without another format.
+The next free numbers, `graph_decisions`, `graph_deps`, `graph_file_prep` and
+`graph_files.uncertain` have no reader yet. The last one says why names of a file
+stay unresolved. They let a later version change the graph of one file without
+another format. A refresh does not notice a lost row of `graph_decisions`,
+`graph_edges` or `graph_deps`.
 
 ## Writing
 
@@ -63,9 +67,9 @@ Rows go into new tables in ascending order and without indexes. The indexes
 follow in the same transaction. The engine then fills its pages, while an index
 that exists before its rows leaves many half empty. Only a refresh that keeps the
 callers tables also keeps their indexes. The writer loads with
-foreign keys off, as a parent can follow its children, and then looks for edges
-without a symbol or use. The tests run the full `foreign_key_check` and
-`integrity_check`.
+foreign keys off, as a parent can follow its children, and then looks for rows
+of every table that refer to a missing one. The tests also run
+`foreign_key_check` and `integrity_check`.
 
 ## Checks
 

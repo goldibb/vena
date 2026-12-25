@@ -88,3 +88,38 @@ test "graph numbers follow the paths and not the order of the inputs" {
         assert dumps[0] == dumps[1]
     }
 }
+
+priv fn refuse_all_orphans(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    refuse_orphans(mut db, CALLER_ORPHANS)?
+    refuse_orphans(mut db, EDGE_ORPHANS)?
+    refuse_orphans(mut db, GRAPH_ORPHANS)?
+}
+
+test "a refresh refuses a row that refers to a missing one" {
+    provide { std.sys.Host, WebParser, GoParser } {
+        let checked: u64 = 0
+        let unnoticed: Vec<str> = []
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        create_callers(mut db)?
+        publish_graph(mut db, "/root", sample_state()?, "manifest")?
+        let _ = db.exec("INSERT INTO vena_files VALUES (1, 'a.ts', 'a.ts', '', '')")?
+        let _ = db.exec("INSERT INTO vena_defs VALUES (1, 0, 'f')")?
+        let _ = db.exec("INSERT INTO vena_calls VALUES (1, 1, 'f', '', '')")?
+        refuse_all_orphans(mut db)?
+        // Every declared reference, so that none can be forgotten.
+        for table in names_of(mut db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")? {
+            let references = db.query("PRAGMA foreign_key_list($table)")?
+            for i in 0..references.len() {
+                let column = text_cell(references, i, 3)?
+                let _ = db.exec("SAVEPOINT intact")?
+                let _ = db.exec("UPDATE $table SET $column = 999 WHERE rowid = (SELECT max(rowid) FROM $table)")?
+                let result = try { refuse_all_orphans(mut db)? }
+                if !(result is .Err(.Corrupt)) { unnoticed.push("$table.$column") }
+                let _ = db.exec("ROLLBACK TO intact")?
+                checked += 1
+            }
+        }
+        assert std.text.join(unnoticed, "; ") == "" && checked == 16
+    }
+}

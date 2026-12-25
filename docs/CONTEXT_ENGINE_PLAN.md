@@ -40,7 +40,7 @@ Its [limits](../limits.blood) are 100 hits and 60,000 data bytes.
 [Discovery](DISCOVERY.md) also checks additions on strict reads. Explicit
 lists cannot see unlisted additions.
 
-Scoped indexing also publishes [graph v2](../graph_storage.blood) with
+Scoped indexing also publishes [graph v3](../graph_storage.blood) with
 resolver `syntax-v2`. It stores declarations, sites, decisions and bound
 edges. [Graph extensions](GRAPH_EXTENSIONS.md) add what stage 3 below asks for:
 signature and implementation ranges, exposure, safe line ranges, streams in

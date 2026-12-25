@@ -34,6 +34,12 @@ priv fn check_format(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails
     fail .Unsupported
 }
 
+// As GRAPH_ORPHANS, for callers tables that a refresh has loaded anew.
+priv const CALLER_ORPHANS: [str; 2] = [
+    "vena_defs c LEFT JOIN vena_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
+    "vena_calls c LEFT JOIN vena_files f ON f.file_id = c.file_id WHERE f.file_id IS NULL",
+]
+
 /// Created: the tables are new and still without indexes. Rebuild: the caller
 /// replaces them after reading the old file list.
 @derive(Copy)
@@ -204,13 +210,12 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
     let batch = Batch {}
-    let state = GraphState {}
+    let state = GraphState { rebuild: full }
     let prepared = setup(mut db, full, !root.is_empty())?
     let meta = db.query("SELECT format FROM vena_meta")?
     let prior = text_cell(meta, 0, 0)?
     if !root.is_empty() {
         load_graph(mut db, root, mut state)?
-        if full { state.rebuild = true }
     }
     let old = db.query("SELECT file_id, path, digest, display FROM vena_files")?
     let previous: Map<str, OldFile> = Map.new()
@@ -292,7 +297,10 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     }
     flush(mut db, mut batch)?
     let respelled = refresh_displays(mut db, previous, reused)?
-    if prepared.created || prepared.rebuild { create_indexes(mut db)? }
+    if prepared.created || prepared.rebuild {
+        create_indexes(mut db)?
+        refuse_orphans(mut db, CALLER_ORPHANS)?
+    }
     if !automatic {
         let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
         if packages.len() > 1 {
@@ -322,8 +330,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     }
     if !root.is_empty() {
         publish_graph(mut db, root, state, manifest)?
-        let dangling = db.query("SELECT e.site_id FROM graph_edges e LEFT JOIN graph_symbols s ON s.sym_id = e.source_sym LEFT JOIN graph_symbols t ON t.sym_id = e.target_sym LEFT JOIN graph_sites u ON u.site_id = e.site_id WHERE s.sym_id IS NULL OR t.sym_id IS NULL OR u.site_id IS NULL LIMIT 1")?
-        if !dangling.is_empty() { fail .Corrupt }
+        refuse_orphans(mut db, EDGE_ORPHANS)?
         if !unchanged_inputs(root, automatic, inputs, state) { fail .Busy }
     }
     let _ = db.exec("COMMIT")?
