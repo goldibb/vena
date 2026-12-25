@@ -414,8 +414,9 @@ class RepairTest(RefreshCase):
         self.assertEqual(image(self.cache), original)
 
     def test_repair_out_of_range_ids(self):
-        # Moving an endpoint outside the range leaves the order and seals intact.
+        # Give each table distinct endpoints so either missing bound is observable.
         self.write("a.ts", "function a() { missing(); other() }\nfunction idle() {}\n")
+        self.write("b.ts", "function b() {}\n")
         self.discover()
         original = image(self.cache)
         clean = db_file(self.cache).read_bytes()
@@ -424,7 +425,7 @@ class RepairTest(RefreshCase):
                 with self.subTest(table=table, value=value):
                     db_file(self.cache).write_bytes(clean)
                     damage_sql(f"update {table} set {key}={value} where {key}=(select {end}({key}) from {table})")(db_file(self.cache))
-                    self.assertEqual(self.discover().stdout, "parsed=1 reused=0 removed=0\n")
+                    self.assertEqual(self.discover().stdout, "parsed=2 reused=0 removed=0\n")
                     self.assertEqual(image(self.cache), original)
                     with connect(self.cache) as db:
                         self.assertEqual(db.execute("pragma foreign_key_check").fetchall(), [])
