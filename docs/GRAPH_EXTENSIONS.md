@@ -21,21 +21,18 @@ on another Python. Vena itself gains no runtime dependency.
 
 ## Publication
 
-Graph v2 with extractor12 rebuilds v1 in the staging transaction. The callers
-tables did not change, so `callers` and MCP still read a v1 cache before its
-first refresh. Search and symbol read v2 only and answer INDEX_UNAVAILABLE
-until then. A refresh also rebuilds from source if an extension table,
-its uniqueness constraint or any of its rows is missing. The file seal
-rejects accidental changes to reused facts and keeps the live cache. A refresh
-counts extension rows but does not read them. Recover from a changed row or
-seal with `--full`. A seal is not a defense against hostile replacement.
+The tables are described in the [index format](INDEX_FORMAT.md). A refresh also
+rebuilds from source if a graph table, an index or a row of a file, symbol,
+summary or stream is missing. The seals of a file reject accidental changes to
+reused facts and keep the live cache. A refresh counts stream rows but does
+not read them. Recover from a changed row or seal with `--full`. A seal is not a defense against hostile replacement.
 Resolver and symbol IDs are unchanged. Opening, freshness and token checks
 belong to the outer reader. No live Context, Impact or transport changes are
 included.
 
 Equal raw declarations fold into one symbol, and equal raw sites into one
 site. Conflicting facts at one position abort the publication. No current
-extractor emits copies, and search refuses facts that repeat a declaration.
+extractor emits copies. The stored row counts them, and search sees one.
 Resolution is deterministic for each unique site and relation.
 
 ### Limits
@@ -48,7 +45,7 @@ a measured memory ceiling.
 
 They also bound the streams. A bound decision has two rows and every other
 row takes a counted step, so an image has at most 1,000,000 rows. A row holds
-numbers and short labels. Only probe rows add text, and it repeats text
+numbers and the path of its use. Probe rows add text that repeats text
 already counted in their decisions. In practice the 64 MiB of facts comes
 first. One measured direct call took about 600 bytes with short paths and
 about 2,000 in a 260 byte directory, because decisions hold symbol IDs.
@@ -116,9 +113,8 @@ module symbols. Directional counts overlap by the shared counts.
 ## Cursors
 
 Within one transaction open_stream seeks the first row by tag and endpoint.
-A stored row refers to symbols by ref in graph_coverage and to files by ref in
-graph_seals. A ref is the rank of the name in byte order, so rows sort like
-their names. Readers get the names back with each row.
+A stored row refers to symbols and files by number. Readers get the names back
+with each row.
 
 | Tag | Endpoint | Peer |
 |---|---|---|
@@ -130,16 +126,16 @@ their names. Readers get the names back with each row.
 Incoming and outgoing hold direct calls, and the reference tags other bound
 relations. Only unresolved uses have alternative and probe rows.
 
-Rows follow the global Blood tuple order, including numeric offsets. The site
-ID is not stored, because it is path, start, stop and role joined by colons.
+The rows of one cursor follow path, start, stop, role and relation, with
+numeric offsets. The site ID is not stored, because it is path, start, stop
+and role joined by colons.
 Each advance returns one complete row or EOF. The cursor is private to the
 transaction and only a logical advance counts as inspection. The unique index
-covers the canonical row. A SHA-256 digest binds the row to its position and
-to the names behind it. A cursor seeks by those names, never by a ref from the
-directory. A moved row or an altered name or ref therefore fails with Corrupt
-instead of relabeling or hiding rows. Readers check schema, counters, digest,
-canonical form and order on the rows they visit. They do not audit unrelated
-rows.
+covers tag, endpoint, key and use. A hash binds the row to these and to the
+public IDs behind its numbers. An altered name or number therefore fails with
+Corrupt instead of relabeling rows, and a lost row fails the count when a cursor
+opens. Readers check schema, counters, hash and order on the rows they visit.
+They do not audit unrelated rows.
 
 Owner decision of 2026-12-24: the digests protect the local database against
 accidental damage, such as a crash, a torn write or a bug. A deliberate edit
@@ -156,4 +152,4 @@ Slot names in [records.blood](../records.blood) must match the enums in
 
 Search validates every declaration it reads with coherent_decl, which the
 extractors share, and derives symbol IDs with the publisher's declaration_key.
-Its body span, order and refusals did not change with v2.
+Its body span and order did not change with v2 or v3.

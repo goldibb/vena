@@ -151,7 +151,7 @@ python3 tests/search.py ./vena
 
 </details>
 
-- **Design** · [Vision](docs/VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Data model](docs/DATA_MODEL.md) · [Proposed CLI](docs/CLI.md)
+- **Design** · [Vision](docs/VISION.md) · [Architecture](docs/ARCHITECTURE.md) · [Data model](docs/DATA_MODEL.md) · [Index format](docs/INDEX_FORMAT.md) · [Proposed CLI](docs/CLI.md)
 - **Decisions** · [Parsers](docs/decisions/0001-core.md) · [Storage](docs/decisions/0002-storage.md) · [Evidence](docs/decisions/0003-evidence.md)
 - **Research** · [Dependencies and licenses](docs/RESEARCH.md) · [Related tools](docs/COMPETITORS.md) · [Risks](docs/TECHNICAL_RISKS.md) · [Feasibility plan](docs/PROOF_OF_CONCEPT.md)
 - **Contributing** · [Setup](CONTRIBUTING.md) · [Testing](docs/TESTING.md) · [Reviews](docs/REVIEW.md) · [Agent instructions](AGENTS.md)

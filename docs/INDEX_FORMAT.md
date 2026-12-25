@@ -1,0 +1,84 @@
+# Index format
+
+One SQLite file holds two groups of tables in one transaction. The callers
+tables (`vena_*`) serve `callers` and MCP. The graph tables (`graph_*`) serve
+`search` and `symbol`, and exist only in scoped indexes. The definitions are
+in [storage.blood](../storage.blood) and
+[graph_schema.blood](../graph_schema.blood). This page explains why they look
+as they do and what a reader may rely on.
+
+## Versions
+
+| Value | Where | Meaning |
+|---|---|---|
+| `vena-callers-v4` | `vena_meta.format` | Written with `--db`, callers tables only |
+| `vena-graph-explicit-v2` | `vena_meta.format` | Written with `--cache` and a list of files |
+| `vena-graph-discovery-v2` | `vena_meta.format` | Written with `--cache --discover` |
+| `vena-graph-v3` | `graph_meta.format` | Graph tables |
+
+No reader accepts an older format, and none migrates. `index --cache` replaces
+an older index in its transaction, `index --db` only with `--full`. The graph
+keeps its instance and raises its generation, so a token of the older graph
+is recognized as old. Nothing else of the older index is reused.
+
+## Numbers instead of texts
+
+Files, symbols and uses have integer keys: `file_id`, `sym_id` and `site_id`.
+A full build assigns them in the order of the paths and of the facts in a
+file, so equal inputs give equal rows. Texts with few possible values are
+codes. Their tables in [codes.blood](../codes.blood) are part of the format: a
+code is a place in a table, so add texts at the end and never move one.
+Paths, names and specifiers are stored once per file, symbol or use.
+
+Public IDs are not stored. They follow from path, package and name, and a
+duplicate name adds its start. An ID contains the path, so a reader finds the
+file first and then compares the whole ID with those of the file.
+
+`search_ord` and `site_ord` are sort keys in one BLOB. SQLite compares BLOBs by
+unsigned bytes, texts in them end with a zero byte and numbers are big endian,
+so the order equals that of the separate fields.
+
+## Graph tables
+
+| Table | One row per | Notes |
+|---|---|---|
+| `graph_meta` | index | Format, root, instance, generation, manifest, resolver, token and the next free numbers |
+| `graph_files` | file | Path, digest, extractor, package, counts and two seals |
+| `graph_symbols` | module or function | Spans, flags, hash of the public ID, sort key |
+| `graph_sites` | use | Import, call or JSX use with its owner |
+| `graph_decisions` | use and relation | Outcome, reason, binding, alternatives as numbers. The numbers are files for the reason `module` and symbols otherwise |
+| `graph_edges` | bound relation | Source and target symbol |
+| `graph_deps` | file and probe | What a file looked up, with prefix `m:` for a module path and `v:` for a name |
+| `graph_coverage` | symbol | 15 counts of unresolved relations: incoming, outgoing, shared |
+| `graph_streams` | tag, endpoint, key and use | [Ordered reads](GRAPH_EXTENSIONS.md#cursors) |
+| `graph_preparation` | index | Counters of the [limits](GRAPH_EXTENSIONS.md#limits) |
+| `graph_file_prep` | file | The share of a file in these counters |
+
+The next free numbers, `graph_deps` and `graph_file_prep` have no reader yet.
+They let a later version change the graph of one file without another format.
+
+## Writing
+
+Rows go into new tables in ascending order and without indexes. The indexes
+follow in the same transaction. The engine then fills its pages, while an index
+that exists before its rows leaves many half empty. Only a refresh that keeps the
+callers tables also keeps their indexes. The writer loads with
+foreign keys off, as a parent can follow its children, and then looks for edges
+without a symbol or use. The tests run the full `foreign_key_check` and
+`integrity_check`.
+
+## Checks
+
+- **Seals.** `decl_seal` covers path, package, condition and all declarations of a
+  file, `site_seal` its uses. Whoever reads facts of a file recomputes the seal.
+  The seals are SHA-256, the shorter `row_hash` and `id_hash` are its first 64
+  bits.
+- **Derived columns.** Sort key, ID hash and duplicate flag follow from the facts.
+  They are compared with the facts and not covered by the seal.
+- **Rows of streams and coverage** carry a hash that includes the public IDs
+  behind their numbers. A row that points to another symbol fails.
+- **Lost rows** show in counts: per file for declarations and uses, in
+  `graph_preparation` for streams.
+
+The checks protect against accidental damage, not against somebody who edits
+the database and recomputes them.
