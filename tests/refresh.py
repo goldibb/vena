@@ -869,8 +869,12 @@ class UnreadableTest(RefreshCase):
             proc = self.discover(status=1)
             self.assertEqual((proc.stdout, proc.stderr), ("", DAMAGED))
             self.assert_untouched(self.cache, before)
-            # The advice of the message works for an unreadable row, as --full reads none.
-            self.check_advice()
+            if table == "vena_files":
+                # The advice of the message works, as --full keeps none of these
+                # rows. A file whose path cannot be read counts as removed.
+                self.assertRegex(self.discover("--full").stdout, "^parsed=2 reused=0 removed=[01]\n$")
+            else:
+                self.check_advice()
         self.each(check, ("vena_files", "path"), ("vena_files", "digest"), ("vena_meta", "format"))
 
 

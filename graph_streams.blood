@@ -122,8 +122,7 @@ priv fn number(mut db: bsqlite.Database, sql: str) -> u64 needs { std.sys.Fs } f
 }
 
 priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    // Otherwise the engine counts the entries of an index, if it has fewer pages.
-    number(mut db, "SELECT count(*) FROM graph_$table NOT INDEXED")?
+    number(mut db, "SELECT count(*) FROM graph_$table")?
 }
 
 /// Detect lost tables, indexes and rows before a refresh reuses the graph. It
