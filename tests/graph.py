@@ -71,6 +71,10 @@ with tempfile.TemporaryDirectory() as tmp:
     call_edge, = [e for e in state["edges"] if e["site"] == bound["site"]]
     binding, = [e for e in state["edges"] if e["site"] == bound["binding"] and e["relation"] == "import"]
     assert binding["target"] == call_edge["target"]
+    # Each call names the import of its own file.
+    for path in ("client.ts", "exact.ts"):
+        used, = [s for s in state["sites"] if s["path"] == path and s["evidence"]["role"] == "import"]
+        assert calls(state, path)[0]["binding"] == used["id"]
     assert symbols[call_edge["source"]]["name"] == "run"
     assert symbols[call_edge["target"]]["name"] == "save"
     assert symbols[call_edge["target"]]["path"] == "api.ts"

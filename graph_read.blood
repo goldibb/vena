@@ -11,8 +11,9 @@ priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo
     if !format.starts_with("vena-graph-") { fail .Unsupported }
     // Check the format first, so that an older graph is Unsupported and not Corrupt.
     let meta = db.query("SELECT format, root, resolver, instance, generation, manifest, token FROM graph_meta")?
-    if meta.len() != 1 || text_cell(meta, 0, 0)? != GRAPH_FORMAT || text_cell(meta, 0, 1)? != root ||
-        text_cell(meta, 0, 2)? != GRAPH_RESOLVER { fail .Unsupported }
+    if meta.len() != 1 { fail .Corrupt }
+    if text_cell(meta, 0, 0)? != GRAPH_FORMAT || text_cell(meta, 0, 2)? != GRAPH_RESOLVER { fail .Unsupported }
+    if text_cell(meta, 0, 1)? != root { fail .Corrupt }
     if !valid_schema(mut db)? { fail .Corrupt }
     let snapshot = db.query("SELECT root FROM vena_snapshot")?
     if snapshot.len() != 1 || text_cell(snapshot, 0, 0)? != root { fail .Corrupt }

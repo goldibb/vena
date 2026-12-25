@@ -107,15 +107,23 @@ of every table that refer to a missing one. The tests also run
   engine does not write to such a file. The message then says to delete it.
 - **Callers tables.** `vena_snapshot.token` is a digest of path, content hash and
   shown name of every file. `callers` and MCP compute it again and refuse a list
-  that lost or changed a file. A refresh looks for uses and definitions of a
-  file that is not in the list, and then reads all files again. Otherwise their
-  uses would appear twice, or in a new file that got the free number.
-- **Not noticed.** `vena_calls` and `vena_defs` have no seals. A lost or altered
-  row makes the answer of `callers` and MCP wrong or shorter without an error, as
-  it did before this format. It stays until its file changes or `index --full`
-  runs. A lost or altered row of `graph_decisions`, `graph_edges` or `graph_deps` and an
-  altered one of `graph_file_prep` or `graph_files.uncertain` stay as well. No
-  reader uses these yet. `index --full` writes all of them again.
+  that lost a file or changed one of these three. A refresh looks for uses and
+  definitions of a file that is not in the list, and then reads all files again.
+  Otherwise their uses would appear twice, or in a new file that got the free
+  number.
+- **Not noticed in the callers tables.** Each of these makes the answer of
+  `callers` and MCP wrong or shorter without an error, until `index --full` runs:
+  - A lost or altered row of `vena_calls` or `vena_defs`, which have no seals.
+    Older formats had the same gap. An edit of the file repairs it too.
+  - An altered `vena_files.pkg`, also as before. An edit of the file repairs it
+    too. With `--db` a refresh can stop with "mixed Go packages".
+  - Two files that exchanged their `file_id` and so their uses. Older formats
+    stored the path in each row.
+- **Not noticed in the graph tables.** A lost or altered row of `graph_decisions`,
+  `graph_edges` or `graph_deps`, and altered values in `graph_file_prep`,
+  `graph_files.uncertain` and the next free numbers. No reader uses these yet. A
+  refresh after any edit and `index --full` write all of them again. If an
+  altered row refers to a missing one, a refresh without changes fails.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

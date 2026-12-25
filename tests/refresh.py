@@ -180,6 +180,15 @@ class RefreshCase(unittest.TestCase):
         else:
             self.cache_list("a.ts", "b.ts")
 
+    def check_like_new(self):
+        """The refreshed index equals that of a new cache."""
+        actual = image(self.cache)
+        self.cache = Path(tempfile.mkdtemp(dir=self.base))
+        self.discover()
+        wanted = image(self.cache)
+        actual.pop("graph_meta"), wanted.pop("graph_meta")  # The instance is random.
+        self.assertEqual(actual, wanted)
+
     def check_advice(self):
         """The command from the message works, or its own message leads to one that does."""
         proc = self.discover("--full", status=(0, 1))
@@ -388,6 +397,18 @@ class RepairTest(RefreshCase):
                 self.cache = Path(tempfile.mkdtemp(dir=self.base))
                 self.check_repair(damage_sql(f"update graph_meta set {column}=x'ff'"))
 
+    def test_repair_instance(self):
+        """An index with a damaged instance is worth nothing to a search, so it gets a new one."""
+        for value in ("'x'||substr(instance,2)", "''", "x'ff'", "upper(instance)||'0'"):
+            with self.subTest(value=value):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.seed()
+                damage_sql(f"update graph_meta set instance={value}")(db_file(self.cache))
+                self.run_vena("search", "f", "--cache", self.cache, status=4)
+                self.discover()
+                self.run_vena("search", "f", "--cache", self.cache)
+                self.check_like_new()
+
     def test_repair_row_that_its_indexes_still_know(self):
         """The rows of a table are counted in the table, however small an index is."""
         self.write("a.ts", "export function f() {}\nexport function g() {\n" + "  f()\n"*500 + "}\n")
@@ -425,6 +446,12 @@ class RefusalTest(RefreshCase):
         self.assertEqual((proc.stdout, proc.stderr), ("", DAMAGED))
         self.assert_untouched(self.cache, damaged)
         self.check_advice()
+
+    def test_refuse_index_without_format_or_root(self):
+        for damage in ("delete from vena_meta", "insert into vena_meta select * from vena_meta", "delete from graph_meta", "update graph_meta set root='/x'"):
+            with self.subTest(damage=damage):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.check_refusal(damage_sql(damage))
 
     def test_refuse_corrupt_index_page(self):
         self.check_refusal(damage_page("graph_deps_probe"))
@@ -617,6 +644,12 @@ class ObsoleteTest(RefreshCase):
             proc = self.run_vena("callers", "f", "--cache", self.cache, status=1)
             self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + advice)
 
+    def test_other_resolver_hint(self):
+        self.seed()
+        damage_sql("update graph_meta set resolver='old'")(db_file(self.cache))
+        proc = self.run_vena("search", "f", "--cache", self.cache, status=4)
+        self.assertTrue(proc.stderr.endswith("\n" + OLDER + CACHE_REBUILD))
+
     def test_obsolete_hint(self):
         self.write("a.ts", "export function f() {}\n")
         build_v3(self.base / "test.db", "", str(self.root / "a.ts"))
@@ -803,15 +836,6 @@ class UnreadableTest(RefreshCase):
                 edit()
                 self.assertEqual(self.discover(*flags).stdout, stats)
                 self.check_like_new()
-
-    def check_like_new(self):
-        """The refreshed index equals that of a new cache."""
-        actual = image(self.cache)
-        self.cache = Path(tempfile.mkdtemp(dir=self.base))
-        self.discover()
-        wanted = image(self.cache)
-        actual.pop("graph_meta"), wanted.pop("graph_meta")  # The instance is random.
-        self.assertEqual(actual, wanted)
 
     def test_wrong_file_and_no_change(self):
         self.check_wrong_file(lambda: None, "parsed=2 reused=0 removed=0\n")

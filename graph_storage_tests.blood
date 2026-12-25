@@ -9,11 +9,12 @@ priv fn names_of(mut db: bsqlite.Database, sql: str) -> Vec<str> needs { std.sys
 
 test "a refresh replaces an older graph and keeps its instance" {
     provide { std.sys.Host, WebParser, GoParser } {
+        let instance = "5".repeat(64)
         for format in GRAPH_OBSOLETE {
             let db = bsqlite.Database.open_memory_rw()?
             defer bsqlite.Database.close(move db)
             let _ = db.exec("CREATE TABLE graph_meta(format TEXT, root TEXT, instance TEXT, generation INTEGER, manifest TEXT, resolver TEXT, token TEXT)")?
-            let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, '/root', 'old', 7, 'manifest', ?, 'token')", [sql_text(format), sql_text(GRAPH_RESOLVER)])?
+            let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, '/root', ?, 7, 'manifest', ?, 'token')", [sql_text(format), sql_text(instance), sql_text(GRAPH_RESOLVER)])?
             // A table and an index of the older format, which has no such table now.
             let _ = db.exec("CREATE TABLE graph_seals(ref INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, digest TEXT NOT NULL)")?
             let _ = db.exec("CREATE TABLE graph_symbols(id TEXT PRIMARY KEY, name TEXT)")?
@@ -21,13 +22,13 @@ test "a refresh replaces an older graph and keeps its instance" {
             let state = sample_state()?
             state.digests.clear()
             load_graph(mut db, "/root", mut state)?
-            assert state.rebuild && state.instance == "old" && state.generation == 7 && state.previous.is_empty() && state.stored.is_empty() && state.digests.is_empty()
+            assert state.rebuild && state.instance == instance && state.generation == 7 && state.previous.is_empty() && state.stored.is_empty() && state.digests.is_empty()
             let fresh = sample_state()?
             state.digests = move fresh.digests
             publish_graph(mut db, "/root", state, "manifest")?
             let meta = db.query("SELECT format, instance, generation, token FROM graph_meta")?
-            assert meta.len() == 1 && text_cell(meta, 0, 0)? == GRAPH_FORMAT && text_cell(meta, 0, 1)? == "old" && integer(meta, 0, 2)? == 8
-            assert text_cell(meta, 0, 3)? == graph_token("old", 8, "manifest")
+            assert meta.len() == 1 && text_cell(meta, 0, 0)? == GRAPH_FORMAT && text_cell(meta, 0, 1)? == instance && integer(meta, 0, 2)? == 8
+            assert text_cell(meta, 0, 3)? == graph_token(instance, 8, "manifest")
             assert names_of(mut db, "SELECT name FROM sqlite_master WHERE name IN ('graph_seals', 'graph_names')")?.is_empty()
             assert valid_schema(mut db)? && complete_graph(mut db)?
         }
@@ -42,7 +43,8 @@ test "a refresh refuses the graph of another root or an unknown format" {
             empty_graph_tables(mut db)?
             let _ = db.exec_params("INSERT INTO graph_meta VALUES (?, ?, 'i', 1, 'm', 'r', 't', 1, 1, 1, '')", [sql_text(format), sql_text(root)])?
             let state = GraphState {}
-            assert (try load_graph(mut db, "/root", mut state)) is .Err(.Unsupported)
+            let result = try load_graph(mut db, "/root", mut state)
+            assert if root == "/root" { result is .Err(.Unsupported) } else { result is .Err(.Corrupt) }
         }
     }
 }

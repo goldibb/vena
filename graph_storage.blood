@@ -32,20 +32,27 @@ priv struct GraphState {
     stored: Map<str, StoredFile> = Map.new(),
 }
 
+priv fn new_instance() -> str needs { std.sys.Random } fails { bsqlite.Error } {
+    std.enc.hex_32(std.crypto.sha256(std.sys.Random.bytes(32) ?? fail .Io))
+}
+
 priv fn load_graph(mut db: bsqlite.Database, root: str, mut state: GraphState) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error } {
     let exists = db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?
     if exists.is_empty() {
         let snapshot = db.query("SELECT name FROM sqlite_master WHERE name = 'vena_snapshot'")?
         if !snapshot.is_empty() {
             let prior = db.query("SELECT root FROM vena_snapshot")?
-            if prior.len() != 1 || text_cell(prior, 0, 0)? != root { fail .Unsupported }
+            if prior.len() != 1 || text_cell(prior, 0, 0)? != root { fail .Corrupt }
         }
-        state.instance = std.enc.hex_32(std.crypto.sha256(std.sys.Random.bytes(32) ?? fail .Io))
+        state.instance = new_instance()?
         return
     }
     let meta = db.query("SELECT format, root, instance, generation, manifest, resolver, token FROM graph_meta")?
-    if meta.len() != 1 || text_cell(meta, 0, 1)? != root { fail .Unsupported }
-    state.instance = text_cell(meta, 0, 2)?
+    if meta.len() != 1 || text_cell(meta, 0, 1)? != root { fail .Corrupt }
+    // Readers refuse a damaged instance. The token does not fit a new one, so
+    // the graph is built again.
+    let instance = readable(meta, 0, 2)? ?? ""
+    state.instance = if valid_digest(instance) { move instance } else { new_instance()? }
     let cell = meta.cell(0, 3) ?? fail .Corrupt
     let generation = cell.as_i64() ?? fail .Corrupt
     if generation < 1 || generation == std.i64.MAX { fail .Corrupt }
