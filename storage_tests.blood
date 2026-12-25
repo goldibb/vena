@@ -36,3 +36,41 @@ test "extent hands out each file's range once" {
         assert other.0 == 3 && other.1 == 3
     }
 }
+
+/// Rows 1, 2, 4 and 5 belong to a.ts, row 3 to b.ts. The range of a.ts covers
+/// only rows 2 to 4.
+priv fn narrow_extents(mut db: bsqlite.Database) -> Extents needs { std.sys.Fs } fails { bsqlite.Error } {
+    setup(mut db, false)?
+    for path in ["a.ts", "a.ts", "b.ts", "a.ts", "a.ts"] {
+        let _ = db.exec_params("INSERT INTO vena_calls VALUES (?, 'f', '', 'old', 1, '')", [sql_text(path)])?
+    }
+    let extents = Extents { loaded: true }
+    extents.rows.insert("calls:a.ts", (2, 4))
+    extents
+}
+
+// On a real index a write without the range gives the same result, but reads the
+// whole table for every file. A range narrower than the file shows the difference.
+test "forget deletes only inside the range" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let extents = narrow_extents(mut db)?
+        forget(mut db, mut extents, "a.ts")?
+        let rows = db.query("SELECT group_concat(rowid) FROM vena_calls")?
+        assert text_cell(rows, 0, 0)? == "1,3,5"
+    }
+}
+
+test "refresh_displays writes only inside the range" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        let extents = narrow_extents(mut db)?
+        let displays: Map<str, str> = Map.new()
+        displays.insert("a.ts", "new")
+        assert refresh_displays(mut db, mut extents, displays)?
+        let rows = db.query("SELECT group_concat(rowid) FROM vena_calls WHERE display = 'new'")?
+        assert text_cell(rows, 0, 0)? == "2,4"
+    }
+}
