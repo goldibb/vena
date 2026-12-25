@@ -319,25 +319,43 @@ def corrupt_name_index():
     write({name: "function f() {}" for name in ("a.ts", "b.ts", "c.ts")})
     index()
     db = next(cache.glob("*.db"))
-    assert paths(query("search", "f")["results"]) == ["a.ts", "b.ts", "c.ts"]
+    healthy = query("search", "f")["results"]
+    assert paths(healthy) == ["a.ts", "b.ts", "c.ts"]
     with sqlite3.connect(db) as con:
         first, second = (row[0] for row in con.execute("select sym_id from graph_symbols where name='f' order by search_ord limit 2"))
     con.close()
-    # An entry of the sort index holds a record header, the key and a one-byte
-    # row number. Pointing b.ts at the row of a.ts keeps the count and both page ends.
-    key = search_key("f", "b.ts", 9)
-    image, entry = db.read_bytes(), bytes([3, 12 + 2*len(key), 1]) + key
-    assert 1 < first < second < 128 and image.count(entry + bytes([second])) == 1
-    db.write_bytes(image.replace(entry + bytes([second]), entry + bytes([first])))
+    image = db.read_bytes()
+
+    def entry(name, path, sym):
+        # An entry of the sort index: record header, key and a one-byte row number.
+        key = search_key(name, path, 9)
+        return bytes([3, 12 + 2*len(key), 1]) + key + bytes([sym])
+
+    a, b = entry("f", "a.ts", first), entry("f", "b.ts", second)
+    assert 1 < first < second < 128 and image.count(a) == image.count(b) == 1 and image.count(a + b) == 0
+    # Every case keeps the number of entries. A refresh without changes looks up
+    # each key and builds the graph again.
+    for new_a, new_b, found in (
+            (a, entry("f", "b.ts", first), None),                               # b.ts leads to the row of a.ts
+            (entry("f", "a.ts", second), entry("f", "b.ts", first), healthy),   # exchanged rows
+            (entry("e", "a.ts", first), b, healthy[1:])):                       # D1-a: a search misses a.ts and cannot know
+        db.write_bytes(image.replace(a, b"?"*len(a)).replace(b, new_b).replace(b"?"*len(a), new_a))
+        for mode in ("--strict", "--snapshot-only"):
+            if found is None:
+                query("search", "f", mode, error="INDEX_UNAVAILABLE")
+                query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
+            else:
+                assert query("search", "f", mode)["results"] == found
+        index()
+        assert query("search", "f")["results"] == healthy
+    # The entry of a.ts twice. Its key repeats, which the engine refuses to write to.
+    db.write_bytes(image.replace(b, a))
     for mode in ("--strict", "--snapshot-only"):
         query("search", "f", mode, error="INDEX_UNAVAILABLE")
-        query("symbol", "f", mode, error="INDEX_UNAVAILABLE")
-    # The whole entry of a.ts in both places: it fits its row, and the count stays.
-    twice = entry.replace(key, search_key("f", "a.ts", 9)) + bytes([first])
-    assert image.count(twice) == 1
-    db.write_bytes(image.replace(entry + bytes([second]), twice))
-    for mode in ("--strict", "--snapshot-only"):
-        query("search", "f", mode, error="INDEX_UNAVAILABLE")
+    index("--discover", status=1)
+    db.write_bytes(image)
+    index()
+    assert db.read_bytes() == image
 
 
 def corrupt_facts_outside_page():
@@ -384,10 +402,10 @@ def corrupt_facts_outside_page():
             else:
                 assert query("search", "f", mode, *page, "2")["results"] == [last], broken
     db.write_bytes(image)
-    write({"p.go": "package p\nfunc g() {}"})
+    write({"p.go": "package p\nfunc g() {}", "p_linux.go": "package p\nfunc h() {}"})
     index()
     image = db.read_bytes()
-    for path, field, value in (("p.go", "pkg", ""), ("b.ts", "pkg", "p"), ("b.ts", "conditional", 1)):
+    for path, field, value in (("p.go", "pkg", ""), ("p_linux.go", "conditional", 0), ("b.ts", "pkg", "p"), ("b.ts", "conditional", 1)):
         alter(db, f"update graph_files set {field}=? where path=?", value, path, sealed=path)
         for mode in ("--strict", "--snapshot-only"):
             query("symbol", "missing", mode, error="INDEX_UNAVAILABLE")

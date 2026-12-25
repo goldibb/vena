@@ -310,6 +310,8 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let _ = db.exec("CREATE TABLE IF NOT EXISTS vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")?
     let snapshot = db.query("SELECT token, root FROM vena_snapshot")?
     let manifest = if root.is_empty() { "" } else { graph_manifest(mut graph_entries, format) }
+    // Without a change the graph stays, so its sort index must be right.
+    if !root.is_empty() && !state.rebuild && state.previous == manifest && !complete_sort_index(mut db)? { state.rebuild = true }
     // Closing the copy unpublished then leaves the index as it is.
     changed = parsed + removed > 0 || respelled || prior != format || snapshot.len() != 1 ||
         readable(snapshot, 0, 0)? != .Some(token.clone()) || readable(snapshot, 0, 1)? != .Some(root.clone()) || state.rebuild || state.previous != manifest

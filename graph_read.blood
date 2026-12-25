@@ -33,7 +33,7 @@ priv fn read_publication(mut db: bsqlite.Database, root: str) -> PublicationInfo
     }
     // No declaration is missing from the sort index or the table. A search
     // reads the facts of the files it returns. It does not notice altered facts
-    // of another file, but the next refresh does.
+    // or index entries of another file, but the next refresh does.
     let declared = number(mut db, "SELECT coalesce(sum(decl_count), 0) FROM graph_files")?
     if number(mut db, "SELECT count(*) FROM graph_symbols WHERE search_ord >= x'01'")? != declared ||
         row_count(mut db, "symbols")? != declared + rows.len() { fail .Corrupt }

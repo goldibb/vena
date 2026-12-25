@@ -139,6 +139,43 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
     }
 }
 
+/// Whether the sort index leads to every symbol. The symbols must have been
+/// read, as this compares the index only with their rows. An entry can be
+/// damaged and still count, and search would then miss a hit.
+priv fn complete_sort_index(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    // One prepared search per key: the engine would answer a join without the index.
+    let find = db.prepare("SELECT sym_id FROM graph_symbols WHERE search_ord = ?")?
+    let result = try { finds_symbols(mut db, mut find)? }
+    match bsqlite.Statement.finish(move find, mut db) {
+        .Closed => {},
+        .Failed(e) => fail e,
+        .WrongOwner(other) => { bsqlite.internal.release_statement(move other); fail .Usage },
+    }
+    match result {
+        .Ok(found) => found,
+        .Err(e) => { if e is .Corrupt { false } else { fail e } },
+    }
+}
+
+priv fn finds_symbols(mut db: bsqlite.Database, mut find: bsqlite.Statement) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let total = row_count(mut db, "symbols")?
+    if number(mut db, "SELECT count(*) FROM graph_symbols WHERE search_ord >= x'00'")? != total { return false }
+    let last: i64 = 0
+    let seen: u64 = 0
+    while seen < total {
+        let rows = db.query_params("SELECT sym_id, search_ord FROM graph_symbols WHERE sym_id > ? ORDER BY sym_id LIMIT 1000", [.Int(last)])?
+        if rows.is_empty() { return false }
+        seen += rows.len()
+        for i in 0..rows.len() {
+            last = integer(rows, i, 0)?
+            find.bind(1, rows.cell(i, 1) ?? fail .Corrupt)?
+            if !(find.step(mut db)? is .Row) || find.column(0)?.as_i64() != .Some(last) { return false }
+            find.reset(mut db)?
+        }
+    }
+    true
+}
+
 /// The counters, if the stored rows can be read.
 priv fn preparation(mut db: bsqlite.Database) -> Preparation needs { std.sys.Fs } fails { bsqlite.Error } {
     let p = stored_preparation(mut db)?

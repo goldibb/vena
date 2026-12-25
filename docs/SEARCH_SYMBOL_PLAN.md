@@ -141,8 +141,9 @@ D1-a).
   both read at most one file. No lookup reads uses.
 - **What is not noticed.** A lost or added declaration of any file stops every
   lookup. A damaged row of a file that is not on the page does not, as long as
-  the counts agree. An altered name or sort key can therefore hide a hit until
-  the next refresh, which reads the facts of every file.
+  the counts agree. An altered name, sort key or index entry can therefore hide a
+  hit until the next refresh, which reads the facts of every file and looks up
+  each symbol in the index.
 - **Freshness cost.** Default strict mode also reads and hashes every indexed
   source file twice per query, before and after the lookup. The storage format
   does not affect this work.

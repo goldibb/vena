@@ -81,8 +81,10 @@ without a symbol or use. The tests run the full `foreign_key_check` and
   `graph_preparation` for streams.
 - **Search** compares the declaration counts of all files with the table and its
   sort index, and verifies the facts of the files it returns. By owner decision
-  of 2026-12-25 it does not read other files. A name or sort key that was altered
-  there can hide a hit until the next refresh, which reads the facts of every file.
+  of 2026-12-25 it does not read other files. A name, sort key or index entry
+  that was altered there can hide a hit until the next refresh.
+- **Refresh** reads the facts of every file. If nothing changed, it also looks up
+  each symbol in the sort index and builds the graph again if one is not found.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.
