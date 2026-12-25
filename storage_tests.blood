@@ -1,0 +1,38 @@
+namespace vena
+
+test "extent hands out each file's range once" {
+    provide { std.sys.Host } {
+        let db = bsqlite.Database.open_memory_rw()?
+        defer bsqlite.Database.close(move db)
+        setup(mut db, false)?
+        let batch = Batch {}
+        // Two definitions of one file give it a range of two row numbers.
+        let a = empty_graph()
+        a.package_name = "main"
+        a.definitions.push(Definition { path: "a.ts", name: "f", visibility: "export" })
+        a.definitions.push(Definition { path: "a.ts", name: "g", visibility: "export" })
+        save_file(mut db, mut batch, "a.ts", "da", a)?
+        let b = empty_graph()
+        b.package_name = "main"
+        b.definitions.push(Definition { path: "b.ts", name: "h", visibility: "local" })
+        save_file(mut db, mut batch, "b.ts", "db", b)?
+        flush(mut db, mut batch)?
+        // An unreadable path belongs to no input and is skipped.
+        let _ = db.exec("INSERT INTO vena_defs(path, name, visibility) VALUES (cast(x'ff' as text), 'x', 'export')")?
+        let extents = Extents {}
+        let range = extent(mut db, mut extents, "defs", "a.ts")? ?? fail bsqlite.Error.Corrupt
+        assert range.0 == 1 && range.1 == 2
+        // The same file is handed out only once.
+        assert extent(mut db, mut extents, "defs", "a.ts")? is .None
+        // Rows stored after the first call are not found.
+        let c = empty_graph()
+        c.package_name = "main"
+        c.definitions.push(Definition { path: "c.ts", name: "i", visibility: "export" })
+        save_file(mut db, mut batch, "c.ts", "dc", c)?
+        flush(mut db, mut batch)?
+        assert extent(mut db, mut extents, "defs", "c.ts")? is .None
+        // The unreadable row did not disturb the other file.
+        let other = extent(mut db, mut extents, "defs", "b.ts")? ?? fail bsqlite.Error.Corrupt
+        assert other.0 == 3 && other.1 == 3
+    }
+}
