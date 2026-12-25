@@ -234,6 +234,8 @@ pub fn main() -> u8 {
             try { refresh(args, scope, mut diag.data)? } catch { e => {
                 diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
                 std.sys.Stdio.eprintln("index failed: $e")
+                let hint = refresh_hint(e)
+                if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
                 1
             } }
         } else { run_callers(args, mut diag) }
@@ -255,6 +257,8 @@ priv fn run_callers(args: Vec<str>, mut diag: Diagnostic) -> u8 needs { Checkout
         return try { cached(scope, args[1], mut diag)? } catch { e => {
             diag.data.outcome = if e is .Busy { "INDEX_BUSY" } else { "INDEX_UNAVAILABLE" }
             std.sys.Stdio.eprintln("cannot read index: $e")
+            let hint = refresh_hint(e)
+            if !hint.is_empty() { std.sys.Stdio.eprintln(hint) }
             1
         } }
     }

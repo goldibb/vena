@@ -1,78 +1,107 @@
 namespace vena
 
-test "extent hands out each file's range once" {
+test "forget deletes exactly the rows of one file" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
-        setup(mut db, false)?
+        let _ = db.exec("BEGIN")?
+        create_callers(mut db)?
+        create_indexes(mut db)?
         let batch = Batch {}
-        // Two definitions of one file give it a range of two row numbers.
         let a = empty_graph()
         a.package_name = "main"
         a.definitions.push(Definition { path: "a.ts", name: "f", visibility: "export" })
-        a.definitions.push(Definition { path: "a.ts", name: "g", visibility: "export" })
-        save_file(mut db, mut batch, "a.ts", "da", a)?
+        a.definitions.push(Definition { path: "a.ts", name: "g", visibility: "local" })
+        a.calls.push(Call { path: "a.ts", name: "f", spec: "", hit: Location { display: "a.ts", line: 3, owner: "g" } })
+        save_file(mut db, mut batch, 1, "a.ts", "a.ts", "da", a)?
         let b = empty_graph()
         b.package_name = "main"
-        b.definitions.push(Definition { path: "b.ts", name: "h", visibility: "local" })
-        save_file(mut db, mut batch, "b.ts", "db", b)?
+        b.definitions.push(Definition { path: "b.ts", name: "h", visibility: "go" })
+        save_file(mut db, mut batch, 2, "b.ts", "b.ts", "db", b)?
         flush(mut db, mut batch)?
-        // An unreadable path belongs to no input and is skipped.
-        let _ = db.exec("INSERT INTO vena_defs(path, name, visibility) VALUES (cast(x'ff' as text), 'x', 'export')")?
-        let extents = Extents {}
-        let range = extent(mut db, mut extents, "defs", "a.ts")? ?? fail bsqlite.Error.Corrupt
-        assert range.0 == 1 && range.1 == 2
-        // The same file is handed out only once.
-        assert extent(mut db, mut extents, "defs", "a.ts")? is .None
-        // Rows stored after the first call are not found.
-        let c = empty_graph()
-        c.package_name = "main"
-        c.definitions.push(Definition { path: "c.ts", name: "i", visibility: "export" })
-        save_file(mut db, mut batch, "c.ts", "dc", c)?
-        flush(mut db, mut batch)?
-        assert extent(mut db, mut extents, "defs", "c.ts")? is .None
-        // The unreadable row did not disturb the other file.
-        let other = extent(mut db, mut extents, "defs", "b.ts")? ?? fail bsqlite.Error.Corrupt
-        assert other.0 == 3 && other.1 == 3
+        // Visibility is stored as its code in VISIBILITIES.
+        let defs = db.query("SELECT file_id, visibility, name FROM vena_defs ORDER BY rowid")?
+        assert defs.len() == 3
+        assert int_cell(defs, 0, 1)? == 1
+        assert int_cell(defs, 1, 1)? == 0
+        assert int_cell(defs, 2, 1)? == 2
+        forget(mut db, 1)?
+        let files = db.query("SELECT file_id, path, display, digest, pkg FROM vena_files ORDER BY file_id")?
+        assert files.len() == 1
+        assert int_cell(files, 0, 0)? == 2
+        assert text_cell(files, 0, 1)? == "b.ts"
+        assert text_cell(files, 0, 2)? == "b.ts"
+        let left = db.query("SELECT file_id, visibility, name FROM vena_defs ORDER BY rowid")?
+        assert left.len() == 1
+        assert int_cell(left, 0, 0)? == 2
+        assert text_cell(left, 0, 2)? == "h"
+        let calls = db.query("SELECT file_id FROM vena_calls")?
+        assert calls.len() == 0
+        let _ = db.exec("ROLLBACK")?
     }
 }
 
-/// Rows 1, 2, 4 and 5 belong to a.ts, row 3 to b.ts. The range of a.ts covers
-/// only rows 2 to 4.
-priv fn narrow_extents(mut db: bsqlite.Database) -> Extents needs { std.sys.Fs } fails { bsqlite.Error } {
-    setup(mut db, false)?
-    for path in ["a.ts", "a.ts", "b.ts", "a.ts", "a.ts"] {
-        let _ = db.exec_params("INSERT INTO vena_calls VALUES (?, 'f', '', 'old', 1, '')", [sql_text(path)])?
-    }
-    let extents = Extents { loaded: true }
-    extents.rows.insert("calls:a.ts", (2, 4))
-    extents
-}
-
-// On a real index a write without the range gives the same result, but reads the
-// whole table for every file. A range narrower than the file shows the difference.
-test "forget deletes only inside the range" {
+test "forget deletes children before the parent" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
-        let extents = narrow_extents(mut db)?
-        forget(mut db, mut extents, "a.ts")?
-        let rows = db.query("SELECT rowid FROM vena_calls ORDER BY rowid")?
-        assert rows.len() == 3
-        assert int_cell(rows, 0, 0)? == 1 && int_cell(rows, 1, 0)? == 3 && int_cell(rows, 2, 0)? == 5
+        let _ = db.exec("PRAGMA foreign_keys = ON")?
+        let _ = db.exec("BEGIN")?
+        create_callers(mut db)?
+        create_indexes(mut db)?
+        let batch = Batch {}
+        let a = empty_graph()
+        a.package_name = "main"
+        a.definitions.push(Definition { path: "a.ts", name: "f", visibility: "export" })
+        a.calls.push(Call { path: "a.ts", name: "f", spec: "", hit: Location { display: "a.ts", line: 1, owner: "g" } })
+        save_file(mut db, mut batch, 1, "a.ts", "a.ts", "da", a)?
+        flush(mut db, mut batch)?
+        // With foreign keys on, deleting the parent first would fail.
+        forget(mut db, 1)?
+        let files = db.query("SELECT file_id FROM vena_files")?
+        assert files.len() == 0
+        let _ = db.exec("ROLLBACK")?
     }
 }
 
-test "refresh_displays writes only inside the range" {
+test "refresh_displays writes one row per file" {
     provide { std.sys.Host } {
         let db = bsqlite.Database.open_memory_rw()?
         defer bsqlite.Database.close(move db)
-        let extents = narrow_extents(mut db)?
-        let displays: Map<str, str> = Map.new()
-        displays.insert("a.ts", "new")
-        assert refresh_displays(mut db, mut extents, displays)?
-        let rows = db.query("SELECT rowid FROM vena_calls WHERE display = 'new' ORDER BY rowid")?
+        let _ = db.exec("BEGIN")?
+        create_callers(mut db)?
+        create_indexes(mut db)?
+        let batch = Batch {}
+        let a = empty_graph()
+        a.package_name = "main"
+        a.definitions.push(Definition { path: "a.ts", name: "f", visibility: "export" })
+        save_file(mut db, mut batch, 1, "/x/a.ts", "a.ts", "da", a)?
+        let b = empty_graph()
+        b.package_name = "main"
+        save_file(mut db, mut batch, 2, "/x/b.ts", "b.ts", "db", b)?
+        flush(mut db, mut batch)?
+        let previous: Map<str, OldFile> = Map.new()
+        previous.insert("/x/a.ts", OldFile { file_id: 1, digest: "da", display: .Some("a.ts") })
+        previous.insert("/x/b.ts", OldFile { file_id: 2, digest: "db", display: .Some("b.ts") })
+        let reused: Map<str, str> = Map.new()
+        reused.insert("/x/a.ts", "/x/a.ts")
+        reused.insert("/x/b.ts", "b.ts")
+        assert refresh_displays(mut db, previous, reused)?
+        let rows = db.query("SELECT file_id, display FROM vena_files ORDER BY file_id")?
         assert rows.len() == 2
-        assert int_cell(rows, 0, 0)? == 2 && int_cell(rows, 1, 0)? == 4
+        assert text_cell(rows, 0, 1)? == "/x/a.ts"
+        assert text_cell(rows, 1, 1)? == "b.ts"
+        // A damaged display differs from every spelling and is replaced.
+        let damaged: Map<str, OldFile> = Map.new()
+        damaged.insert("/x/b.ts", OldFile { file_id: 2, digest: "db", display: .None })
+        let again: Map<str, str> = Map.new()
+        again.insert("/x/b.ts", "b.ts")
+        assert refresh_displays(mut db, damaged, again)?
+        // Matching spellings change nothing.
+        let settled: Map<str, OldFile> = Map.new()
+        settled.insert("/x/a.ts", OldFile { file_id: 1, digest: "da", display: .Some("/x/a.ts") })
+        settled.insert("/x/b.ts", OldFile { file_id: 2, digest: "db", display: .Some("b.ts") })
+        assert !refresh_displays(mut db, settled, reused)?
+        let _ = db.exec("ROLLBACK")?
     }
 }

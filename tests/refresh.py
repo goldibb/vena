@@ -41,6 +41,9 @@ def image(folder, text=str):
     graph_meta.generation may differ after a repair, and graph_meta.token is
     derived from generation (see graph_token in graph_storage.blood), so it
     changes with it. Every other column must match. Damaged text needs bytes.
+    file_id is an internal surrogate that a refresh hands out as max + 1, so
+    the callers tables compare by the path it names; a file_id that vena_files
+    does not know stays visible under a "?" name.
     """
     with connect(folder, text) as db:
         result = {}
@@ -50,6 +53,15 @@ def image(folder, text=str):
                 # Skip generation (index 3) and token (index 6).
                 rows = [(r[0], r[1], r[2], r[4], r[5]) for r in rows]
             result[table] = rows
+        paths = {row[0]: row[1] for row in result["vena_files"]}
+        result["vena_files"] = sorted(row[1:] for row in result["vena_files"])
+        if text is bytes:
+            unknown = lambda fid: b"?" + str(fid).encode()
+        else:
+            unknown = lambda fid: "?" + str(fid)
+        for table in ("vena_calls", "vena_defs"):
+            result[table] = sorted(
+                (paths.get(row[0], unknown(row[0])),) + tuple(row[1:]) for row in result[table])
         return result
 
 
@@ -111,8 +123,10 @@ def damage_freelist(path):
 
 def scatter(path):
     """Repeat a call and a declaration of a.ts after the rows of b.ts."""
-    damage_sql("insert into vena_calls select * from vena_calls where path like '%a.ts' limit 1",
-               "insert into vena_defs select * from vena_defs where path like '%a.ts' limit 1")(path)
+    damage_sql("insert into vena_calls select * from vena_calls where file_id ="
+               " (select file_id from vena_files where path like '%a.ts') limit 1",
+               "insert into vena_defs select * from vena_defs where file_id ="
+               " (select file_id from vena_files where path like '%a.ts') limit 1")(path)
 
 
 class RefreshCase(unittest.TestCase):
@@ -297,7 +311,8 @@ class RespellTest(RefreshCase):
         self.assertEqual(proc.stdout, "parsed=0 reused=2 removed=0\n")
         self.assert_published(self.base, before)
         with connect(self.base) as db:
-            shown = db.execute("SELECT path, display FROM vena_calls ORDER BY path").fetchall()
+            shown = db.execute("SELECT f.path, f.display FROM vena_calls c"
+                               " JOIN vena_files f ON f.file_id = c.file_id ORDER BY f.path").fetchall()
         absolute_b = str(self.root / "b.ts")
         self.assertEqual(shown, [(absolute_a, absolute_a)] * 3 + [(absolute_b, "b.ts")] * 2)
 
@@ -328,11 +343,12 @@ class RepairTest(RefreshCase):
         self.check_repair(damage_sql("delete from vena_snapshot"))
 
     def test_repair_format(self):
-        self.check_repair(damage_sql("update vena_meta set format='vena-graph-explicit-v1'"))
+        # A current format name that this refresh did not compute is rewritten.
+        self.check_repair(damage_sql("update vena_meta set format='vena-graph-explicit-v2'"))
 
     def test_repair_call_display(self):
-        # The other call of the file keeps its display, so the file has two.
-        self.check_repair(damage_sql("update vena_calls set display='zzz' where rowid=1"))
+        # The stored display of the file differs from every input spelling.
+        self.check_repair(damage_sql("update vena_files set display='zzz' where rowid=1"))
 
     def test_edit_replaces_scattered_rows(self):
         self.seed("discover")
@@ -342,7 +358,8 @@ class RepairTest(RefreshCase):
         self.write("a.ts", "// edit\n")
         self.assertEqual(self.discover().stdout, "parsed=1 reused=1 removed=0\n")
         with connect(self.cache) as db:
-            left = [db.execute(f"SELECT DISTINCT path FROM {t}").fetchall() for t in ("vena_calls", "vena_defs")]
+            left = [db.execute(f"SELECT DISTINCT f.path FROM {t} c JOIN vena_files f ON f.file_id = c.file_id"
+                               f" ORDER BY f.path").fetchall() for t in ("vena_calls", "vena_defs")]
         self.assertEqual(left, [[(str(self.root / "b.ts"),)]] * 2)
         self.seed("discover")
         self.assertEqual(image(self.cache), original)
@@ -382,7 +399,7 @@ class RefusalTest(RefreshCase):
         self.seed("discover")
         before = state(self.cache)
         proc = self.run_vena("index", "--db", db_file(self.cache), "a.ts", "b.ts", status=1)
-        self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\n"))
+        self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\n" + HINT + "\n"))
         self.assert_untouched(self.cache, before)
 
     def check_lost_index(self, index, table, edit):
@@ -393,7 +410,7 @@ class RefusalTest(RefreshCase):
         source = db_file(self.cache)
         target = fresh / source.name
         target.write_bytes(source.read_bytes())
-        lose(target, index, table, "path like '%a.ts'")
+        lose(target, index, table, "file_id = (select file_id from vena_files where path like '%a.ts')")
         damaged = state(fresh)
         if edit:
             self.write("a.ts", "export function f() {}\nexport function g() { f() }\n// edit\n")
@@ -405,17 +422,179 @@ class RefusalTest(RefreshCase):
             self.assertEqual(proc.stdout, "parsed=0 reused=2 removed=0\n")
         self.assert_untouched(fresh, damaged)
 
-    def test_refuse_lost_calls_path_edit(self):
-        self.check_lost_index("vena_calls_path", "vena_calls", edit=True)
+    def test_refuse_lost_calls_file_edit(self):
+        self.check_lost_index("vena_calls_file", "vena_calls", edit=True)
 
-    def test_refuse_lost_calls_path_noop(self):
-        self.check_lost_index("vena_calls_path", "vena_calls", edit=False)
+    def test_refuse_lost_calls_file_noop(self):
+        self.check_lost_index("vena_calls_file", "vena_calls", edit=False)
 
-    def test_refuse_lost_defs_path_edit(self):
-        self.check_lost_index("vena_defs_path", "vena_defs", edit=True)
+    def test_refuse_lost_defs_file_edit(self):
+        self.check_lost_index("vena_defs_file", "vena_defs", edit=True)
 
-    def test_refuse_lost_defs_path_noop(self):
-        self.check_lost_index("vena_defs_path", "vena_defs", edit=False)
+    def test_refuse_lost_defs_file_noop(self):
+        self.check_lost_index("vena_defs_file", "vena_defs", edit=False)
+
+
+HINT = "If another version of Vena wrote this index, refresh it with vena index. With --db, add --full."
+
+V3_SCHEMA = """
+CREATE TABLE vena_meta(format TEXT NOT NULL);
+INSERT INTO vena_meta VALUES ('vena-callers-v3');
+CREATE TABLE vena_files(path TEXT PRIMARY KEY, digest TEXT NOT NULL, pkg TEXT NOT NULL);
+CREATE TABLE vena_defs(path TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL);
+CREATE TABLE vena_calls(path TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, display TEXT NOT NULL, line_no INTEGER NOT NULL, owner TEXT NOT NULL);
+CREATE INDEX vena_defs_name ON vena_defs(name);
+CREATE INDEX vena_calls_name ON vena_calls(name);
+CREATE INDEX vena_calls_path ON vena_calls(path);
+CREATE INDEX vena_defs_path ON vena_defs(path);
+"""
+
+
+def build_v3(path, root, key):
+    """An index of the obsolete vena-callers-v3 format, written as SQL.
+
+    root is the vena_snapshot root: "" for an explicit database, the checkout
+    for a scoped cache. key is the stored path of the one indexed file.
+    """
+    db = sqlite3.connect(path)
+    db.executescript(V3_SCHEMA)
+    db.execute("CREATE TABLE vena_snapshot(token TEXT NOT NULL, root TEXT NOT NULL)")
+    db.execute("INSERT INTO vena_files VALUES (?, ?, ?)", (key, "v3.1:x", ""))
+    db.execute("INSERT INTO vena_defs VALUES (?, ?, ?)", (key, "f", "export"))
+    db.execute("INSERT INTO vena_calls VALUES (?, ?, ?, ?, ?, ?)", (key, "f", "", key, 1, "g"))
+    db.execute("INSERT INTO vena_snapshot VALUES (?, ?)", ("0" * 64, root))
+    db.commit()
+    db.close()
+
+
+class ObsoleteTest(RefreshCase):
+    """An index of the obsolete vena-callers-v3 format."""
+
+    def test_v3_refused_and_rebuilt_db(self):
+        self.write("a.ts", "export function f() {}\nexport function g() { f() }\n")
+        build_v3(self.base / "test.db", "", str(self.root / "a.ts"))
+        # Refused as v2 is today: same exit code and first stderr line.
+        proc = self.run_vena("callers", "f", "--db", self.base / "test.db", status=1)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr.splitlines()[0], "cannot read index: Error.Unsupported")
+        proc = self.db_list("a.ts", status=1)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr.splitlines()[0], "index failed: Error.Unsupported")
+        # --full rebuilds it.
+        proc = self.db_list("--full", "a.ts")
+        self.assertEqual(proc.stdout, "parsed=1 reused=0 removed=0\n")
+        with connect(self.base) as db:
+            self.assertEqual(db.execute("SELECT format FROM vena_meta").fetchall(),
+                             [("vena-callers-v4",)])
+        self.assertEqual(self.run_vena("callers", "f", "--db", self.base / "test.db").stdout, "a.ts:2 g\n")
+
+    def test_v3_rebuilt_by_cache_refresh(self):
+        self.write("a.ts", "export function f() {}\n")
+        self.discover()
+        target = db_file(self.cache)
+        target.unlink()
+        build_v3(target, str(self.root), str(self.root / "a.ts"))
+        # A normal refresh replaces the v3 tables inside its transaction.
+        proc = self.discover()
+        self.assertEqual(proc.stdout, "parsed=1 reused=0 removed=0\n")
+        with connect(self.cache) as db:
+            self.assertEqual(db.execute("SELECT format FROM vena_meta").fetchall(),
+                             [("vena-graph-discovery-v2",)])
+        self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache).stdout, "")
+
+    def test_unknown_format_is_kept(self):
+        """A refresh never replaces the tables of a format it does not know."""
+        self.write("a.ts", "export function f() {}\n")
+        self.discover()
+        self.db_list("a.ts")
+        for folder, refresh in ((self.cache, lambda: self.discover("--full", status=1)), (self.cache, lambda: self.discover(status=1)),
+                                (self.base, lambda: self.db_list("--full", "a.ts", status=1))):
+            damage_sql("update vena_meta set format='vena-callers-v99'")(db_file(folder))
+            before = state(folder)
+            self.assertEqual(refresh().stderr, "index failed: Error.Unsupported\n" + HINT + "\n")
+            self.assert_untouched(folder, before)
+
+    def test_unknown_visibility_is_refused(self):
+        self.write("a.ts", "export function f() {}\n")
+        self.db_list("a.ts")
+        damage_sql("update vena_defs set visibility=9")(self.base / "test.db")
+        proc = self.run_vena("callers", "f", "--db", self.base / "test.db", status=1)
+        self.assertEqual(proc.stderr, "cannot read index: Error.Corrupt\n")
+
+    def test_obsolete_hint(self):
+        self.write("a.ts", "export function f() {}\n")
+        build_v3(self.base / "test.db", "", str(self.root / "a.ts"))
+        proc = self.run_vena("callers", "f", "--db", self.base / "test.db", status=1)
+        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + HINT + "\n")
+        proc = self.db_list("a.ts", status=1)
+        self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + HINT + "\n")
+        # No hint for a current index.
+        self.db_list("--full", "a.ts")
+        proc = self.run_vena("callers", "f", "--db", self.base / "test.db")
+        self.assertNotIn(HINT, proc.stderr)
+
+
+class IntegrityTest(RefreshCase):
+    """integrity_check and foreign_key_check stay clean."""
+
+    def check_clean(self, folder):
+        with connect(folder) as db:
+            self.assertEqual(db.execute("pragma integrity_check").fetchall(), [("ok",)])
+            self.assertEqual(db.execute("pragma foreign_key_check").fetchall(), [])
+
+    def test_cache_sequence(self):
+        self.write("a.ts", "export function f() {}\nexport function g() { f(); f() }\n")
+        self.write("b.ts", 'import { f } from "./a"\nexport function h() { f() }\n')
+        self.discover()  # first index
+        self.check_clean(self.cache)
+        self.write("a.ts", "export function f() {}\n")  # edit
+        self.discover()
+        self.check_clean(self.cache)
+        (self.root / "b.ts").unlink()  # removal
+        self.discover()
+        self.check_clean(self.cache)
+        self.discover("--full")
+        self.check_clean(self.cache)
+
+    def test_db_respelling(self):
+        self.write("a.ts", "export function f() {}\n")
+        self.write("b.ts", 'import { f } from "./a";\nexport function g() { f() }\n')
+        self.db_list("a.ts", "b.ts")
+        self.check_clean(self.base)
+        self.db_list(str(self.root / "a.ts"), "b.ts")  # respelling
+        self.check_clean(self.base)
+        self.db_list("--full", "a.ts", "b.ts")
+        self.check_clean(self.base)
+
+
+class EditRowsTest(RefreshCase):
+    """An edit of one file writes only rows of that file."""
+
+    def test_edit_keeps_other_rows(self):
+        self.write("a.ts", "export function f() {}\n")
+        self.write("b.ts", 'import { f } from "./a"\nexport function h() { f() }\n')
+        self.write("c.ts", "export function c() {}\n")
+        self.discover()
+
+        def rows():
+            with connect(self.cache) as db:
+                return {t: db.execute(f"SELECT rowid, * FROM {t} ORDER BY rowid").fetchall()
+                        for t in ("vena_files", "vena_calls", "vena_defs")}
+
+        before = rows()
+        old_id = next(r[1] for r in before["vena_files"] if r[2].endswith("b.ts"))
+        high = max(r[1] for r in before["vena_files"])
+        self.write("b.ts", 'import { f } from "./a"\nexport function h() { f(); f() }\n')
+        self.assertEqual(self.discover().stdout, "parsed=1 reused=2 removed=0\n")
+        after = rows()
+        # The edited file gets the next free number; every other row keeps
+        # its rowid and content.
+        for t in ("vena_files", "vena_calls", "vena_defs"):
+            other_before = [r for r in before[t] if r[1] != old_id]
+            other_after = [r for r in after[t] if r[1] != old_id and r[1] != high + 1]
+            self.assertEqual(other_before, other_after, t)
+        new_id = next(r[1] for r in after["vena_files"] if r[2].endswith("b.ts"))
+        self.assertEqual(new_id, high + 1)
 
 
 class FifoTest(RefreshCase):
@@ -502,12 +681,14 @@ class UnreadableTest(RefreshCase):
             self.assertEqual(self.discover().stdout, "parsed=0 reused=2 removed=0\n")
             self.assert_published(self.cache, before)
             self.assertEqual(image(self.cache), original)
-        self.each(check, ("vena_calls", "display"), ("vena_snapshot", "token"), ("vena_snapshot", "root"))
+        self.each(check, ("vena_files", "display"), ("vena_snapshot", "token"), ("vena_snapshot", "root"))
 
     def check_path(self, edit, stats, *flags):
-        def check(table, damage):
+        def check(table):
             before = Counter(image(self.cache, bytes)[table])
-            damage()
+            # A wrong file_id belongs to no input, as an unreadable path did.
+            damage_sql(f"update {table} set file_id=999999 where rowid="
+                       f"(select max(rowid) from {table})")(db_file(self.cache))
             after = Counter(image(self.cache, bytes)[table])
             edit()
             self.assertEqual(self.discover(*flags).stdout, stats)
@@ -515,12 +696,19 @@ class UnreadableTest(RefreshCase):
             self.cache = Path(tempfile.mkdtemp(dir=self.base))
             self.discover()
             wanted = image(self.cache, bytes)
-            # The damaged row stays. Only --full also stores the lost one again.
-            expected = Counter(wanted.pop(table)) + (after - before) - (Counter() if flags else before - after)
+            # The damaged row stays and the lost one is not stored again, unless --full
+            # rebuilds the tables from source and drops both.
+            expected = Counter(wanted.pop(table))
+            if not flags:
+                expected = expected + (after - before) - (before - after)
             self.assertEqual(Counter(actual.pop(table)), expected)
             actual.pop("graph_meta"), wanted.pop("graph_meta")  # The instance is random.
             self.assertEqual(actual, wanted)
-        self.each(check, ("vena_calls", "path"), ("vena_defs", "path"))
+        for table in ("vena_calls", "vena_defs"):
+            with self.subTest(table=table):
+                self.cache = Path(tempfile.mkdtemp(dir=self.base))
+                self.seed()
+                check(table)
 
     def test_unreadable_path_and_no_change(self):
         self.check_path(lambda: None, "parsed=0 reused=2 removed=0\n")

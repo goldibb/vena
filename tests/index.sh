@@ -19,14 +19,16 @@ $tmp/api.ts:5 createDemo" "$(query createProject)"
 expect "$tmp/App.tsx:4 App" "$(query ProjectForm)"
 
 # Compare every persisted logical row, including stale or unresolved sites.
+# file_id is an internal surrogate that a refresh hands out as max + 1, so
+# the callers tables compare by the path it names, display included.
 snapshot() {
     sqlite3 -readonly "$1" <<'SQL'
 .bail on
 .mode quote
 PRAGMA integrity_check;
-SELECT * FROM vena_files ORDER BY path;
-SELECT * FROM vena_defs ORDER BY path,name,visibility;
-SELECT * FROM vena_calls ORDER BY path,name,spec,display,line_no,owner;
+SELECT path, display, digest, pkg FROM vena_files ORDER BY path;
+SELECT f.path, d.visibility, d.name FROM vena_defs d JOIN vena_files f ON f.file_id = d.file_id ORDER BY f.path, d.name, d.visibility;
+SELECT f.path, c.name, c.spec, f.display, c.line_no, c.owner FROM vena_calls c JOIN vena_files f ON f.file_id = c.file_id ORDER BY f.path, c.name, c.spec, f.display, c.line_no, c.owner;
 SQL
 }
 parity() {

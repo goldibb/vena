@@ -10,104 +10,121 @@ priv fn text_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str fails { bsqlite
     readable(rows, i, col)? ?? fail .Corrupt
 }
 
+priv fn integer(rows: bsqlite.RowSet, i: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let value = rows.cell(i, col) ?? fail .Corrupt
+    value.as_i64() ?? fail .Corrupt
+}
+
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.text(s)
 }
+
+priv const FORMAT_CALLERS: str = "vena-callers-v4"
+priv const FORMAT_EXPLICIT: str = "vena-graph-explicit-v2"
+priv const FORMAT_DISCOVERY: str = "vena-graph-discovery-v2"
+// A refresh may replace the callers tables of these formats, never those of an
+// unknown one.
+priv const FORMAT_OBSOLETE: [str; 6] = ["vena-callers-v1", "vena-callers-v2", "vena-callers-v3", "vena-discovery-v1", "vena-graph-explicit-v1", "vena-graph-discovery-v1"]
 
 priv fn check_format(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let meta = db.query("SELECT format FROM vena_meta")?
     if meta.len() != 1 { fail .Unsupported }
     let format = text_cell(meta, 0, 0)?
-    if format == "vena-graph-discovery-v1" || format == "vena-discovery-v1" { return move format }
-    if format != "vena-graph-explicit-v1" && format != "vena-callers-v3" { fail .Unsupported }
-    move format
+    if format == FORMAT_CALLERS || format == FORMAT_EXPLICIT || format == FORMAT_DISCOVERY { return move format }
+    fail .Unsupported
 }
 
-priv fn setup(mut db: bsqlite.Database, full: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Created: the tables are new and still without indexes. Rebuild: the caller
+/// replaces them after reading the old file list.
+@derive(Copy)
+priv struct Setup { created: bool = false, rebuild: bool = false }
+
+priv fn drop_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    for table in ["vena_calls", "vena_defs", "vena_files", "vena_meta"] {
+        let _ = db.exec("DROP TABLE IF EXISTS $table")?
+    }
+}
+
+priv fn create_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
+    let _ = db.exec_params("INSERT INTO vena_meta VALUES (?)", [sql_text(FORMAT_CALLERS)])?
+    let _ = db.exec("CREATE TABLE vena_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, display TEXT NOT NULL, digest TEXT NOT NULL, pkg TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE vena_defs(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), visibility INTEGER NOT NULL, name TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE vena_calls(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), line_no INTEGER NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, owner TEXT NOT NULL)")?
+}
+
+/// Create these after loading new tables: the engine then fills its pages and
+/// sorts each index once.
+priv fn create_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec("CREATE UNIQUE INDEX vena_files_path ON vena_files(path)")?
+    let _ = db.exec("CREATE INDEX vena_defs_name ON vena_defs(name)")?
+    let _ = db.exec("CREATE INDEX vena_defs_file ON vena_defs(file_id)")?
+    let _ = db.exec("CREATE INDEX vena_calls_name ON vena_calls(name)")?
+    let _ = db.exec("CREATE INDEX vena_calls_file ON vena_calls(file_id)")?
+}
+
+priv fn setup(mut db: bsqlite.Database, full: bool, scoped: bool) -> Setup needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("BEGIN")?
     let tables = db.query("SELECT name FROM sqlite_master WHERE type = 'table'")?
-    if !tables.is_empty() {
-        let meta = db.query("SELECT format FROM vena_meta")?
-        if full && meta.len() == 1 && (text_cell(meta, 0, 0)? == "vena-callers-v1" || text_cell(meta, 0, 0)? == "vena-callers-v2") {
-            // Only replace the obsolete cache inside the refresh transaction.
-            let _ = db.exec("DROP TABLE vena_calls")?
-            let _ = db.exec("DROP TABLE vena_defs")?
-            let _ = db.exec("DROP TABLE vena_files")?
-            let _ = db.exec("DROP TABLE vena_meta")?
-        } else {
-            let _ = check_format(mut db)?
-            return
-        }
+    if tables.is_empty() {
+        create_callers(mut db)?
+        return Setup { created: true }
     }
-    let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
-    let _ = db.exec("INSERT INTO vena_meta VALUES ('vena-callers-v3')")?
-    let _ = db.exec("CREATE TABLE vena_files(path TEXT PRIMARY KEY, digest TEXT NOT NULL, pkg TEXT NOT NULL)")?
-    let _ = db.exec("CREATE TABLE vena_defs(path TEXT NOT NULL, name TEXT NOT NULL, visibility TEXT NOT NULL)")?
-    let _ = db.exec("CREATE TABLE vena_calls(path TEXT NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, display TEXT NOT NULL, line_no INTEGER NOT NULL, owner TEXT NOT NULL)")?
-    let _ = db.exec("CREATE INDEX vena_defs_name ON vena_defs(name)")?
-    let _ = db.exec("CREATE INDEX vena_calls_name ON vena_calls(name)")?
-    let _ = db.exec("CREATE INDEX vena_calls_path ON vena_calls(path)")?
-    let _ = db.exec("CREATE INDEX vena_defs_path ON vena_defs(path)")?
+    let meta = db.query("SELECT format FROM vena_meta")?
+    if meta.len() != 1 { fail .Unsupported }
+    let format = text_cell(meta, 0, 0)?
+    // An explicit database never touches a scoped index, with or without --full.
+    if !scoped && (format.starts_with("vena-graph-") || format.starts_with("vena-discovery-")) { fail .Unsupported }
+    if format == FORMAT_CALLERS || format == FORMAT_EXPLICIT || format == FORMAT_DISCOVERY {
+        if full { return Setup { rebuild: true } }
+        return Setup {}
+    }
+    // The cache belongs to Vena, but a database named by the user is replaced
+    // only on request.
+    if code_of(FORMAT_OBSOLETE, format) is .None || (!scoped && !full) { fail .Unsupported }
+    drop_callers(mut db)?
+    create_callers(mut db)?
+    Setup { created: true }
 }
 
-/// Where the rows of each file lie. A write that filters by path alone reads
-/// the whole table, so writes also name the range of row numbers.
-priv struct Extents { loaded: bool = false, rows: Map<str, (i64, i64)> = Map.new() }
-
-/// First and last row number of one file in one table. The numbers come from
-/// the tables, because a damaged path index may have lost an entry. Each range
-/// is handed out once, so no file is written twice.
-priv fn extent(mut db: bsqlite.Database, mut extents: Extents, table: str, path: str) -> Option<(i64, i64)> needs { std.sys.Fs } fails { bsqlite.Error } {
-    if !extents.loaded {
-        for name in ["calls", "defs", "files"] {
-            let found = db.query("SELECT path, min(rowid), max(rowid) FROM vena_$name NOT INDEXED GROUP BY path")?
-            for i in 0..found.len() {
-                // A damaged path belongs to no input, so nothing asks for it.
-                let key = readable(found, i, 0)? ?? continue
-                let lo = (found.cell(i, 1) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
-                let hi = (found.cell(i, 2) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
-                extents.rows.insert("$name:$key", (lo, hi))
-            }
-        }
-        extents.loaded = true
-    }
-    extents.rows.remove("$table:$path")
+/// One row of the old file list, read once before any change.
+priv struct OldFile {
+    file_id: i64,
+    digest: str,
+    display: Option<str>,
 }
 
-priv fn forget(mut db: bsqlite.Database, mut extents: Extents, path: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Delete every row of one file. The indexes on file_id make this fast, and the
+/// engine fails with Corrupt if one of them has lost an entry.
+priv fn forget(mut db: bsqlite.Database, file_id: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     for table in ["calls", "defs", "files"] {
-        let range = extent(mut db, mut extents, table, path)? ?? continue
-        // The path filter keeps the statement right when rows of other files
-        // lie inside the range.
-        let _ = db.exec_params("DELETE FROM vena_$table WHERE rowid BETWEEN ? AND ? AND path = ?", [.Int(range.0), .Int(range.1), sql_text(path)])?
+        let _ = db.exec_params("DELETE FROM vena_$table WHERE file_id = ?", [.Int(file_id)])?
     }
 }
 
-/// Show reused calls under the current spelling of their input. Returns
-/// whether any row had another one.
-priv fn refresh_displays(mut db: bsqlite.Database, mut extents: Extents, displays: Map<str, str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
-    if displays.len() == 0 { return false }
-    let stored = db.query("SELECT DISTINCT path, display FROM vena_calls")?
+/// Show reused files under the current spelling of their input. Returns
+/// whether any file had another one.
+priv fn refresh_displays(mut db: bsqlite.Database, previous: Map<str, OldFile>, reused: Map<str, str>) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
     let changed = false
-    for i in 0..stored.len() {
-        let path = readable(stored, i, 0)? ?? continue
-        let display = displays.lookup(path) ?? continue
+    for path in reused.keys_view() {
+        let display = reused.lookup(path) ?? continue
+        let old = previous.lookup(path) ?? continue
+        if old.display == .Some(display.clone()) { continue }
         // A damaged display differs from every spelling and is replaced.
-        if readable(stored, i, 1)? == .Some(display.clone()) { continue }
-        let range = extent(mut db, mut extents, "calls", path)? ?? continue
-        let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE rowid BETWEEN ? AND ? AND path = ?", [sql_text(display), .Int(range.0), .Int(range.1), sql_text(path)])?
+        let _ = db.exec_params("UPDATE vena_files SET display = ? WHERE file_id = ?", [sql_text(display), .Int(old.file_id)])?
         changed = true
     }
     changed
 }
 
-priv fn save_file(mut db: bsqlite.Database, mut batch: Batch, path: str, digest: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
-    add_row(mut db, mut batch, "vena_files", [sql_text(path), sql_text(digest), sql_text(graph.package_name)])?
+priv fn save_file(mut db: bsqlite.Database, mut batch: Batch, file_id: i64, path: str, display: str, digest: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
+    add_row(mut db, mut batch, "vena_files", [.Int(file_id), sql_text(path), sql_text(display), sql_text(digest), sql_text(graph.package_name)])?
     for def in graph.definitions {
-        add_row(mut db, mut batch, "vena_defs", [sql_text(path), sql_text(def.name), sql_text(def.visibility)])?
+        let visibility = code_of(VISIBILITIES, def.visibility) ?? fail .Corrupt
+        add_row(mut db, mut batch, "vena_defs", [.Int(file_id), .Int(visibility), sql_text(def.name)])?
     }
     for site in graph.calls {
-        add_row(mut db, mut batch, "vena_calls", [sql_text(path), sql_text(site.name), sql_text(site.spec), sql_text(site.hit.display), .Int(site.hit.line.to_i64()), sql_text(site.hit.owner)])?
+        add_row(mut db, mut batch, "vena_calls", [.Int(file_id), .Int(site.hit.line.to_i64()), sql_text(site.name), sql_text(site.spec), sql_text(site.hit.owner)])?
     }
 }
 
@@ -187,30 +204,39 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let db = bsqlite.Database.open_rw(db_path)?
     defer bsqlite.Database.close(move db)
     let batch = Batch {}
-    let extents = Extents {}
     let state = GraphState {}
     if !root.is_empty() { let _ = db.exec("PRAGMA foreign_keys = ON")? }
-    setup(mut db, full)?
+    let prepared = setup(mut db, full, !root.is_empty())?
     let meta = db.query("SELECT format FROM vena_meta")?
     let prior = text_cell(meta, 0, 0)?
-    let scoped_graph = prior.starts_with("vena-graph-")
-    if scoped_graph && root.is_empty() { fail .Unsupported }
     if !root.is_empty() {
         load_graph(mut db, root, mut state)?
         if full { state.rebuild = true }
     }
-    let old = db.query("SELECT path, digest FROM vena_files")?
-    let previous: Map<str, str> = Map.new()
+    let old = db.query("SELECT file_id, path, digest, display FROM vena_files")?
+    let previous: Map<str, OldFile> = Map.new()
     let removed: u64 = 0
-    for i in 0..old.len() {
-        let path = text_cell(old, i, 0)?
-        if !paths.contains(path) {
-            forget(mut db, mut extents, path)?
-            removed += 1
-        } else {
-            previous.insert(move path, text_cell(old, i, 1)?)
+    let high: i64 = 0
+    if prepared.rebuild {
+        for i in 0..old.len() {
+            if !paths.contains(text_cell(old, i, 1)?) { removed += 1 }
+        }
+        drop_callers(mut db)?
+        create_callers(mut db)?
+    } else {
+        for i in 0..old.len() {
+            let file_id = integer(old, i, 0)?
+            if file_id > high { high = file_id }
+            let path = text_cell(old, i, 1)?
+            if !paths.contains(path) {
+                forget(mut db, file_id)?
+                removed += 1
+            } else {
+                previous.insert(move path, OldFile { file_id: file_id, digest: text_cell(old, i, 2)?, display: readable(old, i, 3)? })
+            }
         }
     }
+    let next_id = high + 1
     let parsed: u64 = 0
     let reused: Map<str, str> = Map.new()
     let identity: Vec<str> = []
@@ -236,7 +262,12 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             graph_entries.push(graph_entry(display, hash))
             state.digests.insert(display.clone(), hash.clone())
         }
-        if !full && reusable && previous.lookup(path) == .Some(digest.clone()) {
+        let old_file = previous.lookup(path)
+        let reuse = false
+        if !full && reusable {
+            if old_file is .Some(f) { reuse = f.digest == digest }
+        }
+        if reuse {
             if !root.is_empty() {
                 let facts = reuse_facts(mut db, display)?
                 if !valid_facts(src, facts) { fail .Corrupt }
@@ -253,8 +284,10 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             std.sys.Stdio.eprintln("parse failure or node limit exceeded: ${terminal_line(path)}")
             return 1
         }
-        forget(mut db, mut extents, path)?
-        save_file(mut db, mut batch, path, digest, graph)?
+        if old_file is .Some(f) { forget(mut db, f.file_id)? }
+        let file_id = next_id
+        next_id += 1
+        save_file(mut db, mut batch, file_id, path, input.display, digest, graph)?
         if !root.is_empty() {
             state.rebuild = true
             state.files.insert(input.display.clone(), move graph.facts)
@@ -262,7 +295,8 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         parsed += 1
     }
     flush(mut db, mut batch)?
-    let respelled = refresh_displays(mut db, mut extents, reused)?
+    let respelled = refresh_displays(mut db, previous, reused)?
+    if prepared.created || prepared.rebuild { create_indexes(mut db)? }
     if !automatic {
         let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
         if packages.len() > 1 {
@@ -271,7 +305,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             return 1
         }
     }
-    let format = if automatic { "vena-graph-discovery-v1" } else if root.is_empty() { "vena-callers-v3" } else { "vena-graph-explicit-v1" }
+    let format = if automatic { FORMAT_DISCOVERY } else if root.is_empty() { FORMAT_CALLERS } else { FORMAT_EXPLICIT }
     if automatic {
         identity.push("discovery-v1")
     }
@@ -321,12 +355,15 @@ priv fn lookup_snapshot(scope: IndexScope, target: str, strict: bool, expected: 
     fail .Busy
 }
 
+/// One indexed file. A damaged display fails only if a hit shows it.
+priv struct FileRow { path: str, display: Option<str> }
+
 priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: Option<str>, mut diag: Diagnostic) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock, Checkout } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("BEGIN")?
     let format = check_format(mut db)?
-    let automatic = format == "vena-discovery-v1" || format == "vena-graph-discovery-v1"
+    let automatic = format == FORMAT_DISCOVERY
     if format.starts_with("vena-graph-") {
         if scope.root.is_empty() { return .None }
         let graph_meta = db.query("SELECT root, format FROM graph_meta")?
@@ -343,28 +380,31 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     } else { "" }
     let start = if diag.start != 0 { std.sys.Clock.now() } else { 0u64 }
     if automatic && scope.root.is_empty() { return .None }
-    let manifest = db.query("SELECT path, digest, pkg FROM vena_files")?
+    let manifest = db.query("SELECT file_id, path, digest, display, pkg FROM vena_files")?
     let sources: Map<str, str> = Map.new()
     if automatic && strict {
         let current = discover(mut diag.data) ?? return .None
         sources = move current.sources
         if sources.len() != manifest.len() { return .None }
     }
+    let by_id: Map<i64, FileRow> = Map.new()
     let packages: Map<str, str> = Map.new()
     for i in 0..manifest.len() {
-        let file = text_cell(manifest, i, 0)?
+        let file_id = integer(manifest, i, 0)?
+        let file = text_cell(manifest, i, 1)?
         if !automatic && !scoped_input(file, scope.root) { return .None }
         if automatic {
             if !is_within(file, scope.root) || std.path.normalize(file) != file { return .None }
-            packages.insert(file.clone(), text_cell(manifest, i, 2)?)
+            packages.insert(file.clone(), text_cell(manifest, i, 4)?)
         }
         if strict {
             let src = if automatic {
                 sources.lookup(std.path.relative(scope.root, file)) ?? return .None
             } else { std.sys.Fs.read_text(file) ?? return .None }
             let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(src)))
-            if text_cell(manifest, i, 1)? != "v3.1:$hash" { return .None }
+            if text_cell(manifest, i, 2)? != "v3.1:$hash" { return .None }
         }
+        by_id.insert(file_id, FileRow { path: file.clone(), display: readable(manifest, i, 3)? })
         files.insert(std.path.normalize(file))
     }
     if start != 0 { diag.data.manifest_ns = std.sys.Clock.now() - start }
@@ -375,32 +415,31 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
         }
     }
     let defs_sql = if strict {
-        "SELECT path, visibility FROM vena_defs WHERE name = ? LIMIT 2"
+        "SELECT file_id, visibility FROM vena_defs WHERE name = ? LIMIT 2"
     } else {
-        "SELECT path, visibility FROM vena_defs WHERE name = ?"
+        "SELECT file_id, visibility FROM vena_defs WHERE name = ?"
     }
     let defs = db.query_params(defs_sql, [sql_text(target)])?
     if defs.len() != 1 {
         return .Some(Answer { count: defs.len(), hits: [], snapshot: move token })
     }
-    let def = Definition { path: text_cell(defs, 0, 0)?, name: target.clone(), visibility: text_cell(defs, 0, 1)? }
+    let def_row = by_id.lookup(integer(defs, 0, 0)?) ?? fail .Corrupt
+    let visibility = name_of(VISIBILITIES, integer(defs, 0, 1)?) ?? fail .Corrupt
+    let def = Definition { path: def_row.path.clone(), name: target.clone(), visibility: move visibility }
     let hits: Vec<Location> = []
     let last: i64 = 0
     let payload: u64 = 0
     // Filter before counting. Many same-name imports can point to other modules.
     loop {
-        let page = db.query_params("SELECT rowid, path, spec, display, line_no, owner FROM vena_calls WHERE name = ? AND rowid > ? ORDER BY rowid LIMIT 32", [sql_text(target), .Int(last)])?
+        let page = db.query_params("SELECT rowid, file_id, line_no, spec, owner FROM vena_calls WHERE name = ? AND rowid > ? ORDER BY rowid LIMIT 32", [sql_text(target), .Int(last)])?
         for i in 0..page.len() {
-            let id = page.cell(i, 0) ?? fail .Corrupt
-            let next = id.as_i64() ?? fail .Corrupt
+            let next = integer(page, i, 0)?
             if next <= last { fail .Corrupt }
             last = next
-            let value = page.cell(i, 4) ?? fail .Corrupt
-            let line = value.as_i64() ?? fail .Corrupt
+            let line = integer(page, i, 2)?
             if line < 1 || line > 4294967295 { fail .Corrupt }
-            // Older caches may store an absolute alias that now points to another checkout.
-            let site_path = text_cell(page, i, 1)?
-            if !files.contains(site_path) { fail .Corrupt }
+            let row = by_id.lookup(integer(page, i, 1)?) ?? fail .Corrupt
+            let site_path = row.path.clone()
             if automatic && def.visibility == "go" {
                 if (std.path.parent(def.path) ?? fail .Corrupt) != (std.path.parent(site_path) ?? fail .Corrupt) ||
                     packages.lookup(def.path) != packages.lookup(site_path) {
@@ -410,12 +449,12 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
                 }
             }
             let display = if scope.root.is_empty() {
-                text_cell(page, i, 3)?
+                row.display ?? fail .Corrupt
             } else {
                 std.path.relative(scope.root, site_path)
             }
-            let hit = Location { display: move display, line: line.to_u32(), owner: text_cell(page, i, 5)? }
-            let site = Call { path: move site_path, name: target.clone(), spec: text_cell(page, i, 2)?, hit: move hit }
+            let hit = Location { display: move display, line: line.to_u32(), owner: text_cell(page, i, 4)? }
+            let site = Call { path: move site_path, name: target.clone(), spec: text_cell(page, i, 3)?, hit: move hit }
             if matches(def, site, files, mut diag.data) {
                 if strict {
                     payload += site.hit.display.len() + site.hit.owner.len()
@@ -442,4 +481,12 @@ priv fn cached(scope: IndexScope, target: str, mut diag: Diagnostic) -> u8 needs
     }
     std.sys.Stdio.eprintln("indexed snapshot only: disk changes are unchecked")
     report(answer, target, mut diag.data)
+}
+
+/// What the user can do about an index this version cannot read.
+priv fn refresh_hint(e: bsqlite.Error) -> str {
+    if e is .Unsupported {
+        return "If another version of Vena wrote this index, refresh it with vena index. With --db, add --full."
+    }
+    ""
 }
