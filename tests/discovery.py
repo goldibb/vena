@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+from compact import caller_rows
 from stdio_client import start_client, close_client
 
 binary = Path(sys.argv[1]).resolve()
@@ -30,8 +31,7 @@ def run(*args, status=0):
 
 def facts(folder):
     with sqlite3.connect(next(folder.glob("*.db")).as_uri() + "?mode=ro", uri=True) as db:
-        return [sorted(db.execute("SELECT * FROM vena_" + name))
-                for name in ("files", "defs", "calls", "snapshot")]
+        return [*caller_rows(db).values(), sorted(db.execute("SELECT * FROM vena_snapshot"))]
 
 
 def compare(names, stats):

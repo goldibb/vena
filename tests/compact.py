@@ -1,6 +1,7 @@
 """Read a compact index as plain rows, for tests. Python standard library only.
 
-graph_rows returns the tables of the graph with public IDs, paths and texts in
+caller_rows returns the callers tables with paths in place of file numbers,
+which depend on the history of an index. graph_rows returns the tables of the graph with public IDs, paths and texts in
 place of numbers and codes. reseal repairs what follows from the facts of a
 file, so that a test can alter facts and still pass the seals.
 """
@@ -21,6 +22,17 @@ COUNTS = ["missing", "ambiguous", "excluded", "unsupported", "other_roles"]
 
 FUNCTION, DUPLICATE = 1, 64  # Flags of graph_symbols.
 COPIES = 256
+
+
+def caller_rows(db):
+    """Sorted rows per table. A number without a file becomes a path of its own, so that damage stays visible."""
+    files = db.execute("SELECT file_id, path, display, digest, pkg FROM vena_files").fetchall()
+    paths = {row[0]: row[1] for row in files}
+    out = {"files": sorted((row[1:] for row in files), key=repr)}
+    for name in ("defs", "calls"):
+        rows = db.execute("SELECT * FROM vena_" + name)
+        out[name] = sorted(((paths.get(row[0], "no file %d" % row[0]), *row[1:]) for row in rows), key=repr)
+    return out
 
 
 def compact(value):

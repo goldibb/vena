@@ -17,11 +17,13 @@ import unittest
 from collections import Counter
 from pathlib import Path
 
+from compact import caller_rows
+
 binary = Path(sys.argv[1]).resolve()
 
 TABLES = ("vena_calls", "vena_defs", "vena_files", "vena_meta", "vena_snapshot",
-          "graph_coverage", "graph_decisions", "graph_edges", "graph_files",
-          "graph_lookups", "graph_meta", "graph_preparation", "graph_seals",
+          "graph_coverage", "graph_decisions", "graph_deps", "graph_edges",
+          "graph_file_prep", "graph_files", "graph_meta", "graph_preparation",
           "graph_sites", "graph_streams", "graph_symbols")
 
 
@@ -41,9 +43,8 @@ def image(folder, text=str):
     graph_meta.generation may differ after a repair, and graph_meta.token is
     derived from generation (see graph_token in graph_storage.blood), so it
     changes with it. Every other column must match. Damaged text needs bytes.
-    file_id is an internal surrogate that a refresh hands out as max + 1, so
-    the callers tables compare by the path it names; a file_id that vena_files
-    does not know stays visible under a "?" name.
+    Callers rows compare by path, since a refresh gives a changed file a new
+    number.
     """
     with connect(folder, text) as db:
         result = {}
@@ -51,17 +52,10 @@ def image(folder, text=str):
             rows = sorted(db.execute(f"SELECT * FROM {table}").fetchall())
             if table == "graph_meta":
                 # Skip generation (index 3) and token (index 6).
-                rows = [(r[0], r[1], r[2], r[4], r[5]) for r in rows]
+                rows = [(*r[:3], *r[4:6], *r[7:]) for r in rows]
             result[table] = rows
-        paths = {row[0]: row[1] for row in result["vena_files"]}
-        result["vena_files"] = sorted(row[1:] for row in result["vena_files"])
-        if text is bytes:
-            unknown = lambda fid: b"?" + str(fid).encode()
-        else:
-            unknown = lambda fid: "?" + str(fid)
-        for table in ("vena_calls", "vena_defs"):
-            result[table] = sorted(
-                (paths.get(row[0], unknown(row[0])),) + tuple(row[1:]) for row in result[table])
+        for name, rows in caller_rows(db).items():
+            result["vena_" + name] = rows
         return result
 
 
@@ -384,16 +378,16 @@ class RefusalTest(RefreshCase):
         self.assert_untouched(self.cache, damaged)
 
     def test_refuse_corrupt_index_page(self):
-        self.check_refusal(damage_page("graph_dependencies"))
+        self.check_refusal(damage_page("graph_deps_probe"))
 
     def test_refuse_freelist_overflow(self):
         self.check_refusal(damage_freelist)
 
     def test_refuse_dangling_edge(self):
-        self.check_refusal(damage_sql("update graph_edges set target='nobody' where rowid=1"))
+        self.check_refusal(damage_sql("update graph_edges set target_sym=999 where rowid=1"))
 
     def test_refuse_changed_seal(self):
-        self.check_refusal(damage_sql("update graph_seals set digest='x' where ref=1"))
+        self.check_refusal(damage_sql("update graph_files set decl_seal='x' where file_id=1"))
 
     def test_refuse_scoped_index_as_db(self):
         self.seed("discover")

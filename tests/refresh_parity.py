@@ -24,6 +24,8 @@ import time
 from collections import Counter
 from pathlib import Path
 
+from compact import caller_rows
+
 BINARY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 SEEDS = list(range(12))
 STEPS = 15
@@ -42,7 +44,8 @@ def fail(where, message):
 
 
 def read_tables(db_path):
-    """Every vena_*/graph_* table as sorted rows. graph_meta is compared on
+    """Every vena_*/graph_* table as sorted rows. Callers rows are compared by
+    path, since a refresh gives a changed file a new number. graph_meta is compared on
     format, root, manifest and resolver only: instance is random per database
     and generation/token move with every publish."""
     uri = db_path.as_uri() + "?mode=ro"
@@ -51,8 +54,11 @@ def read_tables(db_path):
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND (name GLOB 'vena_*' OR name GLOB 'graph_*') ORDER BY name")]
         tables = {}
+        callers = caller_rows(db)
         for name in names:
-            if name == "graph_meta":
+            if name in ("vena_files", "vena_defs", "vena_calls"):
+                rows = callers[name[5:]]
+            elif name == "graph_meta":
                 rows = db.execute("SELECT format, root, manifest, resolver FROM graph_meta")
             else:
                 rows = db.execute("SELECT * FROM " + name)
