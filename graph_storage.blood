@@ -61,11 +61,11 @@ priv fn load_graph(mut db: bsqlite.Database, root: str, mut state: GraphState) n
         return
     }
     if text_cell(meta, 0, 5)? == GRAPH_RESOLVER { state.previous = text_cell(meta, 0, 4)? }
-    for file in stored_files(mut db)? {
+    for file in move stored_files(mut db)? {
         if file.extractor == extraction_version(file.path) {
             state.digests.insert(file.path.clone(), file.digest.clone())
         } else { state.previous = "" }
-        state.stored.insert(file.path.clone(), file.clone())
+        state.stored.insert(file.path.clone(), move file)
     }
 }
 

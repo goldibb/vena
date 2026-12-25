@@ -21,11 +21,10 @@ priv const GRAPH_TABLES: [str; 11] = [
     "CREATE TABLE graph_streams(stream_id INTEGER PRIMARY KEY, file_id INTEGER NOT NULL REFERENCES graph_files(file_id), endpoint_sym INTEGER NOT NULL, tag INTEGER NOT NULL, peer_sym INTEGER NOT NULL REFERENCES graph_symbols(sym_id), row_hash INTEGER NOT NULL, probe_key TEXT NOT NULL, site_ord BLOB NOT NULL)",
 ]
 
-priv const GRAPH_INDEXES: [str; 12] = [
+priv const GRAPH_INDEXES: [str; 11] = [
     "CREATE UNIQUE INDEX graph_files_path ON graph_files(path)",
     "CREATE UNIQUE INDEX graph_symbols_ord ON graph_symbols(search_ord)",
     "CREATE INDEX graph_symbols_file ON graph_symbols(file_id)",
-    "CREATE INDEX graph_symbols_hash ON graph_symbols(id_hash)",
     "CREATE INDEX graph_sites_file ON graph_sites(file_id)",
     "CREATE INDEX graph_decisions_file ON graph_decisions(file_id)",
     "CREATE INDEX graph_decisions_site ON graph_decisions(site_id)",

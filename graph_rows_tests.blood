@@ -39,6 +39,10 @@ test "graph rows return every fact and copy as extracted" {
         for file in files {
             let facts = stored_facts(mut db, file)?
             assert std.json.encode(facts) == std.json.encode(state.files.get_view(file.path) ?? fail bsqlite.Error.Corrupt)
+            let symbols = stored_symbols(mut db, file)?
+            let duplicate = duplicate_names(facts)
+            assert symbols.module_id == symbol_key(file.path, facts, "") && symbols.ids.len() == symbols.facts.declarations.len()
+            for i in 0..symbols.ids.len() { assert symbols.ids[i] == declaration_key(file.path, facts, duplicate, symbols.facts.declarations[i]) }
             for site in facts.sites { kinds.insert("${site.role}:${site.gap}:${site.callback}:${site.type_only}:${site.owner.is_empty()}") }
             for decl in facts.declarations { kinds.insert("${decl.visibility}:${decl.exposure}") }
         }
@@ -89,4 +93,20 @@ test "graph rows refuse any altered fact" {
         }
         assert std.text.join(accepted, "; ") == ""
     }
+}
+
+test "graph rows find the path inside a public ID" {
+    for (path, pkg) in [("a.ts", ""), ("dir/ż.go", "p")] {
+        let facts = FileFacts { pkg: pkg.clone() }
+        let id = symbol_key(path, facts, "f")
+        assert key_path(id) == .Some(path.clone()) && key_path("$id@9") == .Some(path.clone())
+        assert key_path(symbol_key(path, facts, "")) == .Some(path.clone())
+        // Cut inside the path, inside a length and inside a byte.
+        assert key_path(id[0..id.len() - 64]) is .None
+        assert key_path("0000") is .None && key_path(id[0..7]) is .None && key_path("") is .None && key_path("zz") is .None
+    }
+    // A length past the end and a path that is not text.
+    assert key_path("ffffffff") is .None
+    assert key_path("0000000000000000000000000000000000000001ff") is .None
+    assert key_path("000000000000000000000000000000000000000161") == .Some("a")
 }

@@ -107,6 +107,7 @@ priv fn write_extension(mut db: bsqlite.Database, mut batch: Batch, mut ext: Ext
     // Counters over a limit must not stand next to rows. No index exists yet.
     if ext.full || !within_limits(ext.p) {
         let _ = db.exec("DELETE FROM graph_streams")?
+        let _ = db.exec("UPDATE graph_file_prep SET entries = 0")?
         ext.p.entries = 0
     }
     let encoded = std.json.encode(ext.p)

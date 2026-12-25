@@ -265,7 +265,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         let unchanged = if old_file is .Some(f) { f.digest == digest } else { false }
         if !full && reusable && unchanged {
             if !root.is_empty() {
-                let facts = stored_facts(mut db, state.stored.get_view(display) ?? fail .Corrupt)?
+                let facts = stored_facts(mut db, state.stored.remove(display) ?? fail .Corrupt)?
                 if !valid_facts(src, facts) { fail .Corrupt }
                 state.files.insert(display.clone(), move facts)
             }
