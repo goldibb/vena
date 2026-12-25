@@ -160,9 +160,9 @@ D1-a).
   above 1 GiB are refused by size before they are read.
 - **Target.** A search under 100 ms with 5,000 files applies to
   `--snapshot-only`. On one Apple Silicon machine and 5,000 synthetic files
-  with 100,000 declarations, 15 runs of each kind (3 in strict mode) took a median of 30 to 42 ms
-  and at most 50 ms. The last page of all 100,000 matches took 74 ms. In strict
-  mode the medians were 286 to 301 ms. Peak RSS was 16 MB, and 37 MB in strict
+  with 100,000 declarations, 15 runs of each kind (3 in strict mode) took a
+  median of 21 to 32 ms. The last page of all 100,000 matches took 71 ms. In
+  strict mode the medians were 285 to 374 ms. Peak RSS was 16 MB, and 37 MB in strict
   mode. The last page took 30 MB more.
 
 ## Output contract
