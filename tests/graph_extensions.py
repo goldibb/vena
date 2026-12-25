@@ -141,23 +141,23 @@ class RebuildTest(GraphCase):
                 self.damage(*statements)
                 self.assertEqual(self.check(3), self.result)
 
-    def test_older_graph_answers_callers_until_a_refresh(self):
+    def test_older_graph_is_refused_until_a_refresh(self):
         before = self.run_vena("callers", "f", "--cache", self.cache)
         self.assertIn("web.ts:3", before)
         search = ("search", "f", "--cache", self.cache, "--json")
         found = json.loads(self.run_vena(*search))["results"]
         self.assertEqual([(hit["path"], hit["bodySpan"]) for hit in found], [("web.ts", [17, 37])])
-        # The tables of the callers are current and those of the graph are not.
         self.damage("UPDATE graph_meta SET format='vena-graph-v2'",
                     "UPDATE graph_files SET extractor=replace(extractor, 'extractor12', 'extractor11')",
                     *("DROP TABLE graph_" + t for t in ("streams", "preparation", "coverage", "file_prep")))
-        self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache), before)
-        # Search needs the facts of its own format and never repairs a cache.
+        # Readers never repair a cache.
+        self.run_vena("callers", "f", "--cache", self.cache, status=1)
         for mode in ("--strict", "--snapshot-only"):
             answer = json.loads(self.run_vena(*search, mode, status=4))
             self.assertEqual((answer["error"], answer["results"]), ({"code": "INDEX_UNAVAILABLE"}, []))
         self.assertEqual(self.check(3), self.result)
         self.assertEqual(json.loads(self.run_vena(*search))["results"], found)
+        self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache), before)
 
     def test_changed_facts_stop_the_refresh(self):
         # Still well formed, so only the seal can reject it: "f" is no longer exported.

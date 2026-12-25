@@ -70,6 +70,7 @@ priv fn search_text(page: Page, offset: u64) -> str {
     if page.code == "STALE_CONTEXT" { out.push("currentSnapshot=${page.token} ") }
     else if !page.token.is_empty() { out.push("snapshot=${page.token} ") }
     out.push("freshness=${page.freshness} coverage=partial omitted=${page.remaining} nextOffset=${next_offset(page, offset)}\n")
+    if !page.hint.is_empty() { out.push("${page.hint}\n") }
     for hit in page.hits {
         out.push("${safe_text(hit.path)}:${hit.line} ${safe_text(hit.name)} function ${hit.id} ${std.json.encode(hit.name_span)} ${std.json.encode(hit.declaration_span)} ${std.json.encode(hit.body_span)}\n")
     }

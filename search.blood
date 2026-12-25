@@ -88,6 +88,8 @@ priv fn prefix_end(prefix: str) -> str {
 
 priv struct Page {
     hits: Vec<SearchHit> = [], remaining: u64 = 0, token: str = "", code: str = "", freshness: str = "unchecked",
+    // For text output only.
+    hint: str = "",
 }
 
 @derive(std.Json)
@@ -239,7 +241,7 @@ priv fn query_publication(mut db: bsqlite.Database, opts: SearchOptions, info: P
 priv fn read_failure(e: bsqlite.Error) -> Page {
     if e is .ResourceLimit { return Page { code: "RESULT_TOO_LARGE" } }
     if e is .Full || e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
-    Page { code: "INDEX_UNAVAILABLE" }
+    Page { code: "INDEX_UNAVAILABLE", hint: refresh_hint(e) }
 }
 
 // Repeat the whole read on a fresh handle, never a partial result.

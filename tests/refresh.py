@@ -5,6 +5,7 @@ exit status, and whether the published database file was replaced. "Untouched"
 means equal inode, st_mtime_ns and bytes, and no .next file left behind.
 """
 import errno
+import json
 import os
 import resource
 import sqlite3
@@ -488,6 +489,12 @@ class ObsoleteTest(RefreshCase):
         target = db_file(self.cache)
         target.unlink()
         build_v3(target, str(self.root), str(self.root / "a.ts"))
+        # Search explains the refusal in its text output and keeps the JSON answer.
+        for verb in ("search", "symbol"):
+            proc = self.run_vena(verb, "f", "--cache", self.cache, status=4)
+            self.assertEqual((proc.stdout, proc.stderr), ("", "INDEX_UNAVAILABLE\nfreshness=unchecked coverage=partial omitted=0 nextOffset=null\n" + HINT + "\n"))
+            proc = self.run_vena(verb, "f", "--cache", self.cache, "--json", status=4)
+            self.assertEqual((json.loads(proc.stdout)["error"], proc.stderr), ({"code": "INDEX_UNAVAILABLE"}, ""))
         # A normal refresh replaces the v3 tables inside its transaction.
         proc = self.discover()
         self.assertEqual(proc.stdout, "parsed=1 reused=0 removed=0\n")
@@ -514,6 +521,13 @@ class ObsoleteTest(RefreshCase):
         damage_sql("update vena_defs set visibility=9")(self.base / "test.db")
         proc = self.run_vena("callers", "f", "--db", self.base / "test.db", status=1)
         self.assertEqual(proc.stderr, "cannot read index: Error.Corrupt\n")
+
+    def test_other_graph_format_hint(self):
+        self.write("a.ts", "export function f() {}\n")
+        self.discover()
+        damage_sql("update graph_meta set format='vena-graph-v99'")(db_file(self.cache))
+        proc = self.run_vena("callers", "f", "--cache", self.cache, status=1)
+        self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + HINT + "\n")
 
     def test_obsolete_hint(self):
         self.write("a.ts", "export function f() {}\n")
