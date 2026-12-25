@@ -135,19 +135,17 @@ removal of many files.
   `graph_files.uncertain` and the next free numbers. No reader uses these yet. A
   refresh after any edit and `index --full` write all of them again. A refresh
   without changes refuses edges that refer to a missing row.
-- **Internal numbers.** A refresh without changes can keep an altered `sym_id`
-  or `site_id` if no edge refers to it, owners still resolve and the order of
-  symbols across the graph or of uses within the file stays the same. For
-  example, the first module can keep a negative number while its coverage row
-  keeps the original number. Moving a later module ahead of the first changes
-  the sort digest and forces a rebuild. The lookup check starts strictly above
-  the smallest signed 64-bit value, so it can also miss a lost index entry at
-  that value. Vena itself assigns numbers from 1.
+- **Internal numbers.** A full graph assigns consecutive `sym_id` and `site_id`
+  values from 1. Before reusing a graph, refresh compares the lowest and
+  highest values with the expected range for each nonempty table. A value
+  outside that range triggers a rebuild, even if the order of the rows and
+  their seals are unchanged. This check alone cannot detect an exchange of
+  two numbers in the range.
 - **Coverage and streams.** A refresh without changes counts these rows but
   can keep altered values, including a bad `row_hash`. The internal readers
   check hashes when they read a row, with the missing-row limitation above.
   No current command reads these results. Use `index --full` to rebuild them
-  and reset the internal numbers before relying on them.
+  and reset the internal numbers.
 
 The checks protect against accidental damage, not against somebody who edits
 the database and recomputes them.

@@ -181,24 +181,16 @@ priv fn ordered_answer(move hits: Vec<Location>) -> Answer {
     Answer { count: 1, hits: move lines }
 }
 
-/// Keep each candidate on one terminal line, including unusual filenames.
-priv fn terminal_line(hit: str) -> str {
-    for c in hit.chars() {
-        if c < 32 || c == 127 { return std.json.encode(hit) }
-    }
-    hit.clone()
-}
-
 priv fn report(answer: Answer, target: str, mut data: Metrics) -> u8 needs { std.sys.Stdio } {
     let n = answer.count
     if n != 1 {
         data.outcome = if n == 0 { "TARGET_NOT_FOUND" } else { "AMBIGUOUS_TARGET" }
-        std.sys.Stdio.eprintln("expected one definition of $target, found $n")
+        std.sys.Stdio.eprintln("expected one definition of ${safe_text(target)}, found $n")
         return 3
     }
     std.sys.Stdio.eprintln("syntax candidates only: local bindings and types are not fully resolved")
     for hit in answer.hits {
-        let line = terminal_line(hit)
+        let line = safe_text(hit)
         std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) ?? return 1
         data.result_count += 1
         data.response_bytes += line.len() + 1
@@ -272,11 +264,11 @@ priv fn run_callers(args: Vec<str>, mut diag: Diagnostic) -> u8 needs { Checkout
         let path = inputs[i].display.clone()
         let key = inputs[i].key.clone()
         let src = std.sys.Fs.read_text(key) ?? {
-            std.sys.Stdio.eprintln("cannot read $path")
+            std.sys.Stdio.eprintln("cannot read ${safe_text(path)}")
             return 1
         }
         if !collect(mut graph, inputs[i], src) {
-            std.sys.Stdio.eprintln("parse failure, mixed packages or node limit exceeded: $path")
+            std.sys.Stdio.eprintln("parse failure, mixed packages or node limit exceeded: ${safe_text(path)}")
             return 1
         }
     }

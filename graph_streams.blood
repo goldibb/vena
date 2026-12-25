@@ -125,6 +125,13 @@ priv fn row_count(mut db: bsqlite.Database, table: str) -> u64 needs { std.sys.F
     number(mut db, "SELECT count(*) FROM graph_$table")?
 }
 
+/// A full graph numbers unique rows from 1 without gaps. Count and both
+/// endpoints suffice because the number is the integer primary key.
+priv fn dense_ids(mut db: bsqlite.Database, table: str, key: str, count: u64) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    count == 0 || (number(mut db, "SELECT min($key) FROM graph_$table")? == 1 &&
+        number(mut db, "SELECT max($key) FROM graph_$table")? == count)
+}
+
 /// Detect lost tables, indexes and rows before a refresh reuses the graph. It
 /// reads the facts of every file later. Readers check the other rows.
 priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -132,9 +139,11 @@ priv fn complete_graph(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fa
         let p = stored_preparation(mut db)?
         let files = row_count(mut db, "files")?
         let symbols = row_count(mut db, "symbols")?
+        let sites = row_count(mut db, "sites")?
         row_count(mut db, "streams")? == p.entries && row_count(mut db, "coverage")? == symbols && row_count(mut db, "file_prep")? == files &&
             number(mut db, "SELECT coalesce(sum(decl_count), 0) + count(*) FROM graph_files")? == symbols &&
-            number(mut db, "SELECT coalesce(sum(site_count), 0) FROM graph_files")? == row_count(mut db, "sites")?
+            number(mut db, "SELECT coalesce(sum(site_count), 0) FROM graph_files")? == sites &&
+            dense_ids(mut db, "symbols", "sym_id", symbols)? && dense_ids(mut db, "sites", "site_id", sites)?
     } catch { e => {
         // A damaged count can be too large to add.
         if e is .Corrupt || e is .IntegerOverflow { false } else { fail e }

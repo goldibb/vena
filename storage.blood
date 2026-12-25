@@ -261,7 +261,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
             sources.lookup(file.display) ?? fail .Corrupt
         } else {
             std.sys.Fs.read_text(path) ?? {
-                std.sys.Stdio.eprintln("cannot read $path")
+                std.sys.Stdio.eprintln("cannot read ${safe_text(path)}")
                 return 1
             }
         }
@@ -290,7 +290,7 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         let input = PathInput { key: path.clone(), display: move display }
         if !collect(mut graph, input, src) {
             data.outcome = "EXTRACTION_FAILED"
-            std.sys.Stdio.eprintln("parse failure or node limit exceeded: ${terminal_line(path)}")
+            std.sys.Stdio.eprintln("parse failure or node limit exceeded: ${safe_text(path)}")
             return 1
         }
         if old_file is .Some(f) { forget(mut db, f.file_id)? }
@@ -387,7 +387,8 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     let _ = db.exec("BEGIN")?
     let format = check_format(mut db)?
     let automatic = format == FORMAT_DISCOVERY
-    if format.starts_with("vena-graph-") {
+    if !scope.root.is_empty() && format == FORMAT_CALLERS { fail .Unsupported }
+    if is_scoped_format(format) {
         if scope.root.is_empty() { return .None }
         let graph_meta = db.query("SELECT root, format FROM graph_meta")?
         if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != scope.root { return .None }
@@ -534,7 +535,7 @@ priv fn remedy(scope: IndexScope, e: bsqlite.Error) -> str needs { std.sys.Fs } 
 /// cache belongs to Vena, but FILE can be any file of the user.
 priv fn replacement(scope: IndexScope) -> str {
     if scope.root.is_empty() { return "This file is damaged or is not an index. Name another FILE for --db." }
-    "This index cannot be repaired. Delete ${terminal_line(scope.path)} and run vena index again."
+    "This index cannot be repaired. Delete ${safe_text(scope.path)} and run vena index again."
 }
 
 // The format of the callers tables, and format and resolver of the graph. A
