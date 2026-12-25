@@ -337,6 +337,7 @@ def corrupt_name_index():
     # each key and builds the graph again.
     for new_a, new_b, found in (
             (a, entry("f", "b.ts", first), None),                               # b.ts leads to the row of a.ts
+            (entry("f", "a.ts", 99), b, None),                                  # a.ts leads to no row
             (entry("f", "a.ts", second), entry("f", "b.ts", first), healthy),   # exchanged rows
             (entry("e", "a.ts", first), b, healthy[1:])):                       # D1-a: a search misses a.ts and cannot know
         db.write_bytes(image.replace(a, b"?"*len(a)).replace(b, new_b).replace(b"?"*len(a), new_a))
