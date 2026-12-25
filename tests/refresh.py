@@ -253,6 +253,26 @@ class PublishTest(RefreshCase):
             lambda: self.write("c.ts", "export function c() {}\n"),
             "parsed=1 reused=2 removed=0\n", 3)
 
+    def test_control_characters_in_caller_text(self):
+        name = "a\u009b\u202e.ts"
+        path = self.write(name, "export function f() {}\nfunction g() { f() }\n")
+        expected = json.dumps(name + ":2 g") + "\n"
+        self.assertEqual(self.run_vena("callers", "f", name).stdout, expected)
+        self.cache_list(name)
+        self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache).stdout, expected)
+        target = "missing\u2028name"
+        self.assertIn(json.dumps(target), self.run_vena("callers", target, name, status=3).stderr)
+        for text, reason in (("function broken(", "parse failure"), (None, "cannot read")):
+            if text is None:
+                path.unlink()
+            else:
+                self.write(name, text)
+            for args in (("callers", "f", name), ("index", "--cache", self.cache, name)):
+                with self.subTest(args=args, reason=reason):
+                    error = self.run_vena(*args, status=1).stderr
+                    self.assertIn(reason, error)
+                    self.assertIn(r"a\u009b\u202e.ts", error)
+
     def test_removed_file_publishes(self):
         self.check_publish_then_noop(
             lambda: (self.root / "b.ts").unlink(),
@@ -374,6 +394,23 @@ class RepairTest(RefreshCase):
         self.assertEqual(proc.stdout, "parsed=0 reused=2 removed=0\n")
         self.assert_published(self.cache, before)
         self.assertEqual(image(self.cache), original)
+
+    def test_repair_out_of_range_ids(self):
+        # The first module, last function and unresolved sites have no edges.
+        # Moving them outwards leaves the order and seals intact.
+        self.write("a.ts", "function a() { missing(); other() }\nfunction idle() {}\n")
+        self.discover()
+        original = image(self.cache)
+        clean = db_file(self.cache).read_bytes()
+        for table, key in (("graph_symbols", "sym_id"), ("graph_sites", "site_id")):
+            for end, value in (("min", 0), ("min", -(2**63)), ("max", 2**63 - 1)):
+                with self.subTest(table=table, value=value):
+                    db_file(self.cache).write_bytes(clean)
+                    damage_sql(f"update {table} set {key}={value} where {key}=(select {end}({key}) from {table})")(db_file(self.cache))
+                    self.assertEqual(self.discover().stdout, "parsed=1 reused=0 removed=0\n")
+                    self.assertEqual(image(self.cache), original)
+                    with connect(self.cache) as db:
+                        self.assertEqual(db.execute("pragma foreign_key_check").fetchall(), [])
 
     def test_repair_snapshot_token(self):
         self.check_repair(damage_sql("update vena_snapshot set token='x'"))
@@ -678,6 +715,7 @@ class ObsoleteTest(RefreshCase):
                 refresh()
                 self.assertLess(db_file(folder).stat().st_size, 1.5*size)
                 with connect(folder) as db:
+                    self.assertEqual(db.execute("pragma freelist_count").fetchone(), (0,))
                     self.assertEqual(db.execute("pragma integrity_check").fetchall(), [("ok",)])
 
     def test_unknown_format_is_kept(self):
@@ -720,6 +758,23 @@ class ObsoleteTest(RefreshCase):
                 for args, status in ((("search", "f"), 4), (("callers", "f"), 1)):
                     self.assertTrue(self.run_vena(*args, "--cache", self.cache, status=status).stderr.endswith("\n" + advice))
                 db_file(self.cache).write_bytes(original)
+
+    def test_repair_advice_escapes_the_cache_path(self):
+        self.cache = self.base / "cache\u009b\u202e\u2028"
+        self.cache.mkdir()
+        self.seed()
+        path = db_file(self.cache)
+        path.write_bytes(path.read_bytes()[:500])
+        quoted = json.dumps(str(path), ensure_ascii=False).replace(self.cache.name, r"cache\u009b\u202e\u2028")
+        advice = f"This index cannot be repaired. Delete {quoted} and run vena index again.\n"
+        for verb, arg, status in (("search", "f", 4), ("symbol", "f", 4), ("callers", "f", 1), ("index", "--discover", 1)):
+            with self.subTest(verb=verb):
+                args = (verb, "--cache", self.cache, arg) if verb == "index" else (verb, arg, "--cache", self.cache)
+                error = self.run_vena(*args, status=status).stderr
+                self.assertTrue(error.endswith(advice), repr(error))
+                if verb in ("search", "symbol"):
+                    proc = self.run_vena(*args, "--json", status=status)
+                    self.assertEqual((proc.stderr, json.loads(proc.stdout)["error"]), ("", {"code": "INDEX_UNAVAILABLE"}))
 
     def test_file_that_is_no_database(self):
         """Not even --full can build it again, so the advice is another one."""
@@ -996,6 +1051,20 @@ class UnreadableTest(RefreshCase):
             return call(name)
         finally:
             close_client(proc, timer)
+
+    def test_explicit_cache_requires_graph_format(self):
+        self.seed("explicit")
+        damage_sql("update vena_meta set format='vena-callers-v4'")(db_file(self.cache))
+        where = ("--cache", self.cache)
+        before = state(self.cache)
+        with self.subTest(reader="CLI"):
+            self.assertEqual(self.callers("f", *where, status=1),
+                             "cannot read index: Error.Unsupported\nThis index is damaged. " + CACHE_REBUILD)
+        with self.subTest(reader="MCP"):
+            self.assertEqual(self.mcp_callers("f", *where).get("error"), "INDEX_UNAVAILABLE")
+        self.assert_untouched(self.cache, before)
+        self.cache_list("--full", "a.ts", "b.ts")
+        self.assertEqual(self.callers("f", *where), "a.ts:2 g\na.ts:2 g\nb.ts:2 h\n")
 
     def test_lost_file_row(self):
         """Callers refuse the index. A refresh must not store the uses of the file twice."""
