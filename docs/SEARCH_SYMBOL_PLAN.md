@@ -142,8 +142,8 @@ D1-a).
   miss both read at most one file. No lookup reads uses.
 - **What stops a lookup.** A lost or added declaration of any file and an altered
   sort key, by a digest of all keys. A name lookup also counts the keys that
-  match and those before its first and last hit. An index entry that is missing or leads
-  elsewhere therefore gives `INDEX_UNAVAILABLE`, never a shorter answer.
+  match and those before its first and last hit. An index entry that is missing
+  or leads elsewhere therefore gives `INDEX_UNAVAILABLE`, never a shorter answer.
 - **What is not noticed.** Other damage in a file that is not on the page. It does
   not change the answer. The next refresh reads the facts of every file.
 - **Freshness cost.** Default strict mode also reads and hashes every indexed
