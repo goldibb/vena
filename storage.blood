@@ -1,8 +1,13 @@
 namespace vena
 
-priv fn text_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str fails { bsqlite.Error } {
+/// The text of a cell, or none if the value is not valid text. A missing cell fails.
+priv fn readable(rows: bsqlite.RowSet, i: u64, col: u64) -> Option<str> fails { bsqlite.Error } {
     let value = rows.cell(i, col) ?? fail .Corrupt
-    value.as_str() ?? fail .Corrupt
+    value.as_str()
+}
+
+priv fn text_cell(rows: bsqlite.RowSet, i: u64, col: u64) -> str fails { bsqlite.Error } {
+    readable(rows, i, col)? ?? fail .Corrupt
 }
 
 priv fn sql_text(s: str) -> bsqlite.OwnedVal {
@@ -57,7 +62,8 @@ priv fn extent(mut db: bsqlite.Database, mut extents: Extents, table: str, path:
         for name in ["calls", "defs", "files"] {
             let found = db.query("SELECT path, min(rowid), max(rowid) FROM vena_$name NOT INDEXED GROUP BY path")?
             for i in 0..found.len() {
-                let key = text_cell(found, i, 0)?
+                // A damaged path belongs to no input, so nothing asks for it.
+                let key = readable(found, i, 0)? ?? continue
                 let lo = (found.cell(i, 1) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
                 let hi = (found.cell(i, 2) ?? fail .Corrupt).as_i64() ?? fail .Corrupt
                 extents.rows.insert("$name:$key", (lo, hi))
@@ -84,9 +90,10 @@ priv fn refresh_displays(mut db: bsqlite.Database, mut extents: Extents, display
     let stored = db.query("SELECT DISTINCT path, display FROM vena_calls")?
     let changed = false
     for i in 0..stored.len() {
-        let path = text_cell(stored, i, 0)?
+        let path = readable(stored, i, 0)? ?? continue
         let display = displays.lookup(path) ?? continue
-        if text_cell(stored, i, 1)? == display { continue }
+        // A damaged display differs from every spelling and is replaced.
+        if readable(stored, i, 1)? == .Some(display.clone()) { continue }
         let range = extent(mut db, mut extents, "calls", path)? ?? continue
         let _ = db.exec_params("UPDATE vena_calls SET display = ? WHERE rowid BETWEEN ? AND ? AND path = ?", [sql_text(display), .Int(range.0), .Int(range.1), sql_text(path)])?
         changed = true
@@ -275,14 +282,14 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     let manifest = if root.is_empty() { "" } else { graph_manifest(mut graph_entries, format) }
     // Closing the copy unpublished then leaves the index as it is.
     changed = parsed + removed > 0 || respelled || prior != format || snapshot.len() != 1 ||
-        text_cell(snapshot, 0, 0)? != token || text_cell(snapshot, 0, 1)? != root || state.rebuild || state.previous != manifest
+        readable(snapshot, 0, 0)? != .Some(token.clone()) || readable(snapshot, 0, 1)? != .Some(root.clone()) || state.rebuild || state.previous != manifest
     if changed {
         let _ = db.exec_params("UPDATE vena_meta SET format = ?", [sql_text(format)])?
         let _ = db.exec("DELETE FROM vena_snapshot")?
         let _ = db.exec_params("INSERT INTO vena_snapshot VALUES (?, ?)", [sql_text(token), sql_text(root)])?
     }
     if !root.is_empty() {
-        publish_graph(mut db, mut batch, root, state, manifest)?
+        publish_graph(mut db, root, state, manifest)?
         let dangling = db.query("SELECT e.site FROM graph_edges e LEFT JOIN graph_symbols s ON s.id = e.source LEFT JOIN graph_symbols t ON t.id = e.target LEFT JOIN graph_sites u ON u.id = e.site WHERE s.id IS NULL OR t.id IS NULL OR u.id IS NULL LIMIT 1")?
         if !dangling.is_empty() { fail .Corrupt }
         if !unchanged_inputs(root, automatic, inputs, state) { fail .Busy }

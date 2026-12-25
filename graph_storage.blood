@@ -212,12 +212,13 @@ priv fn add_sites(mut db: bsqlite.Database, mut batch: Batch, mut ext: Extension
     }
 }
 
-priv fn publish_graph(mut db: bsqlite.Database, mut batch: Batch, root: str, state: GraphState, manifest: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn publish_graph(mut db: bsqlite.Database, root: str, state: GraphState, manifest: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let changed = state.previous != manifest
     if !changed && !state.rebuild { return }
     for table in ["streams", "preparation", "coverage", "seals", "edges", "lookups", "decisions", "sites", "symbols", "files", "meta"] {
         let _ = db.exec("DELETE FROM graph_$table")?
     }
+    let batch = Batch {}
     let symbols = Symbols {}
     let p = Preparation {}
     let paths: Vec<str> = []
