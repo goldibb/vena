@@ -110,9 +110,10 @@ of every table that refer to a missing one. The tests also run
   that lost or changed a file. A refresh looks for uses and definitions of a
   file that is not in the list, and then reads all files again. Otherwise their
   uses would appear twice, or in a new file that got the free number.
-- **Not noticed.** `vena_calls` and `vena_defs` have no seals, so a lost or altered
-  row changes the answer of `callers`, as it did before this format. A
-  lost or altered row of `graph_decisions`, `graph_edges` or `graph_deps` and an
+- **Not noticed.** `vena_calls` and `vena_defs` have no seals. A lost or altered
+  row makes the answer of `callers` and MCP wrong or shorter without an error, as
+  it did before this format. It stays until its file changes or `index --full`
+  runs. A lost or altered row of `graph_decisions`, `graph_edges` or `graph_deps` and an
   altered one of `graph_file_prep` or `graph_files.uncertain` stay as well. No
   reader uses these yet. `index --full` writes all of them again.
 

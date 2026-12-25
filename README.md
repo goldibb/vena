@@ -111,7 +111,7 @@ An MCP client can now call the read-only tool **`vena_callers`** with `{"target"
 | `STALE_CONTEXT` | The index changed. Query again without the old token and review the new results. |
 | `INDEX_BUSY` | Retry after the competing operation finishes. |
 
-MCP checks the contents of indexed files on every call. Cached CLI `callers` queries skip that check. For a discovery snapshot, MCP also checks for new eligible files. See the [MCP protocol and limits](docs/MCP.md).
+MCP checks the contents of indexed files on every call. Cached CLI `callers` queries skip that check. For a discovery snapshot, MCP also checks for new eligible files. Both refuse an index whose list of files is damaged. Neither notices a damaged index row of a single call or definition, which can make the answer wrong or shorter without an error. `index --full` writes all rows again. See the [MCP protocol and limits](docs/MCP.md).
 
 ## Development
 
