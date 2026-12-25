@@ -1,6 +1,6 @@
 Package {
     name: "vena"
-    toolchain: "0.0.19"
+    toolchain: "0.0.23"
     entry: "vena.main"
     caps: [.Env, .Fs, .Stdio, .Clock, .Random]
     deps: [Dep { name: "jsonrpc", source: .Blood }, Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }]

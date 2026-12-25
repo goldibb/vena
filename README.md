@@ -17,14 +17,16 @@ Scoped indexes support [function search and symbol lookup](#find-a-function). Th
 
 ## Quick start
 
-From the checkout root, with [Blood 0.0.19](https://github.com/anomalyco/blood/releases/tag/v0.0.19), Git and Clang installed, fetch the [pinned dependencies](native/README.md) and build the CLI.
+From the checkout root, with [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), Git and Clang installed, fetch the [pinned dependencies](native/README.md) and build the CLI.
 
 ```sh
-export BLOOD_DB="$PWD/.blood/store"
+export BLOOD_DB="$HOME/.cache/vena-store/$(pwd -P | shasum | cut -c1-12)"
 sh native/prepare.sh
 blood pkg fetch
 blood build -o vena
 ```
+
+`BLOOD_DB` gives each checkout a build store of its own. Blood 0.0.23 refuses one inside the checkout. Set it from the checkout root in every shell that runs `blood`.
 
 Try the included React example. Where is `createProject` called?
 
@@ -121,6 +123,7 @@ Use [local diagnostics](docs/DIAGNOSTICS.md) to investigate results with a trail
 The integration tests also require Python 3 and the SQLite CLI. Run them after building Vena.
 
 ```sh
+export BLOOD_DB="$HOME/.cache/vena-store/$(pwd -P | shasum | cut -c1-12)"
 blood test
 blood test --engine native
 blood check
