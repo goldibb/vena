@@ -1,6 +1,6 @@
 # Third probe · durable callers snapshot
 
-The [Blood storage adapter](../storage.blood) uses [bsqlite](../package.lock) directly. No native SQLite library is linked. The system sqlite3 CLI is an independent test reader. The compiler and database dependency both use the Blood v0.0.19 release.
+The [Blood storage adapter](../storage.blood) uses [bsqlite](../package.lock) directly. No native SQLite library is linked. The system sqlite3 CLI is an independent test reader. The dependency comes from the same Blood release as the compiler.
 
 ## Contract
 

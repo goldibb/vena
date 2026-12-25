@@ -1,7 +1,7 @@
 namespace vena
 
-// The engine checks the names of its files before every statement, which
-// costs more than storing a small row. Insert many rows with each one.
+// Running a statement costs more than storing a small row. Insert many rows
+// with each one.
 priv const BATCH_ROWS: u64 = 100
 priv const BATCH_BYTES: u64 = 262144
 

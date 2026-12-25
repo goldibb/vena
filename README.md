@@ -26,7 +26,7 @@ blood pkg fetch
 blood build -o vena
 ```
 
-`BLOOD_DB` gives each checkout a build store of its own. Blood 0.0.23 refuses one inside the checkout. Set it from the checkout root in every shell that runs `blood`.
+`BLOOD_DB` gives each checkout a build store of its own. Blood 0.0.23 refuses one inside the checkout. Set it from the checkout root in every shell that runs `blood`. Delete the store when you delete the checkout.
 
 Try the included React example. Where is `createProject` called?
 
