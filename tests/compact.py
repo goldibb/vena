@@ -24,6 +24,31 @@ FUNCTION, DUPLICATE = 1, 64  # Flags of graph_symbols.
 COPIES = 256
 
 
+def check_caller_proofs(db):
+    """Check all filter bits and both digests independently, before normalizing file numbers."""
+    def field(text):
+        data = text.encode("utf-8")
+        return struct.pack(">Q", len(data)) + data
+
+    files = db.execute("SELECT file_id, path, digest, pkg, proof FROM vena_files").fetchall()
+    facts = {row[0]: (bytearray(32), hashlib.sha256()) for row in files}
+    for tag, table in enumerate(("vena_defs", "vena_calls")):
+        for file_id, number, name, *other in db.execute(f"SELECT * FROM {table} NOT INDEXED ORDER BY rowid"):
+            names, rows = facts[file_id]
+            for bit in hashlib.sha256(name.encode("utf-8")).digest()[:3]:
+                names[bit // 8] |= 1 << (bit % 8)
+            rows.update(struct.pack(">BQ", tag, number))
+            rows.update(field(name))
+            for text in other:
+                rows.update(field(text))
+    for file_id, path, digest, pkg, proof in files:
+        names, rows = facts[file_id]
+        prefix = names + rows.digest()
+        header = struct.pack(">Q", file_id) + field(path) + field(digest) + field(pkg)
+        if proof != prefix + hashlib.sha256(header + prefix).digest():
+            raise AssertionError(f"wrong callers proof for {path}")
+
+
 def caller_rows(db):
     """Sorted rows per table. A number without a file becomes a path of its own, so that damage stays visible."""
     files = db.execute("SELECT file_id, path, display, digest, pkg FROM vena_files").fetchall()

@@ -112,8 +112,11 @@ An MCP client can now call the read-only tool **`vena_callers`** with `{"target"
 | `STALE_INDEX` | Check the worktree and repeat the indexing command. |
 | `STALE_CONTEXT` | The index changed. Query again without the old token and review the new results. |
 | `INDEX_BUSY` | Retry after the competing operation finishes. |
+| `INDEX_UNAVAILABLE` | Check the cache and format. Run the CLI for recovery advice. |
 
-MCP checks the contents of indexed files on every call. Cached CLI `callers` queries skip that check. For a discovery snapshot, MCP also checks for new eligible files. Both refuse an index that lost a file or has another path, content hash or shown name for it. Neither notices a damaged row or index entry of a single call or definition, or a damaged package name or number of a file, which can make the answer wrong or shorter without an error. `index --full` writes all rows again. See the [MCP protocol and limits](docs/MCP.md).
+MCP checks the contents of indexed files on every call. For a discovery snapshot it also checks for new eligible files. Cached CLI `callers` queries skip disk checks. Both verify the file list and each file's name filter. They verify all definitions and calls of every file that may mention the target before returning an answer. Damage in other files can go unnoticed until refresh. See [index checks](docs/INDEX_FORMAT.md#checks) and the [MCP protocol and limits](docs/MCP.md).
+
+After upgrading from the previous format, repeat `vena index --cache DIR` with the original input list or `--discover`. For a manual database, run `vena index --db FILE --full` with the original file list. If the index is damaged, use `--full` in either mode and follow the [recovery advice](docs/INDEX_FORMAT.md#checks) if the rebuild fails.
 
 ## Development
 
@@ -136,6 +139,7 @@ sh tests/paths.sh
 sh tests/prepare.sh
 sh tests/index.sh
 python3 tests/mcp.py ./vena
+python3 tests/callers_integrity.py ./vena
 python3 tests/trace.py
 python3 tests/reasons.py ./vena
 python3 tests/diagnostics.py ./vena

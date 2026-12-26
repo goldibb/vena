@@ -125,11 +125,17 @@ def damage_freelist(path):
 
 
 def scatter(path):
-    """Repeat a call and a declaration of a.ts after the rows of b.ts."""
-    damage_sql("insert into vena_calls select * from vena_calls where file_id ="
-               " (select file_id from vena_files where path like '%a.ts') limit 1",
-               "insert into vena_defs select * from vena_defs where file_id ="
-               " (select file_id from vena_files where path like '%a.ts') limit 1")(path)
+    """Move the last row of a.ts past b.ts, preserving the facts and their order within each file."""
+    with sqlite3.connect(path) as db:
+        for table in ("vena_calls", "vena_defs"):
+            file, = db.execute("SELECT file_id FROM vena_files WHERE path LIKE '%/a.ts'").fetchone()
+            rows = db.execute(f"SELECT rowid, file_id FROM {table} ORDER BY rowid").fetchall()
+            last = max(row for row, key in rows if key == file)
+            assert last < rows[-1][0] and rows[0][1] == file
+            db.execute(f"UPDATE {table} SET rowid=? WHERE rowid=?", (rows[-1][0] + 1, last))
+            actual = db.execute(f"SELECT file_id FROM {table} ORDER BY rowid").fetchall()
+            assert actual[0] == actual[-1] == (file,) and actual[-2] != (file,)
+    db.close()
 
 
 class RefreshCase(unittest.TestCase):
@@ -310,13 +316,13 @@ class PublishTest(RefreshCase):
         return before, free, pages
 
     def test_keep_one_quarter_free(self):
-        # With this split of the call and name indexes, removal frees 6 of 24 pages.
-        before, free, pages = self.remove_call_file(760)
+        # Removing b.ts leaves exactly 4 of the 16 pages free.
+        before, free, pages = self.remove_call_file(400)
         self.assertEqual(4 * free, pages)
         self.assertEqual(db_file(self.base).stat().st_size, before)
 
     def test_pack_above_one_quarter_free(self):
-        # This split frees 7 of 23 pages before packing.
+        # This split puts more than a quarter of the pages on the freelist.
         before, free, _ = self.remove_call_file(600)
         self.assertEqual(free, 0)
         self.assertLess(db_file(self.base).stat().st_size, before)
@@ -399,7 +405,7 @@ class RespellTest(RefreshCase):
             shown = db.execute("SELECT f.path, f.display FROM vena_calls c"
                                " JOIN vena_files f ON f.file_id = c.file_id ORDER BY f.path").fetchall()
         absolute_b = str(self.root / "b.ts")
-        self.assertEqual(shown, [(absolute_a, absolute_a)] * 3 + [(absolute_b, "b.ts")] * 2)
+        self.assertEqual(shown, [(absolute_a, absolute_a)] * 2 + [(absolute_b, "b.ts")] * 2)
 
 
 class RepairTest(RefreshCase):
@@ -470,7 +476,7 @@ class RepairTest(RefreshCase):
 
     def test_repair_format(self):
         # A current format name that this refresh did not compute is rewritten.
-        self.check_repair(damage_sql("update vena_meta set format='vena-graph-explicit-v2'"))
+        self.check_repair(damage_sql("update vena_meta set format='vena-graph-explicit-v3'"))
 
     def test_repair_call_display(self):
         # The stored display of the file differs from every input spelling.
@@ -480,7 +486,7 @@ class RepairTest(RefreshCase):
         self.seed("discover")
         original = image(self.cache)
         scatter(db_file(self.cache))
-        self.assertNotEqual(image(self.cache), original)
+        self.assertEqual(image(self.cache), original)
         self.write("a.ts", "// edit\n")
         self.assertEqual(self.discover().stdout, "parsed=1 reused=1 removed=0\n")
         with connect(self.cache) as db:
@@ -562,7 +568,7 @@ class RepairTest(RefreshCase):
 
 
 class RefusalTest(RefreshCase):
-    """Group 5: corruption is refused with status 1 and Error.Corrupt, and the file stays untouched. The message says what to do. A no-op does not notice a lost entry of an index of the callers tables."""
+    """Group 5: corruption is refused with status 1 and Error.Corrupt, and the file stays untouched. The message says what to do."""
 
     def check_refusal(self, damage):
         self.seed("discover")
@@ -632,24 +638,21 @@ class RefusalTest(RefreshCase):
         damaged = state(fresh)
         if edit:
             self.write("a.ts", "export function f() {}\nexport function g() { f() }\n// edit\n")
-            proc = self.run_vena("index", "--cache", fresh, "--discover", status=1)
-            self.assertEqual(proc.stdout, "")
-            self.assertEqual(proc.stderr, DAMAGED)
-        else:
-            proc = self.run_vena("index", "--cache", fresh, "--discover")
-            self.assertEqual(proc.stdout, "parsed=0 reused=2 removed=0\n")
+        proc = self.run_vena("index", "--cache", fresh, "--discover", status=1)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual(proc.stderr, DAMAGED)
         self.assert_untouched(fresh, damaged)
 
     def test_refuse_lost_calls_file_edit(self):
         self.check_lost_index("vena_calls_file", "vena_calls", edit=True)
 
-    def test_keep_lost_calls_file_without_edit(self):
+    def test_refuse_lost_calls_file_without_edit(self):
         self.check_lost_index("vena_calls_file", "vena_calls", edit=False)
 
     def test_refuse_lost_defs_file_edit(self):
         self.check_lost_index("vena_defs_file", "vena_defs", edit=True)
 
-    def test_keep_lost_defs_file_without_edit(self):
+    def test_refuse_lost_defs_file_without_edit(self):
         self.check_lost_index("vena_defs_file", "vena_defs", edit=False)
 
 
@@ -709,7 +712,7 @@ class ObsoleteTest(RefreshCase):
         self.assertEqual(proc.stdout, "parsed=1 reused=0 removed=0\n")
         with connect(self.base) as db:
             self.assertEqual(db.execute("SELECT format FROM vena_meta").fetchall(),
-                             [("vena-callers-v4",)])
+                             [("vena-callers-v5",)])
         self.assertEqual(self.run_vena("callers", "f", "--db", self.base / "test.db").stdout, "a.ts:2 g\n")
 
     def test_v3_rebuilt_by_cache_refresh(self):
@@ -729,14 +732,15 @@ class ObsoleteTest(RefreshCase):
         self.assertEqual(proc.stdout, "parsed=1 reused=0 removed=0\n")
         with connect(self.cache) as db:
             self.assertEqual(db.execute("SELECT format FROM vena_meta").fetchall(),
-                             [("vena-graph-discovery-v2",)])
+                             [("vena-graph-discovery-v3",)])
         self.assertEqual(self.run_vena("callers", "f", "--cache", self.cache).stdout, "")
 
     def test_every_older_format_is_replaced(self):
         """A cache at any refresh, a database only with --full and never one that a cache wrote."""
         self.seed()
         self.db_list("a.ts", "b.ts")
-        for name in ("vena-callers-v1", "vena-callers-v2", "vena-callers-v3", "vena-discovery-v1", "vena-graph-explicit-v1", "vena-graph-discovery-v1"):
+        for name in ("vena-callers-v1", "vena-callers-v2", "vena-callers-v3", "vena-discovery-v1", "vena-graph-explicit-v1", "vena-graph-discovery-v1",
+                     "vena-callers-v4", "vena-graph-explicit-v2", "vena-graph-discovery-v2"):
             with self.subTest(name=name):
                 older = damage_sql(f"update vena_meta set format='{name}'")
                 older(db_file(self.cache))
@@ -789,10 +793,10 @@ class ObsoleteTest(RefreshCase):
         clean = path.read_bytes()
         advice = UNKNOWN + "DIR for --cache.\n"
         for format_name, graph, resolver in (
-                ("vena-graph-discovery-v3", "vena-graph-v3", "syntax-v3"),
-                ("vena-graph-discovery-v3", "vena-graph-v2", "syntax-v2"),
+                ("vena-graph-discovery-v4", "vena-graph-v3", "syntax-v3"),
+                ("vena-graph-discovery-v4", "vena-graph-v2", "syntax-v2"),
                 ("vena-graph-discovery-v1", "vena-graph-v99", "syntax-v2"),
-                ("vena-callers-v4", "vena-graph-v99", "syntax-v2")):
+                ("vena-callers-v5", "vena-graph-v99", "syntax-v2")):
             with self.subTest(format=format_name, graph=graph, resolver=resolver):
                 path.write_bytes(clean)
                 damage_sql(f"update vena_meta set format='{format_name}'",
@@ -823,7 +827,7 @@ class ObsoleteTest(RefreshCase):
         """A format that Vena never wrote to this place still gets advice."""
         self.seed()
         damaged = "This index is damaged. " + CACHE_REBUILD
-        for change, advice in (("graph_meta set format=''", UNKNOWN + "DIR for --cache.\n"), ("vena_meta set format='vena-callers-v4'", damaged),
+        for change, advice in (("graph_meta set format=''", UNKNOWN + "DIR for --cache.\n"), ("vena_meta set format='vena-callers-v5'", damaged),
                                ("graph_meta set format='vena-graph-v2', resolver=x'ff'", OLDER + CACHE_REBUILD)):
             with self.subTest(change=change):
                 self.discover("--full")
@@ -859,7 +863,7 @@ class ObsoleteTest(RefreshCase):
         for change in ("delete from graph_meta", "update graph_meta set format='vena-graph-v2'"):
             with self.subTest(change=change):
                 path.write_bytes(clean)
-                damage_sql("update vena_meta set format='vena-callers-v4'", change)(path)
+                damage_sql("update vena_meta set format='vena-callers-v5'", change)(path)
                 before = state(self.cache)
                 self.assert_cache_advice("This index is damaged. " + CACHE_REBUILD)
                 self.assert_untouched(self.cache, before)
@@ -976,7 +980,7 @@ class ObsoleteTest(RefreshCase):
         with self.subTest(format="v3 cache"):
             check(self.cache, "--cache", "DIR", OLDER, CACHE_REBUILD)
         for change, reason in (("update graph_meta set resolver='old'", OTHER_RESOLVER),
-                               ("update vena_meta set format='vena-callers-v4'", "This index is damaged. ")):
+                               ("update vena_meta set format='vena-callers-v5'", "This index is damaged. ")):
             with self.subTest(change=change):
                 cache.write_bytes(current)
                 damage_sql(change)(cache)
@@ -1230,7 +1234,7 @@ class UnreadableTest(RefreshCase):
 
     def test_explicit_cache_requires_graph_format(self):
         self.seed("explicit")
-        damage_sql("update vena_meta set format='vena-callers-v4'")(db_file(self.cache))
+        damage_sql("update vena_meta set format='vena-callers-v5'")(db_file(self.cache))
         where = ("--cache", self.cache)
         before = state(self.cache)
         with self.subTest(reader="CLI"):

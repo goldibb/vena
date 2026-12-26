@@ -1,0 +1,196 @@
+namespace vena
+
+// A file's filter, the digest of its callers rows and the digest of that
+// pair with the file identity. All three are 32 bytes. Check the last one
+// before trusting a negative filter, even when no name is found.
+priv const CALLER_FILES: str = "SELECT file_id, path, digest, display, pkg, proof FROM vena_files"
+
+priv fn add_filter_name(mut names: [u8; 32], name: str) {
+    let digest = std.crypto.sha256(name)
+    for i in 0..3 {
+        let bit = digest[i].to_u64()
+        names[bit / 8] |= 1u8 << (bit % 8).to_u8()
+    }
+}
+
+priv fn filter_matches(names: [u8], wanted: [u8; 32]) -> bool {
+    for i in 0..32 {
+        if (names[i] & wanted[i]) != wanted[i] { return false }
+    }
+    true
+}
+
+priv fn put_caller_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u64_be(text.len())
+    out.push_str(text)
+}
+
+priv fn caller_header(id: i64, path: str, digest: str, pkg: str, proof: [u8]) -> [u8; 32] {
+    let header = std.bytes.Bytes.with_capacity(96 + path.len() + digest.len() + pkg.len())
+    header.push_u64_be(id.to_u64())
+    put_caller_text(mut header, path)
+    put_caller_text(mut header, digest)
+    put_caller_text(mut header, pkg)
+    header.push_bytes(proof)
+    std.crypto.sha256(header)
+}
+
+/// Keep one encoded row, even when one file has many occurrences.
+priv struct CallerSeal {
+    hash: std.crypto.Sha256 = std.crypto.Sha256.new(),
+    row: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+priv fn seal_def(mut seal: CallerSeal, visibility: i64, name: str) {
+    seal.row.clear()
+    seal.row.push_byte(0)
+    seal.row.push_u64_be(visibility.to_u64())
+    put_caller_text(mut seal.row, name)
+    seal.hash.update(seal.row)
+}
+
+priv fn seal_call(mut seal: CallerSeal, line: i64, name: str, spec: str, owner: str) {
+    seal.row.clear()
+    seal.row.push_byte(1)
+    seal.row.push_u64_be(line.to_u64())
+    put_caller_text(mut seal.row, name)
+    put_caller_text(mut seal.row, spec)
+    put_caller_text(mut seal.row, owner)
+    seal.hash.update(seal.row)
+}
+
+priv fn caller_proof(file_id: i64, path: str, digest: str, graph: Graph) -> Vec<u8> fails { bsqlite.Error } {
+    let names = [0u8; 32]
+    let seal = CallerSeal {}
+    for def in graph.definitions {
+        add_filter_name(mut names, def.name)
+        seal_def(mut seal, code_of(VISIBILITIES, def.visibility) ?? fail .Corrupt, def.name)
+    }
+    for site in graph.calls {
+        add_filter_name(mut names, site.name)
+        seal_call(mut seal, site.hit.line.to_i64(), site.name, site.spec, site.hit.owner)
+    }
+    let bytes = std.bytes.Bytes.with_capacity(96)
+    bytes.push_bytes(names)
+    bytes.push_bytes(seal.hash.finish())
+    let header = caller_header(file_id, path, digest, graph.package_name, bytes)
+    bytes.push_bytes(header)
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+/// Select only files that may mention the target. An empty target selects
+/// all files for validation during refresh.
+priv struct CallerFile {
+    index: u64, id: i64, path: str, display: str, pkg: str,
+    hash: std.crypto.Sha256 = std.crypto.Sha256.new(),
+}
+
+priv fn caller_files(rows: bsqlite.RowSet, target: str) -> Vec<CallerFile> fails { bsqlite.Error } {
+    let wanted = [0u8; 32]
+    if !target.is_empty() { add_filter_name(mut wanted, target) }
+    let files: Vec<CallerFile> = []
+    for i in 0..rows.len() {
+        let id = integer(rows, i, 0)?
+        let path = text_cell(rows, i, 1)?
+        let pkg = text_cell(rows, i, 4)?
+        let cell = rows.cell(i, 5) ?? fail .Corrupt
+        let proof = cell.as_blob() ?? fail .Corrupt
+        if id < 1 || proof.len() != 96 { fail .Corrupt }
+        let header = caller_header(id, path, text_cell(rows, i, 2)?, pkg, proof[0..64])
+        if proof[64..96] != header { fail .Corrupt }
+        if filter_matches(proof[0..32], wanted) {
+            files.push(CallerFile { index: i, id: id, path: move path, display: text_cell(rows, i, 3)?, pkg: move pkg })
+        }
+    }
+    move files
+}
+
+priv struct CallerQuery {
+    target: str = "", automatic: bool = false, strict: bool = false,
+    files: Set<str> = Set.new(),
+    count: u64 = 0, def: Definition = Definition { path: "", name: "", visibility: "" }, pkg: str = "",
+    hits: Vec<Location> = [], payload: u64 = 0, too_large: bool = false,
+}
+
+priv fn consider_call(mut query: CallerQuery, file: CallerFile, line: i64, name: str, spec: str, owner: str, mut data: Metrics) fails { bsqlite.Error } {
+    if query.count != 1 || name != query.target || query.too_large { return }
+    if line < 1 || line > 4294967295 { fail .Corrupt }
+    if query.automatic && query.def.visibility == "go" {
+        if query.pkg != file.pkg || (std.path.parent(query.def.path) ?? fail .Corrupt) != (std.path.parent(file.path) ?? fail .Corrupt) {
+            data.candidates += 1
+            data.excluded += 1
+            return
+        }
+    }
+    let hit = Location { display: file.display.clone(), line: line.to_u32(), owner: owner.clone() }
+    let site = Call { path: file.path.clone(), name: name.clone(), spec: spec.clone(), hit: move hit }
+    if !matches(query.def, site, query.files, mut data) { return }
+    if query.strict {
+        query.payload += site.hit.display.len() + site.hit.owner.len()
+        if query.hits.len() >= MCP_MAX_HITS || query.payload > MCP_MAX_DATA {
+            query.too_large = true
+            return
+        }
+    }
+    query.hits.push(move site.hit)
+}
+
+// A file_id lookup returns the rows of that file in insertion order. Seal
+// every row, including those skipped by the output limit or matching rules.
+priv fn read_caller_rows(mut db: bsqlite.Database, mut cursor: bsqlite.Statement, mut files: Vec<CallerFile>, definitions: bool, mut query: CallerQuery, mut data: Metrics) -> u64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let count: u64 = 0
+    let seal = CallerSeal {}
+    for i in 0..files.len() {
+        cursor.bind(1, .Int(files[i].id))?
+        seal.hash = files[i].hash
+        let last: i64 = 0
+        while cursor.step(mut db)? is .Row {
+            // The engine can drop a predicate satisfied by the index. Check
+            // the actual row too, even if its other fields match the digest.
+            let row = cursor.column(0)?.as_i64() ?? fail .Corrupt
+            if row <= last || cursor.column(1)?.as_i64() != .Some(files[i].id) { fail .Corrupt }
+            last = row
+            count += 1
+            let number = cursor.column(2)?.as_i64() ?? fail .Corrupt
+            if number < 0 { fail .Corrupt }
+            let name = cursor.column(3)?.as_str() ?? fail .Corrupt
+            if definitions {
+                seal_def(mut seal, number, name)
+                if !query.target.is_empty() && query.target == name {
+                    query.count += 1
+                    if query.count == 1 {
+                        let visibility = name_of(VISIBILITIES, number) ?? fail .Corrupt
+                        query.def = Definition { path: files[i].path.clone(), name: move name, visibility: move visibility }
+                        query.pkg = files[i].pkg.clone()
+                    }
+                }
+            } else {
+                let spec = cursor.column(4)?.as_str() ?? fail .Corrupt
+                let owner = cursor.column(5)?.as_str() ?? fail .Corrupt
+                seal_call(mut seal, number, name, spec, owner)
+                consider_call(mut query, files[i], number, name, spec, owner, mut data)?
+            }
+        }
+        files[i].hash = seal.hash
+        cursor.reset(mut db)?
+    }
+    count
+}
+
+priv fn checked_callers(mut db: bsqlite.Database, rows: bsqlite.RowSet, mut query: CallerQuery, mut data: Metrics) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let files = caller_files(rows, query.target)?
+    for definitions in [true, false] {
+        let table = if definitions { "vena_defs" } else { "vena_calls" }
+        let columns = if definitions { "visibility, name" } else { "line_no, name, spec, owner" }
+        let cursor = db.prepare("SELECT rowid, file_id, $columns FROM $table INDEXED BY ${table}_file WHERE file_id = ?")?
+        let read = try { read_caller_rows(mut db, mut cursor, mut files, definitions, mut query, mut data)? }
+        finish_statement(mut db, move cursor)?
+        let count = read?
+        if query.target.is_empty() && count != number(mut db, "SELECT count(*) FROM $table NOT INDEXED")? { fail .Corrupt }
+    }
+    for file in mut files {
+        let cell = rows.cell(file.index, 5) ?? fail .Corrupt
+        let proof = cell.as_blob() ?? fail .Corrupt
+        if proof[32..64] != file.hash.finish() { fail .Corrupt }
+    }
+}

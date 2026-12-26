@@ -24,7 +24,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from compact import caller_rows
+from compact import caller_rows, check_caller_proofs
 
 BINARY = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
 SEEDS = list(range(12))
@@ -54,6 +54,7 @@ def read_tables(db_path):
             "SELECT name FROM sqlite_master WHERE type = 'table' "
             "AND (name GLOB 'vena_*' OR name GLOB 'graph_*') ORDER BY name")]
         tables = {}
+        check_caller_proofs(db)
         callers = caller_rows(db)
         for name in names:
             if name in ("vena_files", "vena_defs", "vena_calls"):

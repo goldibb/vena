@@ -11,7 +11,7 @@ cache="$(mktemp -d)"
 ./vena mcp --cache "$cache"
 ```
 
-[Scope selection](../scopes.blood) uses the SHA-256 of the canonical cwd as the database basename. Two worktrees at the same commit get distinct databases. Scoped reads recheck the process cwd, stored root and source paths. Restart the server after moving a checkout. Scoped results derive checkout-relative paths from verified manifest keys, even when input used an absolute checkout alias. The manual `--db FILE` mode trusts the caller to choose and isolate the database. Keep both modes separate. Manual databases before v4 require `--full`.
+[Scope selection](../scopes.blood) uses the SHA-256 of the canonical cwd as the database basename. Two worktrees at the same commit get distinct databases. Scoped reads recheck the process cwd, stored root and source paths. Restart the server after moving a checkout. Scoped results derive checkout-relative paths from verified manifest keys, even when input used an absolute checkout alias. The manual `--db FILE` mode trusts the caller to choose and isolate the database. Keep both modes separate. Manual databases before v5 require `--full`.
 
 ## Decision and evidence
 

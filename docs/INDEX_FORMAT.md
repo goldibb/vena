@@ -11,9 +11,9 @@ as they do and what a reader may rely on.
 
 | Value | Where | Meaning |
 |---|---|---|
-| `vena-callers-v4` | `vena_meta.format` | Written with `--db`, callers tables only |
-| `vena-graph-explicit-v2` | `vena_meta.format` | Written with `--cache` and a list of files |
-| `vena-graph-discovery-v2` | `vena_meta.format` | Written with `--cache --discover` |
+| `vena-callers-v5` | `vena_meta.format` | Written with `--db`, callers tables only |
+| `vena-graph-explicit-v3` | `vena_meta.format` | Written with `--cache` and a list of files |
+| `vena-graph-discovery-v3` | `vena_meta.format` | Written with `--cache --discover` |
 | `vena-graph-v3` | `graph_meta.format` | Graph tables |
 
 No reader accepts an older format, and none migrates. `index --cache` replaces
@@ -46,6 +46,32 @@ file first and then compares the whole ID with those of the file.
 `search_ord` and `site_ord` are sort keys in one BLOB. SQLite compares BLOBs by
 unsigned bytes, texts in them end with a zero byte and numbers are big endian,
 so the order equals that of the separate fields.
+
+## Callers tables
+
+`vena_files` maps each file number to its absolute path, display path, source
+digest, Go package and a 96-byte `proof`. The two indexes on `file_id` retrieve
+the definitions in `vena_defs` and the calls in `vena_calls`. The old indexes
+on names could hide a matching row if they lost an entry. They are gone.
+
+The [writer](../caller_rows.blood) builds the proof from extraction results.
+All numbers below occupy eight bytes in big-endian order except the one-byte
+tags. Each text starts with its length in bytes followed by its UTF-8 bytes.
+
+1. Bytes 0–31 hold a Bloom filter. For each definition and call name, hash the
+   raw UTF-8 name with SHA-256. Each of the first three bytes selects a bit
+   numbered from 0 to 255, least significant bit first within each byte.
+2. Bytes 32–63 hold the SHA-256 digest of all definitions, then all calls, in
+   extraction order within this file, including repetitions. A definition
+   encodes tag 0, visibility code and name. A call encodes tag 1, line, name,
+   import specifier and owner. Physical row numbers can change.
+3. Bytes 64–95 hold the SHA-256 digest of the file number, path, source digest,
+   package and the first 64 bytes above. The public snapshot token already
+   covers the display path, which can change without reparsing.
+
+A negative filter rules out a file only after checking its header. A positive
+filter still requires an exact name match. A saturated filter may make a lookup
+read every file. Checksums guard against accidental damage in a trusted cache.
 
 ## Graph tables
 
@@ -127,25 +153,22 @@ removal of many files.
   destination, even if an old format marker is readable.
   Some errors have no hint, including `Error.NotFound` for
   missing tables. The same fallback works then. Recovery hints are text only.
-- **Callers tables.** `vena_snapshot.token` is a digest of path, content hash and
-  shown name of every file. `callers` and MCP compute it again and refuse a list
-  that lost a file or changed one of these three. A refresh looks for uses and
-  definitions of a file that is not in the list, and then reads all files again.
-  Otherwise their uses would appear twice, or in a new file that got the free
-  number.
-- **Not noticed in the callers tables.** Each of these makes the answer of
-  `callers` and MCP wrong or shorter without an error, until `index --full` runs:
-  - A lost or altered row of `vena_calls` or `vena_defs`, which have no seals.
-    Older formats had the same gap. An edit of the file repairs it too.
-  - A lost entry of the indexes `vena_calls_name` or `vena_defs_name`, also as
-    before. After an edit of the file a refresh stops and asks for `--full`.
-  - An altered `vena_files.pkg`, also as before. An edit of the file repairs it
-    too. A refresh with a list of files can stop with "mixed Go packages".
-  - Two files that exchanged their `file_id` and so their uses. Older formats
-    stored the path in each row.
-- **Wrong message.** If `graph_meta` lost its row, has two or names another root,
-  `callers` says "snapshot outside checkout" and MCP answers `STALE_INDEX`. Older
-  formats did the same. `search` and `symbol` report the damage.
+- **Caller queries.** The CLI and MCP recompute `vena_snapshot.token` from the
+  path, content digest and display name of every file before opening any source.
+  A scoped index needs one graph header whose root agrees with the snapshot.
+  Missing, duplicate or conflicting rows signal damage. A consistent index
+  from a different checkout is stale. After the usual freshness and expected
+  token checks, both readers verify all [file headers](#callers-tables) and
+  stream the definitions and calls of files that pass the filter. The file
+  number of each row must match the key used to find it. They verify
+  the resulting digests even on a miss, an ambiguity or an oversized result.
+  Damage to a row of a skipped file can go unnoticed but cannot affect this
+  answer. A mismatch fails the query without returning any hits.
+- **Caller refresh.** Orphans trigger a rebuild before a file number can be
+  reused. When keeping any files, the writer verifies the proofs of the
+  resulting file set and compares the number of rows read through each file
+  index with its table. Replacing a file also replaces its proof. A failed
+  check leaves the previous publication untouched. A full rebuild skips reuse.
 - **Not noticed in the graph tables.** A lost or altered row of `graph_decisions`,
   `graph_edges` or `graph_deps`, and altered values in `graph_file_prep`,
   `graph_files.uncertain` and the next free numbers. No reader uses these yet. A

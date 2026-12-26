@@ -19,12 +19,15 @@ priv fn sql_text(s: str) -> bsqlite.OwnedVal {
     bsqlite.OwnedVal.text(s)
 }
 
-priv const FORMAT_CALLERS: str = "vena-callers-v4"
-priv const FORMAT_EXPLICIT: str = "vena-graph-explicit-v2"
-priv const FORMAT_DISCOVERY: str = "vena-graph-discovery-v2"
+priv const FORMAT_CALLERS: str = "vena-callers-v5"
+priv const FORMAT_EXPLICIT: str = "vena-graph-explicit-v3"
+priv const FORMAT_DISCOVERY: str = "vena-graph-discovery-v3"
 // A refresh may replace the callers tables of these formats, never those of an
 // unknown one.
-priv const FORMAT_OBSOLETE: [str; 6] = ["vena-callers-v1", "vena-callers-v2", "vena-callers-v3", "vena-discovery-v1", "vena-graph-explicit-v1", "vena-graph-discovery-v1"]
+priv const FORMAT_OBSOLETE: [str; 9] = [
+    "vena-callers-v1", "vena-callers-v2", "vena-callers-v3", "vena-callers-v4", "vena-discovery-v1",
+    "vena-graph-explicit-v1", "vena-graph-discovery-v1", "vena-graph-explicit-v2", "vena-graph-discovery-v2",
+]
 
 priv fn check_format(mut db: bsqlite.Database) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
     let meta = db.query("SELECT format FROM vena_meta")?
@@ -59,7 +62,7 @@ priv fn drop_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
 priv fn create_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
     let _ = db.exec_params("INSERT INTO vena_meta VALUES (?)", [sql_text(FORMAT_CALLERS)])?
-    let _ = db.exec("CREATE TABLE vena_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, display TEXT NOT NULL, digest TEXT NOT NULL, pkg TEXT NOT NULL)")?
+    let _ = db.exec("CREATE TABLE vena_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, display TEXT NOT NULL, digest TEXT NOT NULL, pkg TEXT NOT NULL, proof BLOB NOT NULL)")?
     let _ = db.exec("CREATE TABLE vena_defs(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), visibility INTEGER NOT NULL, name TEXT NOT NULL)")?
     let _ = db.exec("CREATE TABLE vena_calls(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), line_no INTEGER NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, owner TEXT NOT NULL)")?
 }
@@ -68,9 +71,7 @@ priv fn create_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bs
 /// sorts each index once.
 priv fn create_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     let _ = db.exec("CREATE UNIQUE INDEX vena_files_path ON vena_files(path)")?
-    let _ = db.exec("CREATE INDEX vena_defs_name ON vena_defs(name)")?
     let _ = db.exec("CREATE INDEX vena_defs_file ON vena_defs(file_id)")?
-    let _ = db.exec("CREATE INDEX vena_calls_name ON vena_calls(name)")?
     let _ = db.exec("CREATE INDEX vena_calls_file ON vena_calls(file_id)")?
 }
 
@@ -129,7 +130,8 @@ priv fn refresh_displays(mut db: bsqlite.Database, previous: Map<str, OldFile>, 
 }
 
 priv fn save_file(mut db: bsqlite.Database, mut batch: Batch, file_id: i64, path: str, display: str, digest: str, graph: Graph) needs { std.sys.Fs } fails { bsqlite.Error } {
-    add_row(mut db, mut batch, "vena_files", [.Int(file_id), sql_text(path), sql_text(display), sql_text(digest), sql_text(graph.package_name)])?
+    let proof = caller_proof(file_id, path, digest, graph)?
+    add_row(mut db, mut batch, "vena_files", [.Int(file_id), sql_text(path), sql_text(display), sql_text(digest), sql_text(graph.package_name), .Blob(move proof)])?
     for def in graph.definitions {
         let visibility = code_of(VISIBILITIES, def.visibility) ?? fail .Corrupt
         add_row(mut db, mut batch, "vena_defs", [.Int(file_id), .Int(visibility), sql_text(def.name)])?
@@ -309,6 +311,11 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
         create_indexes(mut db)?
         refuse_orphans(mut db, CALLER_ORPHANS)?
     }
+    if reused.len() > 0 {
+        let rows = db.query(CALLER_FILES)?
+        let verify = CallerQuery {}
+        checked_callers(mut db, rows, mut verify, mut data)?
+    }
     if !automatic {
         let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
         if packages.len() > 1 {
@@ -378,9 +385,6 @@ priv fn input_token(mut identity: Vec<str>, automatic: bool) -> str {
     std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(identity))))
 }
 
-/// One indexed file.
-priv struct FileRow { path: str, display: str }
-
 priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: Option<str>, mut diag: Diagnostic) -> Option<Answer> needs { std.sys.Fs, std.sys.Clock, Checkout } fails { bsqlite.Error } {
     let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
@@ -388,30 +392,25 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     let format = check_format(mut db)?
     let automatic = format == FORMAT_DISCOVERY
     if !scope.root.is_empty() && format == FORMAT_CALLERS { fail .Unsupported }
+    let state = db.query("SELECT token, root FROM vena_snapshot")?
+    if state.len() != 1 { fail .Corrupt }
+    let root = text_cell(state, 0, 1)?
     if is_scoped_format(format) {
         if scope.root.is_empty() { return .None }
         let graph_meta = db.query("SELECT root, format FROM graph_meta")?
-        if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != scope.root { return .None }
+        if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != root { fail .Corrupt }
         if text_cell(graph_meta, 0, 1)? != GRAPH_FORMAT { fail .Unsupported }
     }
-    let files: Set<str> = Set.new()
-    let state = db.query("SELECT token, root FROM vena_snapshot")?
-    if state.len() != 1 { fail .Corrupt }
-    if !scope.root.is_empty() && text_cell(state, 0, 1)? != scope.root { return .None }
+    if root != scope.root { return .None }
     let token = text_cell(state, 0, 0)?
     let start = if diag.start != 0 { std.sys.Clock.now() } else { 0u64 }
-    let manifest = db.query("SELECT file_id, path, digest, display, pkg FROM vena_files")?
-    let by_id: Map<i64, FileRow> = Map.new()
+    let manifest = db.query(CALLER_FILES)?
+    let files: Set<str> = Set.new()
     let identity: Vec<str> = []
-    let packages: Map<str, str> = Map.new()
     for i in 0..manifest.len() {
-        let file_id = integer(manifest, i, 0)?
         let file = text_cell(manifest, i, 1)?
-        let display = text_cell(manifest, i, 3)?
-        identity.push(input_identity(file, text_cell(manifest, i, 2)?, display))
-        by_id.insert(file_id, FileRow { path: file.clone(), display: move display })
+        identity.push(input_identity(file, text_cell(manifest, i, 2)?, text_cell(manifest, i, 3)?))
         files.insert(std.path.normalize(file))
-        if automatic { packages.insert(file.clone(), text_cell(manifest, i, 4)?) }
     }
     // No file is lost, and none has another path than when it was read. Only
     // then is a path of the index good enough to open.
@@ -441,60 +440,12 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
             return .Some(Answer { count: 0, hits: [], snapshot: move token })
         }
     }
-    let defs_sql = if strict {
-        "SELECT file_id, visibility FROM vena_defs WHERE name = ? LIMIT 2"
-    } else {
-        "SELECT file_id, visibility FROM vena_defs WHERE name = ?"
+    let query = CallerQuery { target: target.clone(), automatic: automatic, strict: strict, files: move files }
+    checked_callers(mut db, manifest, mut query, mut diag.data)?
+    if query.count != 1 || query.too_large {
+        return .Some(Answer { count: query.count, hits: [], too_large: query.too_large, snapshot: move token })
     }
-    let defs = db.query_params(defs_sql, [sql_text(target)])?
-    if defs.len() != 1 {
-        return .Some(Answer { count: defs.len(), hits: [], snapshot: move token })
-    }
-    let def_row = by_id.lookup(integer(defs, 0, 0)?) ?? fail .Corrupt
-    let visibility = name_of(VISIBILITIES, integer(defs, 0, 1)?) ?? fail .Corrupt
-    let def = Definition { path: def_row.path.clone(), name: target.clone(), visibility: move visibility }
-    let hits: Vec<Location> = []
-    let last: i64 = 0
-    let payload: u64 = 0
-    // Filter before counting. Many same-name imports can point to other modules.
-    loop {
-        let page = db.query_params("SELECT rowid, file_id, line_no, spec, owner FROM vena_calls WHERE name = ? AND rowid > ? ORDER BY rowid LIMIT 32", [sql_text(target), .Int(last)])?
-        for i in 0..page.len() {
-            let next = integer(page, i, 0)?
-            if next <= last { fail .Corrupt }
-            last = next
-            let line = integer(page, i, 2)?
-            if line < 1 || line > 4294967295 { fail .Corrupt }
-            let row = by_id.lookup(integer(page, i, 1)?) ?? fail .Corrupt
-            let site_path = row.path.clone()
-            if automatic && def.visibility == "go" {
-                if (std.path.parent(def.path) ?? fail .Corrupt) != (std.path.parent(site_path) ?? fail .Corrupt) ||
-                    packages.lookup(def.path) != packages.lookup(site_path) {
-                    diag.data.candidates += 1
-                    diag.data.excluded += 1
-                    continue
-                }
-            }
-            let display = if scope.root.is_empty() {
-                row.display.clone()
-            } else {
-                std.path.relative(scope.root, site_path)
-            }
-            let hit = Location { display: move display, line: line.to_u32(), owner: text_cell(page, i, 4)? }
-            let site = Call { path: move site_path, name: target.clone(), spec: text_cell(page, i, 3)?, hit: move hit }
-            if matches(def, site, files, mut diag.data) {
-                if strict {
-                    payload += site.hit.display.len() + site.hit.owner.len()
-                    if hits.len() >= MCP_MAX_HITS || payload > MCP_MAX_DATA {
-                        return .Some(Answer { count: 1, hits: [], too_large: true, snapshot: move token })
-                    }
-                }
-                hits.push(move site.hit)
-            }
-        }
-        if page.len() < 32 { break }
-    }
-    let answer = ordered_answer(move hits)
+    let answer = ordered_answer(move query.hits)
     answer.snapshot = move token
     .Some(move answer)
 }
