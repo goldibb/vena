@@ -22,6 +22,11 @@ that was written with `--cache`, such as the old `vena-discovery-v1`. The graph
 keeps its instance and raises its generation, so a token of the older graph
 is recognized as old. Nothing else of the older index is reused.
 
+An upgrade of a cache must recognize both format markers. If either is
+unknown, even `--full` refuses to replace the index. Use another cache
+directory. A different resolver with two known formats allows a rebuild.
+The resolver alone does not tell us the age of the index.
+
 ## Numbers instead of texts
 
 Files, symbols and uses have integer keys: `file_id`, `sym_id` and `site_id`.

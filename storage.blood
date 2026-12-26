@@ -524,17 +524,20 @@ priv fn remedy(scope: IndexScope, e: bsqlite.Error, full: bool) -> str needs { s
     // A different destination is safe even if this file is still readable.
     let other = if cached { "DIR for --cache" } else { "FILE for --db" }
     let fresh = "Build a fresh index in another $other."
-    let (format, graph, resolver) = stored_formats(scope.path) ?? return fresh
+    let (format, graph, resolver) = stored_formats(scope) ?? return fresh
     if !cached && is_scoped_format(format) { return "This index was written with --cache. Name another FILE for --db." }
-    let old = code_of(FORMAT_OBSOLETE, format) is .Some || code_of(GRAPH_OBSOLETE, graph) is .Some || (graph == GRAPH_FORMAT && resolver != GRAPH_RESOLVER)
-    // Only --db writes FORMAT_CALLERS. In a cache that marker indicates damage.
-    if old || (cached && format == FORMAT_CALLERS) {
-        if full { return fresh }
-        if old { return "An older version of Vena wrote this index. Build it again: $rebuild." }
-        return damaged
+    // Both formats must allow replacement before we suggest an upgrade.
+    let old_format = code_of(FORMAT_OBSOLETE, format) is .Some
+    let old_graph = code_of(GRAPH_OBSOLETE, graph) is .Some
+    if (!is_current_format(format) && !old_format) || (graph != GRAPH_FORMAT && !old_graph) {
+        return "This version of Vena does not know the format of this index. Choose another $other."
     }
-    if is_current_format(format) && graph == GRAPH_FORMAT { return fresh }
-    "This version of Vena does not know the format of this index. Choose another $other."
+    if full { return fresh }
+    // Only --db writes FORMAT_CALLERS. In a cache that marker indicates damage.
+    if cached && format == FORMAT_CALLERS { return damaged }
+    if old_format || old_graph { return "An older version of Vena wrote this index. Build it again: $rebuild." }
+    if resolver != GRAPH_RESOLVER { return "This index uses different resolution rules. Build it again: $rebuild." }
+    fresh
 }
 
 /// What the user can do about an index that --full cannot build again. The
@@ -544,15 +547,17 @@ priv fn replacement(scope: IndexScope) -> str {
     "This index cannot be repaired. Delete ${safe_text(scope.path)} and run vena index again."
 }
 
-// The format of the callers tables, and format and resolver of the graph. A
-// file without a graph counts as current, and an unreadable resolver is empty.
-priv fn stored_formats(path: str) -> (str, str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open(path)?
+// As in refresh, inspect graph markers only for --cache. A missing graph
+// adds no version constraint. An unreadable resolver is empty.
+priv fn stored_formats(scope: IndexScope) -> (str, str, str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(scope.path)?
     defer bsqlite.Database.close(move db)
     let format = text_cell(db.query("SELECT format FROM vena_meta")?, 0, 0)?
-    if format == FORMAT_CALLERS || db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?.is_empty() {
-        return (move format, GRAPH_FORMAT, GRAPH_RESOLVER)
+    if !scope.root.is_empty() && !db.query("SELECT name FROM sqlite_master WHERE name = 'graph_meta'")?.is_empty() {
+        let graph = db.query("SELECT format, resolver FROM graph_meta")?
+        if graph.len() == 1 { return (move format, text_cell(graph, 0, 0)?, readable(graph, 0, 1)? ?? "") }
+        // A database-only marker in a cache identifies damage even without a graph row.
+        if !graph.is_empty() || format != FORMAT_CALLERS { fail .Corrupt }
     }
-    let graph = db.query("SELECT format, resolver FROM graph_meta")?
-    (move format, text_cell(graph, 0, 0)?, readable(graph, 0, 1)? ?? "")
+    (move format, GRAPH_FORMAT, GRAPH_RESOLVER)
 }
