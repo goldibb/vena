@@ -88,6 +88,7 @@ def insert_without_index(path, index, sql, values=()):
 
 CACHE_REBUILD = "Build it again: vena index --cache DIR --full --discover, or the list of files instead of --discover.\n"
 DB_REBUILD = "Build it again: vena index --db FILE --full, then the list of files.\n"
+CACHE_AS_DB = "This index was written with --cache. Name another FILE for --db.\n"
 OLDER = "An older version of Vena wrote this index. "
 OTHER_RESOLVER = "This index uses different resolution rules. "
 UNKNOWN = "This version of Vena does not know the format of this index. Choose another "
@@ -610,13 +611,13 @@ class RefusalTest(RefreshCase):
         before = state(self.cache)
         for flags in ((), ("--full",)):
             proc = self.run_vena("index", "--db", db_file(self.cache), *flags, "a.ts", "b.ts", status=1)
-            self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\nThis index was written with --cache. Name another FILE for --db.\n"))
+            self.assertEqual((proc.stdout, proc.stderr), ("", "index failed: Error.Unsupported\n" + CACHE_AS_DB))
             self.assert_untouched(self.cache, before)
         # So does a cache of the first version with --discover.
         damage_sql("update vena_meta set format='vena-discovery-v1'")(db_file(self.cache))
         for flags in ((), ("--full",)):
             proc = self.run_vena("index", "--db", db_file(self.cache), *flags, "a.ts", "b.ts", status=1)
-            self.assertEqual(proc.stderr, "index failed: Error.Unsupported\nThis index was written with --cache. Name another FILE for --db.\n")
+            self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + CACHE_AS_DB)
 
     def check_lost_index(self, index, table, edit):
         self.seed("discover")
@@ -684,7 +685,14 @@ def build_v3(path, root, key):
 
 
 class ObsoleteTest(RefreshCase):
-    """An index of the obsolete vena-callers-v3 format."""
+    """Recovery advice for older, unknown or inconsistent index formats."""
+
+    def assert_cache_advice(self, advice):
+        for verb, status in (("callers", 1), ("search", 4), ("symbol", 4)):
+            with self.subTest(verb=verb):
+                proc = self.run_vena(verb, "f", "--cache", self.cache, status=status)
+                self.assertEqual(proc.stdout, "")
+                self.assertTrue(proc.stderr.endswith("\n" + advice), proc.stderr)
 
     def test_v3_refused_and_rebuilt_db(self):
         self.write("a.ts", "export function f() {}\nexport function g() { f() }\n")
@@ -737,7 +745,7 @@ class ObsoleteTest(RefreshCase):
                 older(db_file(self.base))
                 before = state(self.base)
                 cached = "callers" not in name
-                advice = "This index was written with --cache. Name another FILE for --db.\n" if cached else OLDER + DB_REBUILD
+                advice = CACHE_AS_DB if cached else OLDER + DB_REBUILD
                 self.assertEqual(self.db_list("a.ts", "b.ts", status=1).stderr, "index failed: Error.Unsupported\n" + advice)
                 self.assert_untouched(self.base, before)
                 proc = self.db_list("--full", "a.ts", "b.ts", status=1 if cached else 0)
@@ -790,9 +798,7 @@ class ObsoleteTest(RefreshCase):
                 damage_sql(f"update vena_meta set format='{format_name}'",
                            f"update graph_meta set format='{graph}', resolver='{resolver}'")(path)
                 before = state(self.cache)
-                for verb, status in (("callers", 1), ("search", 4), ("symbol", 4)):
-                    proc = self.run_vena(verb, "f", "--cache", self.cache, status=status)
-                    self.assertTrue(proc.stderr.endswith("\n" + advice), proc.stderr)
+                self.assert_cache_advice(advice)
                 for flags in ((), ("--full",)):
                     proc = self.discover(*flags, status=1)
                     self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + advice)
@@ -827,16 +833,37 @@ class ObsoleteTest(RefreshCase):
                     self.assertTrue(self.run_vena(*args, "--cache", self.cache, status=status).stderr.endswith("\n" + advice))
                 db_file(self.cache).write_bytes(original)
 
-    def test_cache_with_database_only_format_and_no_graph_header(self):
+    def test_old_cache_with_missing_or_duplicate_graph_header(self):
+        """A graph_meta table needs one row. The cache marker alone rules out --db."""
         self.seed()
-        damage_sql("update vena_meta set format='vena-callers-v4'", "delete from graph_meta")(db_file(self.cache))
-        before = state(self.cache)
-        for verb, status in (("callers", 1), ("search", 4), ("symbol", 4)):
-            with self.subTest(verb=verb):
-                proc = self.run_vena(verb, "f", "--cache", self.cache, status=status)
-                self.assertTrue(proc.stderr.endswith("\nThis index is damaged. " + CACHE_REBUILD), proc.stderr)
-        self.assert_untouched(self.cache, before)
-        self.check_advice()
+        path = db_file(self.cache)
+        clean = path.read_bytes()
+        for change in ("delete from graph_meta", "insert into graph_meta select * from graph_meta"):
+            with self.subTest(change=change):
+                path.write_bytes(clean)
+                damage_sql("update vena_meta set format='vena-graph-discovery-v1'", change)(path)
+                before = state(self.cache)
+                self.assert_cache_advice("Build a fresh index in another DIR for --cache.\n")
+                proc = self.run_vena("callers", "f", "--db", path, status=1)
+                self.assertEqual(proc.stderr, "cannot read index: Error.Unsupported\n" + CACHE_AS_DB)
+                proc = self.run_vena("index", "--db", path, "--full", "a.ts", status=1)
+                self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + CACHE_AS_DB)
+                self.discover("--full", status=1)
+                self.assert_untouched(self.cache, before)
+
+    def test_cache_with_database_only_format(self):
+        """A database-only marker means damage even with an older graph header."""
+        self.seed()
+        path = db_file(self.cache)
+        clean = path.read_bytes()
+        for change in ("delete from graph_meta", "update graph_meta set format='vena-graph-v2'"):
+            with self.subTest(change=change):
+                path.write_bytes(clean)
+                damage_sql("update vena_meta set format='vena-callers-v4'", change)(path)
+                before = state(self.cache)
+                self.assert_cache_advice("This index is damaged. " + CACHE_REBUILD)
+                self.assert_untouched(self.cache, before)
+                self.check_advice()
 
     def test_repair_advice_escapes_the_cache_path(self):
         self.cache = self.base / "cache\u009b\u202e\u2028"
