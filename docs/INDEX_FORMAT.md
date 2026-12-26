@@ -114,7 +114,9 @@ removal of many files.
 - **Recovery.** Even a file that a reader can open may have a header or data
   page the writer refuses. For `Error.Unsupported` with current or unreadable
   format markers, the CLI suggests building in another cache directory or
-  database file. Some errors have no hint, including `Error.NotFound` for
+  database file. A failed `--full` with this error also points to another
+  destination, even if an old format marker is readable.
+  Some errors have no hint, including `Error.NotFound` for
   missing tables. The same fallback works then. Recovery hints are text only.
 - **Callers tables.** `vena_snapshot.token` is a digest of path, content hash and
   shown name of every file. `callers` and MCP compute it again and refuse a list

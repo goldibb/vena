@@ -263,7 +263,7 @@ priv fn query_publication(mut db: bsqlite.Database, opts: SearchOptions, info: P
 priv fn read_failure(scope: IndexScope, e: bsqlite.Error) -> Page needs { std.sys.Fs } {
     if e is .ResourceLimit { return Page { code: "RESULT_TOO_LARGE" } }
     if e is .Full || e is .Usage || e is .Transaction || e is .BrokenPipe { return Page { code: "INTERNAL_ERROR" } }
-    Page { code: "INDEX_UNAVAILABLE", hint: remedy(scope, e) }
+    Page { code: "INDEX_UNAVAILABLE", hint: remedy(scope, e, false) }
 }
 
 // Repeat the whole read on a fresh handle, never a partial result.

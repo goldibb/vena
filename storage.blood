@@ -511,13 +511,14 @@ priv fn cached(scope: IndexScope, target: str, mut diag: Diagnostic) -> u8 needs
 }
 
 /// What the user can do about an index that cannot be read or refreshed. DIR
-/// and FILE stand for the operands of the failed command.
-priv fn remedy(scope: IndexScope, e: bsqlite.Error) -> str needs { std.sys.Fs } {
+/// and FILE stand for the operands of the failed command. Never suggest the
+/// same full rebuild that just failed.
+priv fn remedy(scope: IndexScope, e: bsqlite.Error, full: bool) -> str needs { std.sys.Fs } {
+    if e is .Truncated || e is .InvalidHeader || (e is .Corrupt && full) { return replacement(scope) }
     let cached = !scope.root.is_empty()
     let rebuild = if cached { "vena index --cache DIR --full --discover, or the list of files instead of --discover" } else { "vena index --db FILE --full, then the list of files" }
     let damaged = "This index is damaged. Build it again: $rebuild."
     if e is .Corrupt { return damaged }
-    if e is .Truncated || e is .InvalidHeader { return replacement(scope) }
     if !(e is .Unsupported) { return "" }
     // The engine can reject a page even before it reads the format marker.
     // A different destination is safe even if this file is still readable.
@@ -525,11 +526,13 @@ priv fn remedy(scope: IndexScope, e: bsqlite.Error) -> str needs { std.sys.Fs } 
     let fresh = "Build a fresh index in another $other."
     let (format, graph, resolver) = stored_formats(scope.path) ?? return fresh
     if !cached && is_scoped_format(format) { return "This index was written with --cache. Name another FILE for --db." }
-    if code_of(FORMAT_OBSOLETE, format) is .Some || code_of(GRAPH_OBSOLETE, graph) is .Some || (graph == GRAPH_FORMAT && resolver != GRAPH_RESOLVER) {
-        return "An older version of Vena wrote this index. Build it again: $rebuild."
+    let old = code_of(FORMAT_OBSOLETE, format) is .Some || code_of(GRAPH_OBSOLETE, graph) is .Some || (graph == GRAPH_FORMAT && resolver != GRAPH_RESOLVER)
+    // Only --db writes FORMAT_CALLERS. In a cache that marker indicates damage.
+    if old || (cached && format == FORMAT_CALLERS) {
+        if full { return fresh }
+        if old { return "An older version of Vena wrote this index. Build it again: $rebuild." }
+        return damaged
     }
-    // Only --db writes this format, so in a cache it is not the one Vena wrote.
-    if cached && format == FORMAT_CALLERS { return damaged }
     if is_current_format(format) && graph == GRAPH_FORMAT { return fresh }
     "This version of Vena does not know the format of this index. Choose another $other."
 }
