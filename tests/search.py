@@ -148,6 +148,7 @@ def lookup_and_refresh():
     assert rows[2]["id"].endswith("@9") and rows[3]["id"].endswith("@43")
     assert rows[2]["bodySpan"] is None and rows[3]["bodySpan"] == [59, 71]
     assert rows[4]["conditional"] and rows[4]["package"] == "p" and rows[4]["nameSpan"] == [15, 19]
+    assert rows[4]["id"] == "id:" + symbol_key("e_linux.go", "p", "save")
     for name, spans in [("saveAs", [[13, 19], [13, 29], [22, 29]]), ("café", [[25, 30], [16, 35], [33, 35]])]:
         hit, = query("symbol", name)["results"]
         assert hit["line"] == (2 if name == "café" else 1)

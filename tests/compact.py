@@ -42,7 +42,7 @@ def compact(value):
 def symbol_key(path, pkg, name):
     """The public ID without the suffix of a duplicate, see symbol_key in graph.blood."""
     lang = "go" if path.endswith(".go") else "tsx" if path.endswith(".tsx") else "ts"
-    parent = path.rpartition("/")[0] or "."
+    parent = path.rpartition("/")[0]  # The root Go scope is the empty string.
     out = b""
     fields = ["symbol-v1", lang, parent if pkg else path, pkg, path, "function" if name else "module", name, ""]
     for i, field in enumerate(fields):
