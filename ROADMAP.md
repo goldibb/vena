@@ -12,7 +12,7 @@ The [concurrency probe](docs/CONCURRENCY_PROBE.md) completed the fifth experimen
    One independent Claude Opus 5.6 reviewed the extensions under the temporary single-reviewer rule. Its last check, at `03f7ea5`, gave correctness PASS and maintainability FAIL for one inexact test comment. On 2026-12-24 the owner ended the review rounds at that point. The comment and one word in the documentation were then corrected and all gates rerun, without another review. This is an exception to the acceptance gate for this change only.
    Refresh speed stage 1 is integrated: an unchanged refresh publishes nothing and rows are written in batches. Claude Opus 5.6 and Gemini Neon reviewed it independently. At `4ac4eb4` both gave correctness PASS and maintainability FAIL because two new tests compared row numbers without an `ORDER BY`. `d8d753b` fixes those tests without changing the program. On 2026-12-25 the owner accepted it without another review, after a rerun of all gates. This is an exception to the acceptance gate for this change only.
    The move to Blood 0.0.23 was reviewed at `52395ab`. Claude Opus 5.6 gave FAIL for correctness and maintainability, Gemini Neon gave PASS and FAIL. Neither found a defect in the program or the pins. Every finding concerned documentation or comments and is fixed in `95305e9`, which builds the same binary. On 2026-12-25 the owner accepted it without another review, after a rerun of all gates.
-   [Refresh speed stage 2](#compact-storage) is in review. Stage 4 will limit graph updates to affected files.
+   [Refresh speed stage 2](#compact-storage) is integrated. Stage 4 will limit graph updates to affected files.
 5. **Preview and hardening** — align CLI and MCP contracts, verify installation and review a frozen revision. Defer dashboards, agent log ingestion and replay. Comparative benchmarks require a useful MVP and separate approval.
 
 The [Blood parser experiment](docs/BLOOD_LANGUAGE_SUPPORT.md) runs separately from graph implementation. [Blood extraction](docs/BLOOD_EXTRACTION_PLAN.md) remains a proposal.
@@ -32,12 +32,16 @@ With unresolved calls, the same comparison gave 171 MB and 25 MB, with both unch
 
 Claude Opus 5.6 and Gemini Neon independently gave FAIL for correctness and for maintainability at `10184ee`. The follow-up escapes terminal controls in input errors, gives recovery advice for unsupported data pages, verifies file numbers alongside symbol and site numbers, and includes the lowest signed integer in the index scan.
 
+At `d8c1740` both reviewers gave FAIL on both counts. A failed full rebuild of an older index could recommend the same command again. At `f299b4d` Opus gave two PASS verdicts and Neon gave two FAIL verdicts. A known older format could still hide an unknown one in the recovery advice. The fix checks both markers before suggesting an upgrade.
+
+On 2026-12-26 both reviewers independently checked `5d05cc16951839ac27bab669186b5d0da1f609e9` with the same evidence and closed those findings. Neon gave PASS for correctness and maintainability. Opus gave PASS for correctness and FAIL for maintainability solely for missing tests. `e548857` checks the advice for a missing or duplicate graph header in an older cache, including that file passed to `--db`. It also checks a database-only marker with an older graph header. The [owner's rule for minor findings](AGENTS.md#acceptance-gate) permits closing the review after these tests, documentation clarifications and a full rerun of the gates. The program is unchanged.
+
 ### Follow-up work
 
 - Compare Vena, CodeGraph and ripgrep on one public Go and TypeScript project after integration. The owner authorized this limited comparison on 2026-12-25. Keep the inputs and results outside this repository. A broader benchmark needs separate approval.
 - Protect `callers` and MCP against a lost or altered call or definition, a missing entry in their name indexes and an altered Go package name. These faults can silently change an answer, as in the previous format. Missing, duplicate or wrong-root `graph_meta` rows can still produce misleading checkout or freshness errors.
 - The owner deferred two regressions on 2026-12-25. Swapping two file numbers in a damaged callers index can misattribute a call. A damaged stream row or index entry can silently disappear from its stream. Protect streams before any command reads them.
-- Stage 4 must validate the internal data it reuses, including coverage and streams, and adapt range checks if it starts allocating nonconsecutive numbers. The current schema includes per-file dependencies and preparation counters for this work.
+- Stage 4 can use the stored per-file dependencies and preparation counters. Validate reused data, including coverage and streams, and adapt range checks if numbers become nonconsecutive. If an insertion or reorder preserves symbol numbers, the writer and reader must still agree on the order of declarations used for the file seal. Recompute the sort digest when keys change, even if public IDs stay the same.
 - A duplicate key in a unique index can prevent even `--full` from writing. Some failures, including missing tables, can have no recovery hint. See [checks and recovery](docs/INDEX_FORMAT.md#checks).
 
 ## Current work and integration order

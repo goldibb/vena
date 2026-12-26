@@ -22,10 +22,12 @@ that was written with `--cache`, such as the old `vena-discovery-v1`. The graph
 keeps its instance and raises its generation, so a token of the older graph
 is recognized as old. Nothing else of the older index is reused.
 
-An upgrade of a cache must recognize both format markers. If either is
-unknown, even `--full` refuses to replace the index. Use another cache
-directory. A different resolver with two known formats allows a rebuild.
-The resolver alone does not tell us the age of the index.
+An upgrade of a cache must recognize its format and, if `graph_meta` exists,
+the graph format. Some older indexes have no graph table. If the table
+exists, it must have exactly one row. An unknown format or a missing or
+duplicate row prevents even `--full` from rebuilding the cache. Use another
+cache directory. A different resolver with two known formats allows a
+rebuild. The resolver alone does not tell us the age of the index.
 
 ## Numbers instead of texts
 
@@ -114,8 +116,10 @@ removal of many files.
   the digest, looks up each symbol by sort key and each file by path, and counts
   the entries of both indexes. It builds the graph again if one of these does not
   fit. Above 1,000,000 symbols it does not notice added entries, which no search
-  returns. A key that is twice in a unique index stops every refresh, as the
-  engine does not write to such a file. The message then says to delete it.
+  returns. A duplicate key in a unique index can prevent the engine from
+  writing to the file. On `Error.Corrupt` a normal refresh first suggests
+  `--full`. If that also fails with `Error.Corrupt`, the CLI suggests deleting
+  the damaged cache file for `--cache` or choosing another file for `--db`.
 - **Recovery.** Even a file that a reader can open may have a header or data
   page the writer refuses. For `Error.Unsupported` with current or unreadable
   format markers, the CLI suggests building in another cache directory or
