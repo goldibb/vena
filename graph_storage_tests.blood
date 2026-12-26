@@ -118,9 +118,12 @@ test "the lists of missing references cover every declared one" {
         defer bsqlite.Database.close(move db)
         create_callers(mut db)?
         publish_graph(mut db, "/root", sample_state()?, "manifest")?
-        let _ = db.exec("INSERT INTO vena_files VALUES (1, 'a.ts', 'a.ts', '', '')")?
-        let _ = db.exec("INSERT INTO vena_defs VALUES (1, 0, 'f')")?
-        let _ = db.exec("INSERT INTO vena_calls VALUES (1, 1, 'f', '', '')")?
+        let batch = Batch {}
+        let graph = empty_graph()
+        graph.definitions.push(Definition { path: "a.ts", name: "f", visibility: "local" })
+        graph.calls.push(Call { path: "a.ts", name: "f", spec: "", hit: Location { display: "a.ts", line: 1, owner: "" } })
+        save_file(mut db, mut batch, 1, "a.ts", "a.ts", "", graph)?
+        flush(mut db, mut batch)?
         refuse_all_orphans(mut db)?
         // Every declared reference, so that none can be forgotten.
         for table in names_of(mut db, "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")? {
