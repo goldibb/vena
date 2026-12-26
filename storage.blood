@@ -59,20 +59,27 @@ priv fn drop_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsql
     }
 }
 
+priv const CALLER_TABLES: [str; 4] = [
+    "CREATE TABLE vena_meta(format TEXT NOT NULL)",
+    "CREATE TABLE vena_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, display TEXT NOT NULL, digest TEXT NOT NULL, pkg TEXT NOT NULL, proof BLOB NOT NULL)",
+    "CREATE TABLE vena_defs(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), visibility INTEGER NOT NULL, name TEXT NOT NULL)",
+    "CREATE TABLE vena_calls(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), line_no INTEGER NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, owner TEXT NOT NULL)",
+]
+priv const CALLER_INDEXES: [str; 3] = [
+    "CREATE UNIQUE INDEX vena_files_path ON vena_files(path)",
+    "CREATE INDEX vena_defs_file ON vena_defs(file_id)",
+    "CREATE INDEX vena_calls_file ON vena_calls(file_id)",
+]
+
 priv fn create_callers(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("CREATE TABLE vena_meta(format TEXT NOT NULL)")?
+    run_all(mut db, CALLER_TABLES)?
     let _ = db.exec_params("INSERT INTO vena_meta VALUES (?)", [sql_text(FORMAT_CALLERS)])?
-    let _ = db.exec("CREATE TABLE vena_files(file_id INTEGER PRIMARY KEY, path TEXT NOT NULL, display TEXT NOT NULL, digest TEXT NOT NULL, pkg TEXT NOT NULL, proof BLOB NOT NULL)")?
-    let _ = db.exec("CREATE TABLE vena_defs(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), visibility INTEGER NOT NULL, name TEXT NOT NULL)")?
-    let _ = db.exec("CREATE TABLE vena_calls(file_id INTEGER NOT NULL REFERENCES vena_files(file_id), line_no INTEGER NOT NULL, name TEXT NOT NULL, spec TEXT NOT NULL, owner TEXT NOT NULL)")?
 }
 
-/// Create these after loading new tables: the engine then fills its pages and
+/// Create these after loading new tables. The engine fills its pages and
 /// sorts each index once.
 priv fn create_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let _ = db.exec("CREATE UNIQUE INDEX vena_files_path ON vena_files(path)")?
-    let _ = db.exec("CREATE INDEX vena_defs_file ON vena_defs(file_id)")?
-    let _ = db.exec("CREATE INDEX vena_calls_file ON vena_calls(file_id)")?
+    run_all(mut db, CALLER_INDEXES)?
 }
 
 priv fn setup(mut db: bsqlite.Database, full: bool, scoped: bool) -> Setup needs { std.sys.Fs } fails { bsqlite.Error } {
@@ -88,12 +95,16 @@ priv fn setup(mut db: bsqlite.Database, full: bool, scoped: bool) -> Setup needs
     // An explicit database never touches a scoped index, with or without --full.
     if !scoped && is_scoped_format(format) { fail .Unsupported }
     if is_current_format(format) {
-        if full { return Setup { rebuild: true } }
-        return Setup {}
+        let schema = schema_definitions(mut db)?
+        if contains_definitions(schema, CALLER_TABLES) {
+            return Setup { rebuild: full || !contains_definitions(schema, CALLER_INDEXES) }
+        }
+        // The old file list itself may be missing. Recreate these tables
+        // without trying to count removed paths in a damaged schema.
+    } else {
+        // Only --full upgrades a manual database. Never replace an unknown format.
+        if code_of(FORMAT_OBSOLETE, format) is .None || (!scoped && !full) { fail .Unsupported }
     }
-    // The cache belongs to Vena, but a database named by the user is replaced
-    // only on request.
-    if code_of(FORMAT_OBSOLETE, format) is .None || (!scoped && !full) { fail .Unsupported }
     drop_callers(mut db)?
     create_callers(mut db)?
     Setup { created: true }
@@ -310,11 +321,9 @@ priv fn stage(db_path: str, root: str, mut inputs: Vec<PathInput>, mut paths: Se
     if prepared.created || prepared.rebuild {
         create_indexes(mut db)?
         refuse_orphans(mut db, CALLER_ORPHANS)?
-    }
-    if reused.len() > 0 {
-        let rows = db.query(CALLER_FILES)?
-        let verify = CallerQuery {}
-        checked_callers(mut db, rows, mut verify, mut data)?
+    } else {
+        // Existing indexes survive even if every input changed.
+        verify_caller_rows(mut db)?
     }
     if !automatic {
         let packages = db.query("SELECT DISTINCT pkg FROM vena_files WHERE pkg <> ''")?
@@ -391,12 +400,16 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
     let _ = db.exec("BEGIN")?
     let format = check_format(mut db)?
     let automatic = format == FORMAT_DISCOVERY
+    if is_scoped_format(format) && scope.root.is_empty() { return .None }
     if !scope.root.is_empty() && format == FORMAT_CALLERS { fail .Unsupported }
+    let schema = schema_definitions(mut db)?
+    if !contains_definitions(schema, CALLER_TABLES) || !contains_definitions(schema, CALLER_INDEXES) { fail .Corrupt }
     let state = db.query("SELECT token, root FROM vena_snapshot")?
     if state.len() != 1 { fail .Corrupt }
     let root = text_cell(state, 0, 1)?
-    if is_scoped_format(format) {
-        if scope.root.is_empty() { return .None }
+    if format == FORMAT_CALLERS {
+        if !root.is_empty() { fail .Corrupt }
+    } else {
         let graph_meta = db.query("SELECT root, format FROM graph_meta")?
         if graph_meta.len() != 1 || text_cell(graph_meta, 0, 0)? != root { fail .Corrupt }
         if text_cell(graph_meta, 0, 1)? != GRAPH_FORMAT { fail .Unsupported }
@@ -440,7 +453,7 @@ priv fn read_generation(scope: IndexScope, target: str, strict: bool, expected: 
             return .Some(Answer { count: 0, hits: [], snapshot: move token })
         }
     }
-    let query = CallerQuery { target: target.clone(), automatic: automatic, strict: strict, files: move files }
+    let query = CallerQuery { target: .Some(target.clone()), automatic: automatic, strict: strict, files: move files }
     checked_callers(mut db, manifest, mut query, mut diag.data)?
     if query.count != 1 || query.too_large {
         return .Some(Answer { count: query.count, hits: [], too_large: query.too_large, snapshot: move token })

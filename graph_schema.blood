@@ -77,12 +77,20 @@ priv fn graph_indexes(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsq
     run_all(mut db, GRAPH_INDEXES)?
 }
 
-/// Whether every table and index has exactly the published definition.
-priv fn valid_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+priv fn schema_definitions(mut db: bsqlite.Database) -> Set<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let rows = db.query("SELECT sql FROM sqlite_master WHERE sql IS NOT NULL")?
     let stored: Set<str> = Set.new()
     for i in 0..rows.len() { stored.insert(text_cell(rows, i, 0)?) }
-    for sql in GRAPH_TABLES { if !stored.contains(sql) { return false } }
-    for sql in GRAPH_INDEXES { if !stored.contains(sql) { return false } }
+    move stored
+}
+
+priv fn contains_definitions(stored: Set<str>, expected: [str]) -> bool {
+    for sql in expected { if !stored.contains(sql) { return false } }
     true
+}
+
+/// Whether every graph table and index has exactly the published definition.
+priv fn valid_schema(mut db: bsqlite.Database) -> bool needs { std.sys.Fs } fails { bsqlite.Error } {
+    let schema = schema_definitions(mut db)?
+    contains_definitions(schema, GRAPH_TABLES) && contains_definitions(schema, GRAPH_INDEXES)
 }

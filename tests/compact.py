@@ -31,19 +31,25 @@ def check_caller_proofs(db):
         return struct.pack(">Q", len(data)) + data
 
     files = db.execute("SELECT file_id, path, digest, pkg, proof FROM vena_files").fetchall()
-    facts = {row[0]: (bytearray(32), hashlib.sha256()) for row in files}
+    facts = {row[0]: ([], hashlib.sha256()) for row in files}
     for tag, table in enumerate(("vena_defs", "vena_calls")):
         for file_id, number, name, *other in db.execute(f"SELECT * FROM {table} NOT INDEXED ORDER BY rowid"):
             names, rows = facts[file_id]
-            for bit in hashlib.sha256(name.encode("utf-8")).digest()[:3]:
-                names[bit // 8] |= 1 << (bit % 8)
+            names.append(name)
             rows.update(struct.pack(">BQ", tag, number))
             rows.update(field(name))
             for text in other:
                 rows.update(field(text))
     for file_id, path, digest, pkg, proof in files:
         names, rows = facts[file_id]
-        prefix = names + rows.digest()
+        size = min(8192, 1 << (max(32, len(names) * 2) - 1).bit_length())
+        bits = bytearray(size)
+        for name in set(names):
+            h = hashlib.sha256(name.encode("utf-8")).digest()
+            for low, high in zip(h[:3], h[3:6]):
+                bit = (low + 256 * high) % (8 * size)
+                bits[bit // 8] |= 1 << (bit % 8)
+        prefix = bits + rows.digest()
         header = struct.pack(">Q", file_id) + field(path) + field(digest) + field(pkg)
         if proof != prefix + hashlib.sha256(header + prefix).digest():
             raise AssertionError(f"wrong callers proof for {path}")

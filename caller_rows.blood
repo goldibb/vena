@@ -1,21 +1,33 @@
 namespace vena
 
-// A file's filter, the digest of its callers rows and the digest of that
-// pair with the file identity. All three are 32 bytes. Check the last one
-// before trusting a negative filter, even when no name is found.
+// The proof contains a variable-length name filter followed by two SHA-256
+// digests. Verify the header before using a negative filter, even for misses.
 priv const CALLER_FILES: str = "SELECT file_id, path, digest, display, pkg, proof FROM vena_files"
 
-priv fn add_filter_name(mut names: [u8; 32], name: str) {
-    let digest = std.crypto.sha256(name)
-    for i in 0..3 {
-        let bit = digest[i].to_u64()
-        names[bit / 8] |= 1u8 << (bit % 8).to_u8()
-    }
+priv const MAX_FILTER_BYTES: u64 = 8192
+
+// Budget 16 bits per occurrence. Counting repeats avoids building another
+// set of names. The 16-bit positions can cover at most 8192 bytes.
+priv fn filter_size(count: u64) -> u64 {
+    let size: u64 = 32
+    while size < count * 2 && size < MAX_FILTER_BYTES { size *= 2 }
+    size
 }
 
-priv fn filter_matches(names: [u8], wanted: [u8; 32]) -> bool {
-    for i in 0..32 {
-        if (names[i] & wanted[i]) != wanted[i] { return false }
+priv fn filter_bits(name: str) -> [u64; 3] {
+    let digest = std.crypto.sha256(name)
+    let bits = [0u64; 3]
+    for i in 0..3 { bits[i] = digest[i].to_u64() + 256 * digest[i + 3].to_u64() }
+    bits
+}
+
+priv fn add_filter_name(mut names: Vec<u8>, name: str) {
+    for bit in filter_bits(name) { names[(bit / 8) % names.len()] |= 1u8 << (bit % 8).to_u8() }
+}
+
+priv fn filter_matches(names: [u8], wanted: [u64; 3]) -> bool {
+    for bit in wanted {
+        if (names[(bit / 8) % names.len()] & (1u8 << (bit % 8).to_u8())) == 0 { return false }
     }
     true
 }
@@ -26,7 +38,7 @@ priv fn put_caller_text(mut out: std.bytes.Bytes, text: str) {
 }
 
 priv fn caller_header(id: i64, path: str, digest: str, pkg: str, proof: [u8]) -> [u8; 32] {
-    let header = std.bytes.Bytes.with_capacity(96 + path.len() + digest.len() + pkg.len())
+    let header = std.bytes.Bytes.with_capacity(32 + proof.len() + path.len() + digest.len() + pkg.len())
     header.push_u64_be(id.to_u64())
     put_caller_text(mut header, path)
     put_caller_text(mut header, digest)
@@ -60,7 +72,7 @@ priv fn seal_call(mut seal: CallerSeal, line: i64, name: str, spec: str, owner: 
 }
 
 priv fn caller_proof(file_id: i64, path: str, digest: str, graph: Graph) -> Vec<u8> fails { bsqlite.Error } {
-    let names = [0u8; 32]
+    let names = Vec.filled(filter_size(graph.definitions.len() + graph.calls.len()), 0u8)
     let seal = CallerSeal {}
     for def in graph.definitions {
         add_filter_name(mut names, def.name)
@@ -70,7 +82,7 @@ priv fn caller_proof(file_id: i64, path: str, digest: str, graph: Graph) -> Vec<
         add_filter_name(mut names, site.name)
         seal_call(mut seal, site.hit.line.to_i64(), site.name, site.spec, site.hit.owner)
     }
-    let bytes = std.bytes.Bytes.with_capacity(96)
+    let bytes = std.bytes.Bytes.with_capacity(names.len() + 64)
     bytes.push_bytes(names)
     bytes.push_bytes(seal.hash.finish())
     let header = caller_header(file_id, path, digest, graph.package_name, bytes)
@@ -78,16 +90,15 @@ priv fn caller_proof(file_id: i64, path: str, digest: str, graph: Graph) -> Vec<
     std.bytes.Bytes.into_vec(move bytes)
 }
 
-/// Select only files that may mention the target. An empty target selects
-/// all files for validation during refresh.
 priv struct CallerFile {
     index: u64, id: i64, path: str, display: str, pkg: str,
     hash: std.crypto.Sha256 = std.crypto.Sha256.new(),
 }
 
-priv fn caller_files(rows: bsqlite.RowSet, target: str) -> Vec<CallerFile> fails { bsqlite.Error } {
-    let wanted = [0u8; 32]
-    if !target.is_empty() { add_filter_name(mut wanted, target) }
+/// Select files that may mention the target. A refresh has no target
+/// and must verify every file, including those with no names.
+priv fn caller_files(rows: bsqlite.RowSet, target: Option<str>) -> Vec<CallerFile> fails { bsqlite.Error } {
+    let wanted: Option<[u64; 3]> = if target is .Some(name) { .Some(filter_bits(name)) } else { .None }
     let files: Vec<CallerFile> = []
     for i in 0..rows.len() {
         let id = integer(rows, i, 0)?
@@ -95,25 +106,27 @@ priv fn caller_files(rows: bsqlite.RowSet, target: str) -> Vec<CallerFile> fails
         let pkg = text_cell(rows, i, 4)?
         let cell = rows.cell(i, 5) ?? fail .Corrupt
         let proof = cell.as_blob() ?? fail .Corrupt
-        if id < 1 || proof.len() != 96 { fail .Corrupt }
-        let header = caller_header(id, path, text_cell(rows, i, 2)?, pkg, proof[0..64])
-        if proof[64..96] != header { fail .Corrupt }
-        if filter_matches(proof[0..32], wanted) {
-            files.push(CallerFile { index: i, id: id, path: move path, display: text_cell(rows, i, 3)?, pkg: move pkg })
-        }
+        if id < 1 || proof.len() < 96 || proof.len() > MAX_FILTER_BYTES + 64 { fail .Corrupt }
+        let size = proof.len() - 64
+        if (size & (size - 1)) != 0 { fail .Corrupt }
+        let header = caller_header(id, path, text_cell(rows, i, 2)?, pkg, proof[0..size + 32])
+        if proof[size + 32..proof.len()] != header { fail .Corrupt }
+        if wanted is .Some(bits) && !filter_matches(proof[0..size], bits) { continue }
+        files.push(CallerFile { index: i, id: id, path: move path, display: text_cell(rows, i, 3)?, pkg: move pkg })
     }
     move files
 }
 
 priv struct CallerQuery {
-    target: str = "", automatic: bool = false, strict: bool = false,
+    target: Option<str>, automatic: bool = false, strict: bool = false,
     files: Set<str> = Set.new(),
     count: u64 = 0, def: Definition = Definition { path: "", name: "", visibility: "" }, pkg: str = "",
     hits: Vec<Location> = [], payload: u64 = 0, too_large: bool = false,
 }
 
 priv fn consider_call(mut query: CallerQuery, file: CallerFile, line: i64, name: str, spec: str, owner: str, mut data: Metrics) fails { bsqlite.Error } {
-    if query.count != 1 || name != query.target || query.too_large { return }
+    if query.count != 1 || query.too_large { return }
+    if !(query.target is .Some(target) && name == target) { return }
     if line < 1 || line > 4294967295 { fail .Corrupt }
     if query.automatic && query.def.visibility == "go" {
         if query.pkg != file.pkg || (std.path.parent(query.def.path) ?? fail .Corrupt) != (std.path.parent(file.path) ?? fail .Corrupt) {
@@ -152,11 +165,10 @@ priv fn read_caller_rows(mut db: bsqlite.Database, mut cursor: bsqlite.Statement
             last = row
             count += 1
             let number = cursor.column(2)?.as_i64() ?? fail .Corrupt
-            if number < 0 { fail .Corrupt }
             let name = cursor.column(3)?.as_str() ?? fail .Corrupt
             if definitions {
                 seal_def(mut seal, number, name)
-                if !query.target.is_empty() && query.target == name {
+                if query.target is .Some(target) && target == name {
                     query.count += 1
                     if query.count == 1 {
                         let visibility = name_of(VISIBILITIES, number) ?? fail .Corrupt
@@ -186,11 +198,18 @@ priv fn checked_callers(mut db: bsqlite.Database, rows: bsqlite.RowSet, mut quer
         let read = try { read_caller_rows(mut db, mut cursor, mut files, definitions, mut query, mut data)? }
         finish_statement(mut db, move cursor)?
         let count = read?
-        if query.target.is_empty() && count != number(mut db, "SELECT count(*) FROM $table NOT INDEXED")? { fail .Corrupt }
+        if query.target is .None && count != number(mut db, "SELECT count(*) FROM $table NOT INDEXED")? { fail .Corrupt }
     }
     for file in mut files {
         let cell = rows.cell(file.index, 5) ?? fail .Corrupt
         let proof = cell.as_blob() ?? fail .Corrupt
-        if proof[32..64] != file.hash.finish() { fail .Corrupt }
+        if proof[proof.len() - 64..proof.len() - 32] != file.hash.finish() { fail .Corrupt }
     }
+}
+
+priv fn verify_caller_rows(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(CALLER_FILES)?
+    let verify = CallerQuery { target: .None }
+    let scratch = Metrics {}
+    checked_callers(mut db, rows, mut verify, mut scratch)?
 }
