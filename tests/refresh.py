@@ -896,6 +896,40 @@ class ObsoleteTest(RefreshCase):
                         self.assertTrue(proc.stderr.endswith("\n" + advice))
                     self.assertEqual(path.read_bytes(), data)
 
+    def test_full_cannot_rewrite_an_unsupported_page(self):
+        """A readable format marker must not lead back to the failed --full command."""
+        key = str(self.write("a.ts", "export function f() {}\n"))
+        self.discover()
+        cache = db_file(self.cache)
+        current = cache.read_bytes()
+        cache.unlink()
+        build_v3(cache, str(self.root), key)
+        build_v3(self.base / "test.db", "", key)
+
+        def check(folder, flag, other, reason, rebuild):
+            path = db_file(folder)
+            data = bytearray(path.read_bytes())
+            data[47] = 0  # Readable header, unsupported by the writer.
+            path.write_bytes(data)
+            before = state(folder)
+            target = folder if flag == "--cache" else path
+            proc = self.run_vena("index", flag, target, "a.ts", status=1)
+            self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + reason + rebuild)
+            proc = self.run_vena("index", flag, target, "--full", "a.ts", status=1)
+            self.assertEqual(proc.stderr, f"index failed: Error.Unsupported\nBuild a fresh index in another {other} for {flag}.\n")
+            self.assert_untouched(folder, before)
+
+        with self.subTest(format="v3 database"):
+            check(self.base, "--db", "FILE", OLDER, DB_REBUILD)
+        with self.subTest(format="v3 cache"):
+            check(self.cache, "--cache", "DIR", OLDER, CACHE_REBUILD)
+        for change, reason in (("update graph_meta set resolver='old'", OLDER),
+                               ("update vena_meta set format='vena-callers-v4'", "This index is damaged. ")):
+            with self.subTest(change=change):
+                cache.write_bytes(current)
+                damage_sql(change)(cache)
+                check(self.cache, "--cache", "DIR", reason, CACHE_REBUILD)
+
     def test_other_resolver_hint(self):
         self.seed()
         damage_sql("update graph_meta set resolver='old'")(db_file(self.cache))
