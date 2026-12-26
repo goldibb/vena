@@ -40,6 +40,10 @@ On 2026-12-26 both reviewers independently checked `5d05cc16951839ac27bab669186b
 
 The [callers format](docs/INDEX_FORMAT.md#callers-tables) now uses checked per-file filters and row digests. Both readers check the file numbers and package names. They reject a missing or inconsistent graph header in a scoped index. The latest upgrade requires a normal cache refresh or `--full` on a manual database. [Regression tests](tests/callers_integrity.py) exercise the CLI, MCP and both repair paths.
 
+On 2026-12-26 Claude Opus 5.6 and Gemini Neon each gave FAIL for correctness and maintainability at `c7778a6`. The fixes protect scoped caches, check the retained indexes even when every input changes, and size the filter by the number of names in each file.
+
+Both independently reviewed `7fa3f01ff938661d0ec6018f870a02a91146f06c` with the same evidence. Neon gave PASS for correctness and maintainability. Opus gave PASS for correctness and FAIL for maintainability. The [minor findings rule](AGENTS.md#acceptance-gate) applies to the two remaining issues. A new test leaves an index entry without a table row and edits every file. It catches the original failure in all three modes. A comment explains why the reader enforces format bounds even though the digest also covers them. These changes leave runtime behavior intact.
+
 ### Follow-up work
 
 - The limited comparison authorized on 2026-12-25 ran on one public Go and TypeScript project at `2bbcbc9`. Its files and results stay outside this repository. A broader benchmark needs separate approval.

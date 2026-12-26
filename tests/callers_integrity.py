@@ -294,6 +294,25 @@ class CallersIntegrity(RefreshCase):
                             self.check_answers(["a.go:3 F"])
                             self.assertTrue(self.refresh())
 
+    def test_phantom_index_entry_when_every_file_changes(self):
+        source = "package p\nfunc ZTarget() {}\nfunc F() { ZTarget() }\n"
+        for mode in MODES:
+            with self.subTest(mode=mode), self.indexed(mode, {"a.go": source}):
+                # Only the index retains this entry. It will match the next file number.
+                with closing(sqlite3.connect(self.path)) as db, db:
+                    db.execute("PRAGMA foreign_keys=OFF")
+                    next_id, = db.execute("SELECT max(file_id) + 1 FROM vena_files").fetchone()
+                    db.execute("INSERT INTO vena_calls(rowid,file_id,line_no,name,spec,owner) "
+                               "VALUES(900,?,3,'ZTarget','','F')", (next_id,))
+                insert_without_index(self.path, "vena_calls_file", "DELETE FROM vena_calls WHERE rowid=900")
+                with closing(sqlite3.connect(self.path)) as db:
+                    errors = db.execute("PRAGMA integrity_check").fetchall()
+                    self.assertTrue(any("vena_calls_file" in msg for msg, in errors), errors)
+                self.write("a.go", source + "// edited\n")
+                if not self.refresh():
+                    self.assertTrue(self.refresh(full=True))
+                self.check_answers(["a.go:3 F"])
+
     def test_restore_missing_caller_tables_in_a_known_format(self):
         for mode in MODES:
             with self.subTest(mode=mode), self.indexed(mode, GO):

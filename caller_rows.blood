@@ -106,6 +106,9 @@ priv fn caller_files(rows: bsqlite.RowSet, target: Option<str>) -> Vec<CallerFil
         let pkg = text_cell(rows, i, 4)?
         let cell = rows.cell(i, 5) ?? fail .Corrupt
         let proof = cell.as_blob() ?? fail .Corrupt
+        // Enforce the format before slicing. IDs start at one and each filter
+        // has a power-of-two size from 32 to MAX_FILTER_BYTES. The header
+        // digest below also catches accidental changes to these fields.
         if id < 1 || proof.len() < 96 || proof.len() > MAX_FILTER_BYTES + 64 { fail .Corrupt }
         let size = proof.len() - 64
         if (size & (size - 1)) != 0 { fail .Corrupt }
