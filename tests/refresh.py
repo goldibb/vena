@@ -89,6 +89,7 @@ def insert_without_index(path, index, sql, values=()):
 CACHE_REBUILD = "Build it again: vena index --cache DIR --full --discover, or the list of files instead of --discover.\n"
 DB_REBUILD = "Build it again: vena index --db FILE --full, then the list of files.\n"
 OLDER = "An older version of Vena wrote this index. "
+OTHER_RESOLVER = "This index uses different resolution rules. "
 UNKNOWN = "This version of Vena does not know the format of this index. Choose another "
 DAMAGED = "index failed: Error.Corrupt\nThis index is damaged. " + CACHE_REBUILD
 
@@ -773,6 +774,30 @@ class ObsoleteTest(RefreshCase):
             self.assertEqual(refresh().stderr, "index failed: Error.Unsupported\n" + UNKNOWN + other + ".\n")
             self.assert_untouched(folder, before)
 
+    def test_unknown_format_prevents_upgrade(self):
+        """One unknown marker rules out rebuilding, even if the other looks old."""
+        self.seed()
+        path = db_file(self.cache)
+        clean = path.read_bytes()
+        advice = UNKNOWN + "DIR for --cache.\n"
+        for format_name, graph, resolver in (
+                ("vena-graph-discovery-v3", "vena-graph-v3", "syntax-v3"),
+                ("vena-graph-discovery-v3", "vena-graph-v2", "syntax-v2"),
+                ("vena-graph-discovery-v1", "vena-graph-v99", "syntax-v2"),
+                ("vena-callers-v4", "vena-graph-v99", "syntax-v2")):
+            with self.subTest(format=format_name, graph=graph, resolver=resolver):
+                path.write_bytes(clean)
+                damage_sql(f"update vena_meta set format='{format_name}'",
+                           f"update graph_meta set format='{graph}', resolver='{resolver}'")(path)
+                before = state(self.cache)
+                for verb, status in (("callers", 1), ("search", 4), ("symbol", 4)):
+                    proc = self.run_vena(verb, "f", "--cache", self.cache, status=status)
+                    self.assertTrue(proc.stderr.endswith("\n" + advice), proc.stderr)
+                for flags in ((), ("--full",)):
+                    proc = self.discover(*flags, status=1)
+                    self.assertEqual(proc.stderr, "index failed: Error.Unsupported\n" + advice)
+                self.assert_untouched(self.cache, before)
+
     def test_unknown_visibility_is_refused(self):
         self.write("a.ts", "export function f() {}\n")
         self.db_list("a.ts")
@@ -923,7 +948,7 @@ class ObsoleteTest(RefreshCase):
             check(self.base, "--db", "FILE", OLDER, DB_REBUILD)
         with self.subTest(format="v3 cache"):
             check(self.cache, "--cache", "DIR", OLDER, CACHE_REBUILD)
-        for change, reason in (("update graph_meta set resolver='old'", OLDER),
+        for change, reason in (("update graph_meta set resolver='old'", OTHER_RESOLVER),
                                ("update vena_meta set format='vena-callers-v4'", "This index is damaged. ")):
             with self.subTest(change=change):
                 cache.write_bytes(current)
@@ -932,9 +957,13 @@ class ObsoleteTest(RefreshCase):
 
     def test_other_resolver_hint(self):
         self.seed()
-        damage_sql("update graph_meta set resolver='old'")(db_file(self.cache))
-        proc = self.run_vena("search", "f", "--cache", self.cache, status=4)
-        self.assertTrue(proc.stderr.endswith("\n" + OLDER + CACHE_REBUILD))
+        for resolver in ("old", "syntax-v3"):
+            with self.subTest(resolver=resolver):
+                damage_sql(f"update graph_meta set resolver='{resolver}'")(db_file(self.cache))
+                proc = self.run_vena("search", "f", "--cache", self.cache, status=4)
+                self.assertTrue(proc.stderr.endswith("\n" + OTHER_RESOLVER + CACHE_REBUILD), proc.stderr)
+                self.discover("--full")
+                self.assertIn("a.ts:1 f", self.run_vena("symbol", "f", "--cache", self.cache).stdout)
 
     def test_obsolete_hint(self):
         self.write("a.ts", "export function f() {}\n")
